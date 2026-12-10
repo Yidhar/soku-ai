@@ -1,0 +1,150 @@
+[
+ {
+  "name": "p10i_head05_18_utsuho",
+  "char": 18,
+  "init": "data/p10f_ctl_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_1_marisa",
+  "char": 1,
+  "init": "data/p10_v10_1_marisa/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_2_sakuya",
+  "char": 2,
+  "init": "data/p10_v10_2_sakuya/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_4_patchouli",
+  "char": 4,
+  "init": "data/p10_v10_4_patchouli/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_7_yuyuko",
+  "char": 7,
+  "init": "data/p10_v10_7_yuyuko/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_9_suika",
+  "char": 9,
+  "init": "data/p10_v10_9_suika/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_11_aya",
+  "char": 11,
+  "init": "data/p10_v10_11_aya/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_13_iku",
+  "char": 13,
+  "init": "data/p10_v10_13_iku/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_15_sanae",
+  "char": 15,
+  "init": "data/p10_v10_15_sanae/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_17_meiling",
+  "char": 17,
+  "init": "data/p10_v10_17_meiling/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ }
+]

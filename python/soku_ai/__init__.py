@@ -1,0 +1,1 @@
+"""Offline Hisoutensoku learning bridge."""

@@ -1,0 +1,884 @@
+{
+  "base_commit": "3da12c4",
+  "native_rng_seeded": false,
+  "baseline": {
+    "checkpoint": "data/reimu_bc_v3.pt",
+    "difficulty": 3,
+    "use_macro": false,
+    "deterministic": false,
+    "policy_seed": 7,
+    "workers": 2,
+    "total": 4,
+    "bo3_wins": 2,
+    "bo3_win_rate": 0.5,
+    "frames": 43870,
+    "seconds": 39.116072200005874,
+    "fps": 1121.533874252165,
+    "rounds": 9,
+    "round_wins": 4,
+    "avg_distance": 411.3832653536078,
+    "graze_counter_rate": 0.03684210526315789,
+    "avg_combo_damage": 828.3777777777777,
+    "entropy": 4.303422981285002,
+    "top3": 0.4129720853858785,
+    "distance": 411.3832653536078,
+    "time_up": 0,
+    "graze_counter": 0.03684210526315789,
+    "combo_damage": 828.3777777777777,
+    "empty_spirit_rate": 0.052427627080009115,
+    "self_orb_breaks": 6,
+    "opp_orb_breaks": 2,
+    "perfect_rounds": 0,
+    "avg_win_hp": 2384.25,
+    "macro_trigger_rate": 0,
+    "round_win_rate": 0.4444444444444444,
+    "perfect_rate": 0,
+    "avg_hp_diff": -2767.222222222222,
+    "matches": [
+      {
+        "index": 0,
+        "opponent": 0,
+        "score": [
+          2,
+          0
+        ],
+        "frames": 11629,
+        "pid": 15632,
+        "exit_code": 0,
+        "entropy": 4.354559546741319,
+        "top3": 0.3546511627906977,
+        "distance": 364.2356539942841,
+        "time_up": 0,
+        "graze_counter": 0.03333333333333333,
+        "combo_damage": 793.6470588235294,
+        "empty_spirit_rate": 0.09416114885200791,
+        "self_orb_breaks": 1,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": 1497,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 1,
+        "perfect_rate": 0,
+        "avg_hp_diff": 1388.5
+      },
+      {
+        "index": 1,
+        "opponent": 1,
+        "score": [
+          2,
+          1
+        ],
+        "frames": 15305,
+        "pid": 93816,
+        "exit_code": 0,
+        "entropy": 4.311022033778044,
+        "top3": 0.3975409836065574,
+        "distance": 408.20305861703946,
+        "time_up": 0,
+        "graze_counter": 0.09230769230769231,
+        "combo_damage": 756.3888888888889,
+        "empty_spirit_rate": 0.0533812479581836,
+        "self_orb_breaks": 2,
+        "opp_orb_breaks": 2,
+        "perfect_rounds": 0,
+        "avg_win_hp": 3271.5,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0.6666666666666666,
+        "perfect_rate": 0,
+        "avg_hp_diff": 34.333333333333336
+      },
+      {
+        "index": 2,
+        "opponent": 2,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 9656,
+        "pid": 112668,
+        "exit_code": 0,
+        "entropy": 3.568848673039642,
+        "top3": 0.5650406504065041,
+        "distance": 440.89147643363464,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 1087.857142857143,
+        "empty_spirit_rate": 0.016259320629660314,
+        "self_orb_breaks": 2,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -6336
+      },
+      {
+        "index": 3,
+        "opponent": 4,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 7280,
+        "pid": 78704,
+        "exit_code": 0,
+        "entropy": 3.641047800665568,
+        "top3": 0.4785714285714286,
+        "distance": 454.2433409596537,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 851.6666666666666,
+        "empty_spirit_rate": 0.03173076923076923,
+        "self_orb_breaks": 1,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -7556.5
+      }
+    ]
+  },
+  "four_worker_evaluation": {
+    "checkpoint": "data/phase3b_verified/latest.pt",
+    "target": null,
+    "difficulty": 3,
+    "use_macro": false,
+    "deterministic": false,
+    "policy_seed": 7,
+    "workers": 2,
+    "total": 4,
+    "bo3_wins": 1,
+    "bo3_win_rate": 0.25,
+    "frames": 49435,
+    "seconds": 42.15721990005113,
+    "fps": 1172.63425143317,
+    "rounds": 10,
+    "round_wins": 3,
+    "avg_distance": 410.14202089353097,
+    "graze_counter_rate": 0.005208333333333333,
+    "avg_combo_damage": 790.9666666666667,
+    "entropy": 4.2145023744461785,
+    "top3": 0.4088050314465409,
+    "distance": 410.14202089353097,
+    "time_up": 0,
+    "graze_counter": 0.005208333333333333,
+    "combo_damage": 790.9666666666667,
+    "empty_spirit_rate": 0.05524426013957722,
+    "self_orb_breaks": 5,
+    "opp_orb_breaks": 1,
+    "perfect_rounds": 0,
+    "avg_win_hp": 931,
+    "macro_trigger_rate": 0,
+    "round_win_rate": 0.3,
+    "perfect_rate": 0,
+    "avg_hp_diff": -2689,
+    "matches": [
+      {
+        "index": 0,
+        "opponent": 0,
+        "score": [
+          2,
+          1
+        ],
+        "frames": 16634,
+        "pid": 75260,
+        "exit_code": 0,
+        "entropy": 3.9073685782497494,
+        "top3": 0.4601593625498008,
+        "distance": 385.51641414835433,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 700.5,
+        "empty_spirit_rate": 0.08747144403029938,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 1,
+        "perfect_rounds": 0,
+        "avg_win_hp": 1120,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0.6666666666666666,
+        "perfect_rate": 0,
+        "avg_hp_diff": -1002
+      },
+      {
+        "index": 1,
+        "opponent": 1,
+        "score": [
+          1,
+          2
+        ],
+        "frames": 16675,
+        "pid": 126568,
+        "exit_code": 0,
+        "entropy": 4.174066510725826,
+        "top3": 0.38301886792452833,
+        "distance": 381.9453723162833,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 756.0909090909091,
+        "empty_spirit_rate": 0.061169415292353826,
+        "self_orb_breaks": 2,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": 553,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0.3333333333333333,
+        "perfect_rate": 0,
+        "avg_hp_diff": -1900.6666666666667
+      },
+      {
+        "index": 2,
+        "opponent": 2,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 8961,
+        "pid": 93736,
+        "exit_code": 0,
+        "entropy": 3.943262431937791,
+        "top3": 0.42338709677419356,
+        "distance": 453.84945168211556,
+        "time_up": 0,
+        "graze_counter": 0.038461538461538464,
+        "combo_damage": 1174.2222222222222,
+        "empty_spirit_rate": 0.021314585425733733,
+        "self_orb_breaks": 2,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -4042.5
+      },
+      {
+        "index": 3,
+        "opponent": 4,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 7165,
+        "pid": 75032,
+        "exit_code": 0,
+        "entropy": 3.911136848948504,
+        "top3": 0.3841059602649007,
+        "distance": 478.27030705241,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 694,
+        "empty_spirit_rate": 0.009071877180739707,
+        "self_orb_breaks": 1,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -5048.5
+      }
+    ]
+  },
+  "four_worker_training": [
+    {
+      "global_steps": 4096,
+      "update": 1,
+      "difficulty": 3,
+      "stage": 0,
+      "schedule": "league",
+      "kl_coef": 0.08,
+      "sample_seconds": 15.256661199964583,
+      "update_seconds": 0.9097542001400143,
+      "completed_bo3": 0,
+      "win_rate": null,
+      "mean_ep_reward": null,
+      "worker_pids": [
+        [
+          25252
+        ],
+        [
+          113684
+        ],
+        [
+          57424
+        ],
+        [
+          127772
+        ]
+      ],
+      "policy_loss": -0.0018535403069108725,
+      "value_loss": 0.0016372508835047483,
+      "kl": 0.0002598350401967764,
+      "entropy_dir": 1.0950076580047607,
+      "entropy_btn": 0.8780874013900757,
+      "entropy_intent": 0.007775973528623581,
+      "grad_norm": 1.0222381353378296,
+      "active_decision_rate": 0.9990234375,
+      "entropy": 3.5985638667436173,
+      "top3": 0.4875,
+      "distance": 429.64200684055686,
+      "time_up": null,
+      "graze_counter": 0,
+      "combo_damage": 995,
+      "empty_spirit_rate": 0.041748046875,
+      "self_orb_breaks": 0,
+      "opp_orb_breaks": 0,
+      "perfect_rounds": 0,
+      "avg_win_hp": null,
+      "macro_trigger_rate": 0.0004887585532746823,
+      "round_win_rate": null,
+      "perfect_rate": null,
+      "avg_hp_diff": null,
+      "fps": 253.19807997966726,
+      "run_fps": 253.1481030865457
+    },
+    {
+      "global_steps": 8192,
+      "update": 2,
+      "difficulty": 3,
+      "stage": 0,
+      "schedule": "league",
+      "kl_coef": 0.07992490666666667,
+      "sample_seconds": 2.6239384000655264,
+      "update_seconds": 0.9064185000024736,
+      "completed_bo3": 0,
+      "win_rate": null,
+      "mean_ep_reward": null,
+      "worker_pids": [
+        [
+          25252
+        ],
+        [
+          113684
+        ],
+        [
+          57424
+        ],
+        [
+          127772
+        ]
+      ],
+      "policy_loss": -0.0015053236857056618,
+      "value_loss": 0.0011009102454409003,
+      "kl": 0.0006305893184617162,
+      "entropy_dir": 1.1920626163482666,
+      "entropy_btn": 0.9226661920547485,
+      "entropy_intent": 0.005856113974004984,
+      "grad_norm": 1.2152295112609863,
+      "active_decision_rate": 0.99951171875,
+      "entropy": 3.8338737650096126,
+      "top3": 0.448,
+      "distance": 294.9834287185222,
+      "time_up": null,
+      "graze_counter": 0,
+      "combo_damage": 956,
+      "empty_spirit_rate": 0.03662109375,
+      "self_orb_breaks": 0,
+      "opp_orb_breaks": 0,
+      "perfect_rounds": 0,
+      "avg_win_hp": null,
+      "macro_trigger_rate": 0.0004885197850512946,
+      "round_win_rate": null,
+      "perfect_rate": null,
+      "avg_hp_diff": null,
+      "fps": 1156.6898169416577,
+      "run_fps": 415.37565939430505
+    },
+    {
+      "global_steps": 12288,
+      "update": 3,
+      "difficulty": 3,
+      "stage": 0,
+      "schedule": "league",
+      "kl_coef": 0.07984981333333334,
+      "sample_seconds": 2.6231503000017256,
+      "update_seconds": 0.9700427001807839,
+      "completed_bo3": 0,
+      "win_rate": null,
+      "mean_ep_reward": null,
+      "worker_pids": [
+        [
+          25252
+        ],
+        [
+          113684
+        ],
+        [
+          57424
+        ],
+        [
+          127772
+        ]
+      ],
+      "policy_loss": -0.002011386211961508,
+      "value_loss": 0.001375250518321991,
+      "kl": 0.00116302992682904,
+      "entropy_dir": 1.2516813278198242,
+      "entropy_btn": 0.9107468128204346,
+      "entropy_intent": 0.004898408427834511,
+      "grad_norm": 1.1443862915039062,
+      "active_decision_rate": 0.998046875,
+      "entropy": 3.962834957191389,
+      "top3": 0.3983739837398374,
+      "distance": 292.37142924871296,
+      "time_up": null,
+      "graze_counter": 0,
+      "combo_damage": 630.125,
+      "empty_spirit_rate": 0.013916015625,
+      "self_orb_breaks": 0,
+      "opp_orb_breaks": 0,
+      "perfect_rounds": 0,
+      "avg_win_hp": null,
+      "macro_trigger_rate": 0.001223091976516634,
+      "round_win_rate": null,
+      "perfect_rate": null,
+      "avg_hp_diff": null,
+      "fps": 1133.4146351265551,
+      "run_fps": 526.5652151011091
+    }
+  ],
+  "six_worker_training": [
+    {
+      "global_steps": 6144,
+      "update": 1,
+      "difficulty": 3,
+      "stage": 0,
+      "schedule": "league",
+      "kl_coef": 0.08,
+      "sample_seconds": 15.970870799850672,
+      "update_seconds": 1.3492423000279814,
+      "completed_bo3": 0,
+      "episodes": [],
+      "orb_breaks": {
+        "self": 0,
+        "opponent": 1
+      },
+      "win_rate": null,
+      "mean_ep_reward": null,
+      "worker_pids": [
+        [
+          86316
+        ],
+        [
+          61304
+        ],
+        [
+          126412
+        ],
+        [
+          109832
+        ],
+        [
+          120048
+        ],
+        [
+          129744
+        ]
+      ],
+      "worker_opponents": [
+        [
+          "COM:3:6"
+        ],
+        [
+          "COM:3:4"
+        ],
+        [
+          "COM:3:17"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\772b010c77c8b36241e3cd79c9d9208f268df008e1c2f475a11fb4054d75f0ac.pt"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\a76c3f60f9e528ed17dcb2981899af90b5007f325b84aba0e2e9060b53ee9e15.pt"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\a76c3f60f9e528ed17dcb2981899af90b5007f325b84aba0e2e9060b53ee9e15.pt"
+        ]
+      ],
+      "policy_loss": -0.00246480037458241,
+      "value_loss": 0.0016390015371143818,
+      "kl": 0.0009821978164836764,
+      "entropy_dir": 1.1766066551208496,
+      "entropy_btn": 0.9018354415893555,
+      "entropy_intent": 0.006278116721659899,
+      "grad_norm": 1.1530237197875977,
+      "active_decision_rate": 0.9993489384651184,
+      "entropy": 3.4717512037660705,
+      "top3": 0.5298013245033113,
+      "distance": 366.4788986351341,
+      "time_up": null,
+      "graze_counter": 0,
+      "combo_damage": 835.6666666666666,
+      "empty_spirit_rate": 0.014973958333333334,
+      "self_orb_breaks": 0,
+      "opp_orb_breaks": 1,
+      "perfect_rounds": 0,
+      "avg_win_hp": null,
+      "macro_trigger_rate": 0.000488599348534202,
+      "round_win_rate": null,
+      "perfect_rate": null,
+      "avg_hp_diff": null,
+      "fps": 354.49105870622697,
+      "run_fps": 354.41806840215736
+    },
+    {
+      "global_steps": 12288,
+      "update": 2,
+      "difficulty": 3,
+      "stage": 0,
+      "schedule": "league",
+      "kl_coef": 0.07988736,
+      "sample_seconds": 2.249790000030771,
+      "update_seconds": 1.5130094999913126,
+      "completed_bo3": 0,
+      "episodes": [],
+      "orb_breaks": {
+        "self": 0,
+        "opponent": 1
+      },
+      "win_rate": null,
+      "mean_ep_reward": null,
+      "worker_pids": [
+        [
+          86316
+        ],
+        [
+          61304
+        ],
+        [
+          126412
+        ],
+        [
+          109832
+        ],
+        [
+          120048
+        ],
+        [
+          129744
+        ]
+      ],
+      "worker_opponents": [
+        [
+          "COM:3:6"
+        ],
+        [
+          "COM:3:4"
+        ],
+        [
+          "COM:3:17"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\772b010c77c8b36241e3cd79c9d9208f268df008e1c2f475a11fb4054d75f0ac.pt"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\a76c3f60f9e528ed17dcb2981899af90b5007f325b84aba0e2e9060b53ee9e15.pt"
+        ],
+        [
+          "D:\\thsoku\\soku-ai\\data\\phase3b_six\\frozen\\a76c3f60f9e528ed17dcb2981899af90b5007f325b84aba0e2e9060b53ee9e15.pt"
+        ]
+      ],
+      "policy_loss": -0.0023382205981761217,
+      "value_loss": 0.0014787791296839714,
+      "kl": 0.002532852115109563,
+      "entropy_dir": 1.1991604566574097,
+      "entropy_btn": 0.8029630780220032,
+      "entropy_intent": 0.00510903587564826,
+      "grad_norm": 1.1780716180801392,
+      "active_decision_rate": 0.9990234375,
+      "entropy": 3.7714582480638725,
+      "top3": 0.4662576687116564,
+      "distance": 374.92952859029174,
+      "time_up": null,
+      "graze_counter": 0,
+      "combo_damage": 843,
+      "empty_spirit_rate": 0.061848958333333336,
+      "self_orb_breaks": 0,
+      "opp_orb_breaks": 1,
+      "perfect_rounds": 0,
+      "avg_win_hp": null,
+      "macro_trigger_rate": 0.0004887585532746823,
+      "round_win_rate": null,
+      "perfect_rate": null,
+      "avg_hp_diff": null,
+      "fps": 1623.1191769616244,
+      "run_fps": 581.7779284064549
+    }
+  ],
+  "resume_validation": {
+    "checkpoint": "D:\\thsoku\\soku-ai\\data\\phase3b_resume\\latest.pt",
+    "target": null,
+    "difficulty": 3,
+    "use_macro": true,
+    "deterministic": false,
+    "policy_seed": 7,
+    "workers": 2,
+    "total": 2,
+    "bo3_wins": 0,
+    "bo3_win_rate": 0,
+    "frames": 20765,
+    "seconds": 20.82499250001274,
+    "fps": 997.1192066449626,
+    "rounds": 4,
+    "round_wins": 0,
+    "avg_distance": 428.52785127687076,
+    "graze_counter_rate": 0.024390243902439025,
+    "avg_combo_damage": 675.2631578947369,
+    "entropy": 4.0487406059010205,
+    "top3": 0.43258426966292135,
+    "distance": 428.52785127687076,
+    "time_up": 0,
+    "graze_counter": 0.024390243902439025,
+    "combo_damage": 675.2631578947369,
+    "empty_spirit_rate": 0.030435829520828316,
+    "self_orb_breaks": 0,
+    "opp_orb_breaks": 0,
+    "perfect_rounds": 0,
+    "avg_win_hp": null,
+    "macro_trigger_rate": 0.0006265362186129451,
+    "round_win_rate": 0,
+    "perfect_rate": 0,
+    "avg_hp_diff": -4700.75,
+    "matches": [
+      {
+        "index": 0,
+        "opponent": 0,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 9883,
+        "pid": 45872,
+        "exit_code": 0,
+        "entropy": 3.8445551134903635,
+        "top3": 0.4430379746835443,
+        "distance": 358.8106517176101,
+        "time_up": 0,
+        "graze_counter": 0.02857142857142857,
+        "combo_damage": 955.1111111111111,
+        "empty_spirit_rate": 0.008094708084589699,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0.0004048992813037757,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -4479
+      },
+      {
+        "index": 1,
+        "opponent": 1,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 10882,
+        "pid": 76424,
+        "exit_code": 0,
+        "entropy": 3.9762681968686517,
+        "top3": 0.43434343434343436,
+        "distance": 491.8448043410293,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 423.4,
+        "empty_spirit_rate": 0.050725969490902405,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0.000827966881324747,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -4922.5
+      }
+    ]
+  },
+  "exploiter_validation": {
+    "checkpoint": "D:\\thsoku\\soku-ai\\data\\phase3b_exploiter\\latest.pt",
+    "target": "D:\\thsoku\\soku-ai\\data\\phase3b_exploiter\\frozen\\faf9f3b89a71e1205a33cd36cd81d9e450aa60c523cc0e7eb8b4f2f083d4664d.pt",
+    "difficulty": null,
+    "use_macro": true,
+    "deterministic": false,
+    "policy_seed": 7,
+    "workers": 1,
+    "total": 1,
+    "bo3_wins": 1,
+    "bo3_win_rate": 1,
+    "frames": 16666,
+    "seconds": 28.818565199850127,
+    "fps": 578.3077639162506,
+    "rounds": 3,
+    "round_wins": 2,
+    "avg_distance": 370.761001087245,
+    "graze_counter_rate": 0,
+    "avg_combo_damage": 713.8260869565217,
+    "entropy": 4.04151170431347,
+    "top3": 0.43622920517560076,
+    "distance": 370.761001087245,
+    "time_up": 0,
+    "graze_counter": 0,
+    "combo_damage": 713.8260869565217,
+    "empty_spirit_rate": 0.023940957638305532,
+    "self_orb_breaks": 0,
+    "opp_orb_breaks": 3,
+    "perfect_rounds": 0,
+    "avg_win_hp": 971,
+    "macro_trigger_rate": 0.0007207207207207207,
+    "round_win_rate": 0.6666666666666666,
+    "perfect_rate": 0,
+    "avg_hp_diff": -1360.3333333333333,
+    "matches": [
+      {
+        "index": 0,
+        "opponent": 0,
+        "score": [
+          2,
+          1
+        ],
+        "frames": 16666,
+        "pid": 53736,
+        "exit_code": 0,
+        "entropy": 4.04151170431347,
+        "top3": 0.43622920517560076,
+        "distance": 370.761001087245,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 713.8260869565217,
+        "empty_spirit_rate": 0.023940957638305532,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 3,
+        "perfect_rounds": 0,
+        "avg_win_hp": 971,
+        "macro_trigger_rate": 0.0007207207207207207,
+        "round_win_rate": 0.6666666666666666,
+        "perfect_rate": 0,
+        "avg_hp_diff": -1360.3333333333333
+      }
+    ]
+  },
+  "curriculum_validation": {
+    "checkpoint": "D:\\thsoku\\soku-ai\\data\\phase3b_curriculum\\latest.pt",
+    "target": null,
+    "difficulty": 1,
+    "use_macro": true,
+    "deterministic": false,
+    "policy_seed": 7,
+    "workers": 2,
+    "total": 2,
+    "bo3_wins": 0,
+    "bo3_win_rate": 0,
+    "frames": 26979,
+    "seconds": 23.492214099969715,
+    "fps": 1148.423042851239,
+    "rounds": 4,
+    "round_wins": 0,
+    "avg_distance": 407.03091054991535,
+    "graze_counter_rate": 0.014705882352941176,
+    "avg_combo_damage": 712.9642857142857,
+    "entropy": 4.06103541036474,
+    "top3": 0.4658018867924528,
+    "distance": 407.03091054991535,
+    "time_up": 0,
+    "graze_counter": 0.014705882352941176,
+    "combo_damage": 712.9642857142857,
+    "empty_spirit_rate": 0.03728826124022388,
+    "self_orb_breaks": 0,
+    "opp_orb_breaks": 0,
+    "perfect_rounds": 0,
+    "avg_win_hp": null,
+    "macro_trigger_rate": 0.0007791918667210864,
+    "round_win_rate": 0,
+    "perfect_rate": 0,
+    "avg_hp_diff": -2144.75,
+    "matches": [
+      {
+        "index": 0,
+        "opponent": 0,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 12145,
+        "pid": 81084,
+        "exit_code": 0,
+        "entropy": 4.109477879192916,
+        "top3": 0.41597796143250687,
+        "distance": 330.12378426870237,
+        "time_up": 0,
+        "graze_counter": 0,
+        "combo_damage": 706.4166666666666,
+        "empty_spirit_rate": 0.043721696171263896,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0.0009067677850136015,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -2246
+      },
+      {
+        "index": 1,
+        "opponent": 1,
+        "score": [
+          0,
+          2
+        ],
+        "frames": 14834,
+        "pid": 128552,
+        "exit_code": 0,
+        "entropy": 3.7525213832729585,
+        "top3": 0.5175257731958763,
+        "distance": 469.9968704181459,
+        "time_up": 0,
+        "graze_counter": 0.041666666666666664,
+        "combo_damage": 717.875,
+        "empty_spirit_rate": 0.03202103276257247,
+        "self_orb_breaks": 0,
+        "opp_orb_breaks": 0,
+        "perfect_rounds": 0,
+        "avg_win_hp": null,
+        "macro_trigger_rate": 0.0006747638326585695,
+        "round_win_rate": 0,
+        "perfect_rate": 0,
+        "avg_hp_diff": -2043.5
+      }
+    ]
+  },
+  "run_totals": {
+    "four_worker": {
+      "frames": 12288,
+      "wall_seconds": 24.38006419991143,
+      "end_to_end_fps": 504.0183610363356
+    },
+    "six_worker": {
+      "frames": 12288,
+      "wall_seconds": 22.555904200067744,
+      "end_to_end_fps": 544.7797565997419
+    },
+    "resume": {
+      "frames": 26624,
+      "wall_seconds": 101.52386249997653,
+      "end_to_end_fps": 262.24376559753284
+    }
+  },
+  "cleanup": {
+    "client_exception": {
+      "worker": 5,
+      "pid": 58964,
+      "exit": 0,
+      "socket": null,
+      "job_stack": null
+    },
+    "remaining_th123": [
+      {
+        "pid": 118988,
+        "tree": "runtime_gui_fixed"
+      }
+    ]
+  }
+}

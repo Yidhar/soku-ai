@@ -1,0 +1,205 @@
+"""Wire v3. No native padding, implicit byte order or pickle."""
+from dataclasses import dataclass, astuple, replace
+from struct import Struct
+
+HEADER, HELLO, CONTROL, INPUT, PREFIX, PLAYER, OBJECT = map(Struct, (
+    "<IHHII", "<BBH", "<B", "<bbB", "<6Hi3B", "<4fbB4Hh4Hh5H2HbbBhB3HB", "<6f4Bh"))
+DUAL_INPUT = Struct("<bbBbbB")
+FRAME_SIZE = PREFIX.size + 2*PLAYER.size
+MAGIC, VERSION, CAP = 0x554B4F53, 3, 128
+assert [s.size for s in (HEADER, HELLO, CONTROL, INPUT, PREFIX, PLAYER, OBJECT)] == [16,4,1,3,19,65,30]
+
+@dataclass(frozen=True)
+class Fighter:
+    x:float=0; y:float=0; vx:float=0; vy:float=0
+    face:int=1; character:int=0; action:int=0; sequence:int=0; pose:int=0; sub:int=0
+    hp:int=10000; spirit:int=1000; untech:int=0; limit:int=0; air:int=0; flight:int=0
+    cards:tuple=(65535,)*5
+    hits:int=0; damage:int=0; kx:int=0; ky:int=0; buttons:int=0; graze_timer:int=0; graze_frame:int=0
+    max_spirit:int=1000; spirit_regen_delay:int=0; time_with_broken_orb:int=0; ground_dash_count:int=0
+
+@dataclass(frozen=True)
+class Object:
+    x:float; y:float; vx:float; vy:float; w:float; h:float
+    owner:int; alive:int; graze:int; collision:int; graze_count:int=0
+
+@dataclass(frozen=True)
+class Frame:
+    seq:int; weather:int; players:tuple; objects:tuple=()
+    displayed_weather:int=0; weather_counter:int=0; scene_id:int=0; sub_mode:int=0
+    match_state:int=0; current_round:int=0; p1_wins:int=0; p2_wins:int=0
+
+# Extension packet (kind 6). The bridge sends one after every frame packet, and only when the game was started with
+# SOKU_BRIDGE_EXT=1 (its handshake then carries EXT_FLAG in the mode byte): what the th123_ai tool reads from game
+# memory and the v3 frame does not hold, as raw values (script_ai interprets them). Layout = cpp/soku_bridge/wire.hpp:
+# ExtHead, ExtPlayer[2], then for P1 and P2 their objects (at most EXT_OBJ_CAP each), each an ExtObj followed by its
+# hurt boxes, attack boxes and one more box per set bit of attack_rot. Never part of a shard.
+EXT_KIND, EXT_FLAG, EXT_OBJ_CAP = 6, 0x80, 256
+EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_BOX = map(Struct, (
+    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<4i"))
+assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_BOX)] == [16,528,48,16]
+EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
+EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT.size + 15*EXT_BOX.size)
+_NO_BOXES = ((0,0,0,0),)*5
+
+@dataclass(frozen=True)
+class ExtFighter:
+    """One player. Offsets are relative to the player object (th123_ai's SWRSAddr.ini, 1.10a)."""
+    frame:int=0                      # +0x144 u32: frames since the motion began
+    image:int=0                      # [+0x150]+0x0A, 4 bytes as the tool reads them (image id in the low 16 bits)
+    frame_flags:int=0                # [+0x150]+0x4C
+    attack_flags:int=0               # [+0x150]+0x50
+    hitstop:int=0                    # +0x196 i16
+    n_attack:int=0; n_hurt:int=0     # +0x1CB / +0x1CC
+    hurt_rot:int=0; attack_rot:int=0 # bit i: the pointer at +0x334+4i / +0x320+4i is not null
+    hurt:tuple=_NO_BOXES             # +0x1D0: (left, top, right, bottom) x 5, as stored
+    attack:tuple=_NO_BOXES           # +0x220
+    attack_rot_box:tuple=_NO_BOXES   # the 16 bytes behind the +0x320 pointer of each attack box (zeros if null)
+    time_stop:int=0                  # +0x4A8 i16
+    correction:int=0                 # +0x4AD u8
+    card_count:int=0                 # +0x5E6 u8: full cards of the gauge
+    combo_rate:float=1.0             # +0x4B0
+    combo_limit:int=0                # +0x4B8 u16
+    card_gauge:int=0                 # +0x5E4 u16: 0..499 towards the next card
+    speed_power:float=1.0            # +0x4D0
+    attack_power:float=1.0           # +0x530
+    defense_power:float=1.0          # +0x534
+    card_cost:tuple=(65535,)*5       # cost stored with each card of the hand (65535: no card)
+    skills:bytes=bytes(16)           # +0x6C4: level per skill id, 0xFF = not available
+    sor_timer:int=0; heal_timer:int=0            # +0x526 / +0x528 i16
+    grimoires:int=0; fans:int=0                  # +0x560 / +0x834 u16
+    dolls:float=0.0; rod:float=0.0               # +0x840 / +0x844 (floats in the game)
+    dragon_star:int=0; drops:int=0; drop_timer:int=0   # +0x84E / +0x850 / +0x852 u16
+    key_valid:int=0                  # 0: no keymap manager (COM), 1: read from it, 2: the bridge's own input
+    tail_len:int=0                   # bytes of `tail` that exist for this character
+    keys:tuple=(0,)*8                # key manager -> keymap manager +0x38: x axis, y axis, A, B, C, D, AB, BC counters
+    tail:bytes=bytes(160)            # +0x890..: the character-specific part of the object, zero padded
+
+@dataclass(frozen=True)
+class ExtObject:
+    """One object of a player's object list (+0x6F8), in list order; boxes as stored in the object."""
+    id:int=0                         # address of the object: unique while it lives
+    x:float=0; y:float=0; vx:float=0; vy:float=0
+    frame:int=0; image:int=0; frame_flags:int=0; attack_flags:int=0
+    action:int=0; hp:int=0; hitstop:int=0; direction:int=0
+    n_attack:int=0; n_hurt:int=0; hurt_rot:int=0; attack_rot:int=0
+    active:int=0                     # +0x34C != 0, the condition for being in Frame.objects
+    hurt:tuple=(); attack:tuple=()
+    attack_rot_box:tuple=()          # one per set bit of attack_rot, lowest bit first
+
+@dataclass(frozen=True)
+class Ext:
+    seq:int
+    time:int=0                       # 0x008985D8 u32: the game's frame counter
+    stage:int=0                      # 0x008971CE u8: loaded stage (the tool's stage_number)
+    stage2:int=0                     # 0x00899D0C u8: selected stage
+    bgm:int=0                        # 0x00899D0D u8
+    flags:int=0
+    players:tuple=(ExtFighter(),ExtFighter())
+    objects:tuple=((),())            # per player, at most EXT_OBJ_CAP each
+    object_totals:tuple=(0,0)        # length of each object list in the game
+
+def _ext_boxes(o):
+    nh,na=min(o.n_hurt,5),min(o.n_attack,5)
+    return nh,na,[k for k in range(na) if o.attack_rot>>k&1]
+
+def encode_ext(e):
+    if len(e.players)!=2 or len(e.objects)!=2 or any(len(o)>EXT_OBJ_CAP for o in e.objects): raise ValueError("ext cardinality")
+    data=bytearray(EXT_HEAD.pack(e.time,e.stage,e.stage2,e.bgm,e.flags,*e.object_totals,*map(len,e.objects)))
+    for p in e.players:
+        v=astuple(p)
+        data.extend(EXT_PLAYER.pack(*v[:9],*(c for g in v[9:12] for b in g for c in b),*v[12:21],*v[21],*v[22:34],*v[34],v[35]))
+    for objs in e.objects:
+        for o in objs:
+            nh,na,rot=_ext_boxes(o)
+            if (len(o.hurt),len(o.attack),len(o.attack_rot_box))!=(nh,na,len(rot)): raise ValueError("ext object boxes")
+            data.extend(EXT_OBJECT.pack(*astuple(o)[:18]))
+            for b in (*o.hurt,*o.attack,*o.attack_rot_box): data.extend(EXT_BOX.pack(*b))
+    return packet(EXT_KIND,e.seq,data)
+
+def decode_ext(seq,data):
+    if not EXT_MIN<=len(data)<=EXT_MAX: raise ValueError("ext size")
+    time,stage,stage2,bgm,flags,t0,t1,n0,n1=EXT_HEAD.unpack_from(data)
+    if max(n0,n1)>EXT_OBJ_CAP or n0>t0 or n1>t1: raise ValueError("ext object count")
+    ps=[]
+    for offset in (EXT_HEAD.size,EXT_HEAD.size+EXT_PLAYER.size):
+        v=EXT_PLAYER.unpack_from(data,offset)
+        boxes=[tuple(tuple(v[9+20*g+4*i:13+20*g+4*i]) for i in range(5)) for g in range(3)]
+        ps.append(ExtFighter(*v[:9],*boxes,*v[69:78],v[78:83],*v[83:95],v[95:103],v[103]))
+    pos=EXT_MIN; objects=[]
+    for n in (n0,n1):
+        objs=[]
+        for _ in range(n):
+            if pos+EXT_OBJECT.size>len(data): raise ValueError("ext object span")
+            o=ExtObject(*EXT_OBJECT.unpack_from(data,pos)); pos+=EXT_OBJECT.size
+            nh,na,rot=_ext_boxes(o); count=nh+na+len(rot)
+            if pos+count*EXT_BOX.size>len(data): raise ValueError("ext object span")
+            b=[EXT_BOX.unpack_from(data,pos+EXT_BOX.size*i) for i in range(count)]; pos+=count*EXT_BOX.size
+            objs.append(replace(o,hurt=tuple(b[:nh]),attack=tuple(b[nh:nh+na]),attack_rot_box=tuple(b[nh+na:])) if count else o)
+        objects.append(tuple(objs))
+    if pos!=len(data): raise ValueError("ext object span")
+    return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1))
+
+def packet(kind, seq, payload):
+    return HEADER.pack(MAGIC,VERSION,kind,len(payload),seq)+payload
+
+def encode(f):
+    if len(f.objects)>CAP or len(f.players)!=2: raise ValueError("frame cardinality")
+    data=bytearray(PREFIX.pack(f.weather,len(f.objects),f.displayed_weather,f.weather_counter,
+        f.scene_id,f.sub_mode,f.match_state,f.current_round,f.p1_wins,f.p2_wins))
+    for p in f.players:
+        v=astuple(p)
+        data.extend(PLAYER.pack(*v[:16],*v[16],*v[17:]))
+    for o in f.objects: data.extend(OBJECT.pack(*astuple(o)))
+    return packet(2,f.seq,data)
+
+def decode(seq,data):
+    if len(data)<FRAME_SIZE: raise ValueError("short frame")
+    w,n,*meta=PREFIX.unpack_from(data)
+    if n>CAP or len(data)!=FRAME_SIZE+OBJECT.size*n: raise ValueError("object span")
+    ps=[]
+    for offset in (PREFIX.size,PREFIX.size+PLAYER.size):
+        v=PLAYER.unpack_from(data,offset)
+        ps.append(Fighter(*v[:16],v[16:21],*v[21:]))
+    return Frame(seq,w,tuple(ps),tuple(Object(*o) for o in OBJECT.iter_unpack(data[FRAME_SIZE:])),*meta)
+
+def exact(sock,n):
+    b=bytearray()
+    while len(b)<n:
+        part=sock.recv(n-len(b))
+        if not part: raise EOFError("bridge disconnected")
+        b.extend(part)
+    return bytes(b)
+
+def receive(sock):
+    m,v,k,n,seq=HEADER.unpack(exact(sock,16))
+    if (m,v)!=(MAGIC,VERSION) or k not in (1,2,3,4,5,EXT_KIND): raise ValueError("bad header")
+    if k==EXT_KIND:
+        if not EXT_MIN<=n<=EXT_MAX: raise ValueError("bad size")
+    elif (k==2 and not FRAME_SIZE<=n<=FRAME_SIZE+CAP*OBJECT.size) or (k!=2 and n!={1:4,3:3,4:1,5:6}[k]): raise ValueError("bad size")
+    return k,seq,exact(sock,n)
+
+def frame(sock):
+    k,s,b=receive(sock)
+    if k!=2: raise ValueError("expected frame")
+    return decode(s,b)
+
+def frame_ext(sock):
+    """A frame and the extension packet that follows it (a bridge whose handshake carried EXT_FLAG)."""
+    f=frame(sock)
+    k,s,b=receive(sock)
+    if k!=EXT_KIND or s!=f.seq: raise ValueError("expected extension packet")
+    return f,decode_ext(s,b)
+
+def handshake(sock,ext=False):
+    """-> (mode, side). ext=True: the bridge must announce extension packets (EXT_FLAG); without it a bridge that
+    announces them is refused like any other unknown mode."""
+    k,_,b=receive(sock)
+    if k!=1: raise ValueError("expected handshake")
+    mode,side,cap=HELLO.unpack(b)
+    if ext:
+        if not mode&EXT_FLAG:
+            raise ValueError("bridge sends no extension packets (soku_bridge.dll too old, or SOKU_BRIDGE_EXT is not 1)")
+        mode&=~EXT_FLAG
+    if mode>4 or side>1 or cap!=CAP: raise ValueError("incompatible capabilities")
+    return mode,side

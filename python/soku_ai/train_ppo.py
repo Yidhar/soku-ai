@@ -1,0 +1,1102 @@
+"""Synchronous recurrent KL-PPO over independently progressing native BO3 workers.
+
+Phase 9 (v8) upgrades:
+- Pre-flight BC hard gate check (`*.bc_gate.json` `passed: true` + SHA-256 match for v8 BC init,
+  unless `--allow-failed-bc-gate`).
+- Allows `--eval-pool` with `--com-fraction > 0` (defaults to 0.25 COM mix on v8 league runs).
+- Learner-hoisted batched critic V(s_t) + exact V(h_T, s_T) bootstrap + persistent `anchor_h[W, d]`
+  (`--hoist-critic-anchor`, on by default for v8).
+- Optional Phase B lazy standby double-buffer (`--standby-workers`) enabling <5ms BO3 swaps and
+  zero-restart validation on guaranteed-free worker dirs via `pause_standby()`/`resume_standby()`.
+- Defensive-only `kl_threat_scale` (default 2.0 for v8, never applied to `opp_is_crushed`).
+- Anti-optimism 1-wave validation (`evaluate_suite`: hard-bans 0-PPO BC opponents, production-parity
+  v4/v8 inference, separate neural + Lunatic COM + <1s Tier C probes), strict multi-metric `best.pt`
+  hard gate (`[BEST_BLOCKED]`), rolling `[ALARM]`/`[WARN]`, and calibrated `--auto-stop` (`early_stop.json`,
+  CLI exit code 2).
+"""
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+import hashlib
+import json
+import math
+from pathlib import Path
+import shutil
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+import torch
+from .evaluation import (
+    LUNATIC_COM_GAUNTLET_6,
+    LUNATIC_COM_GAUNTLET_8,
+    ROSTER,
+    evaluate,
+    evaluate_suite,
+    validate_neural_opponents,
+)
+from .model import (
+    SokuActorCritic,
+    checkpoint_feature_version,
+    checkpoint_infer_elo,
+    checkpoint_opp_pred,
+    upgrade_v4_to_v5,
+    upgrade_v4_to_v6,
+)
+from .opp_pred import HORIZON, N_CLASSES
+from .policy import load_policy, positive_aggression
+from .ppo import compute_hoisted_critic_and_anchor, parameter_groups, update
+from .rewards import RLReward
+from .rollout import close_slot, collect, initialize, pause_standby, pfsp_weights, resume_standby
+from .telemetry import (
+    Metrics,
+    check_rollout_alarms,
+    check_val_alarms,
+    compute_composite_score,
+    evaluate_ppo_best_gate,
+    should_early_stop,
+)
+
+
+DEFAULT_PROBE_BUNDLE = Path("data/probes/raw_val_probes.npz")
+
+DEFAULTS = dict(
+    schedule="vscom",
+    p1_char=0,
+    difficulties=(1, 2, 3),
+    opponents=ROSTER,
+    kl_anchor="data/reimu_bc_v3.pt",
+    target=None,
+    com_fraction=.5,
+    promote_rate=.75,
+    promote_streak=2,
+    workers=4,
+    rollout_steps=1024,
+    chunk=32,
+    batch_chunks=8,
+    epochs=2,
+    train_threads=8,
+    lr=3e-5,
+    entropy_coef=.001,
+    kl_coef=.08,
+    kl_final=.025,
+    anneal_steps=3000000,
+    snapshot_every=50,
+    eval_every=50,
+    eval_matches=16,
+    eval_com_matches=0,
+    allow_eval_overlap=False,
+    async_sampling=False,
+    seed=7,
+    critic_lr=5e-4,
+    vf_coef=10.,
+    gamma=.995,
+    gae_lambda=.95,
+    netplay_input_delay=None,
+    clip=.2,
+    critic_warmup=0,
+    kl_btn_scale=1.,
+    kl_dir_scale=1.,
+    kl_threat_scale=None,
+    entropy_btn_scale=1.,
+    prioritize_com=False,
+    reward_profile="default",
+    aggression=1.,
+    aggression_range=None,
+    eval_pool=None,
+    eval_com_opponents=None,
+    eval_com_difficulty=3,
+    probe_bundle=None,
+    hoist_critic_anchor=None,
+    standby_workers=False,
+    prod_opponent_parity=None,
+    random_decks=False,
+    random_skill_decks=0.,
+    deck_pool=None,
+    pool_p1=0.,
+    pool_p2=0.,
+    allow_bc_eval=None,
+    strict_best_gate=None,
+    auto_stop=None,
+    infer_elo=None,
+    opp_pred_coef=0.,
+    opp_pred_lr=1e-3,
+    script_com=False,
+)
+
+# PFSP records of the scripted stand-ins live in state["com_pool"] next to those of the built-in COM, under this
+# "difficulty" (the COM has 0..3), so the two kinds of opponent never share a record.
+SCRIPT_COM_KEY = -1
+
+
+def atomic_save(path, payload):
+    tmp = path.with_suffix(".tmp")
+    try:
+        torch.save(payload, tmp)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _file_sha256(path: Path) -> str:
+    with Path(path).open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def verify_bc_gate(init_from, ck, *, bc_gate_json=None, allow_failed_bc_gate=False):
+    """Enforce pre-PPO BC hard gate (`passed: true` + matching checkpoint SHA-256)."""
+    if allow_failed_bc_gate:
+        return None
+    fv = checkpoint_feature_version(ck)
+    is_bc = "training" not in ck
+    gate_path = None
+    if bc_gate_json:
+        gate_path = Path(bc_gate_json)
+        if not gate_path.is_file():
+            raise FileNotFoundError(f"--bc-gate-json not found: {gate_path}")
+    elif fv >= 8 and is_bc:
+        p_init = Path(init_from)
+        for cand in (p_init.with_suffix(".bc_gate.json"), p_init.with_name("bc_gate.json")):
+            if cand.is_file():
+                gate_path = cand
+                break
+        if gate_path is None:
+            raise ValueError(
+                f"v8 BC checkpoint requires passing .bc_gate.json before PPO "
+                f"(run scripts/audit_bc.py --gate or pass --allow-failed-bc-gate): {init_from}"
+            )
+    else:
+        return None
+
+    data = json.loads(gate_path.read_text(encoding="utf8"))
+    if data.get("passed") is not True:
+        raise ValueError(
+            f"BC gate FAILED ({gate_path}): {data.get('reasons', [])}; "
+            f"pass --allow-failed-bc-gate to override"
+        )
+    expected_sha = data.get("checkpoint_sha256")
+    if expected_sha:
+        actual_sha = _file_sha256(Path(init_from))
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"BC gate SHA-256 mismatch for {init_from} vs {gate_path}; "
+                f"re-run scripts/audit_bc.py --gate"
+            )
+    return data
+
+
+def training_state(ck, opt, fresh=False):
+    if "training" in ck and not fresh:
+        saved = ck["optimizer"]
+        # Phase 3B used one Adam group. Keep counters/curriculum/RNG, but do
+        # not attach old moments to differently ordered parameters.
+        if len(saved["param_groups"]) == len(opt.param_groups):
+            opt.load_state_dict(saved)
+        torch.set_rng_state(ck["rng"])
+        return ck["training"]
+    return dict(global_steps=0, updates=0, stage=0, streak=0, best=None, pool={})
+
+
+def initialize_critic(net, ck, reinit=False):
+    if "training" in ck and not reinit:
+        return False
+    net.critic.load_state_dict(net.actor.state_dict())
+    if reinit:
+        for layer in net.value:
+            if hasattr(layer, "reset_parameters"):
+                layer.reset_parameters()
+    return True
+
+
+def com_weights(state, difficulty, opponents):
+    pool = state.get("com_pool", {})
+    return pfsp_weights([pool.get((difficulty, c), (0, 0)) for c in opponents], floor=.15)
+
+
+def record_episodes(state, episodes, prioritize_com):
+    for ep in episodes:
+        if not ep["complete"]:
+            continue
+        if ep["mode"] == "vscom" and prioritize_com:
+            key = (SCRIPT_COM_KEY if ep.get("script") else ep["difficulty"], ep["opponent_char"])
+            record = state.setdefault("com_pool", {}).setdefault(key, [0, 0])
+        else:
+            record = state["pool"].get(ep["opponent"])
+        if record is not None:
+            record[0] += ep["win"]
+            record[1] += 1
+
+
+def freeze_input(path, out):
+    """Content-address imported policies so a concurrent run replacing latest.pt
+    cannot silently change the anchor, fixed target or the meaning of a PFSP row.
+    """
+    dest = out / "frozen"
+    dest.mkdir(exist_ok=True)
+    tmp = dest / "import.tmp"
+    try:
+        shutil.copyfile(path, tmp)
+        with tmp.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        result = dest / (digest + ".pt")
+        if not result.exists():
+            tmp.replace(result)
+        return str(result)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def csv_int(s):
+    return tuple(map(int, s.split(",")))
+
+
+def csv_int_or_none(s):
+    if s is None or s.strip().lower() in ("", "none", "off"):
+        return ()
+    return tuple(map(int, s.split(",")))
+
+
+def aggression_range(s):
+    lo, hi = map(positive_aggression, s.split(","))
+    if lo > hi:
+        raise ValueError("aggression range must be ordered")
+    return lo, hi
+
+
+def record_validation(state, score, schedule, stages, threshold, required, *, promote_value=None, eligible=True):
+    """Compare on the same validation task. Promotion needs consecutive suites, not training KOs.
+
+    `promote_value` is the raw win rate compared against `threshold` (defaults to score[1] for the
+    legacy single-suite path). An ineligible validation (failed strict gate) cannot become best and
+    breaks the promotion streak.
+    """
+    best = bool(eligible) and (state["best"] is None or score > state["best"])
+    if best:
+        state["best"] = score
+    if schedule == "vscom" and state["stage"] + 1 < stages:
+        pv = score[1] if promote_value is None else promote_value
+        state["streak"] = state["streak"] + 1 if (eligible and pv is not None and pv >= threshold) else 0
+        if state["streak"] >= required:
+            state["stage"] += 1
+            state["streak"] = 0
+    return best
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--init-from", default="data/reimu_bc_v3.pt")
+    p.add_argument("--kl-anchor")
+    p.add_argument("--p1-char", type=int, choices=range(20), help="learner character (default 0; inherited on resume)")
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--schedule", choices=("vscom", "league", "exploiter"))
+    p.add_argument("--target", help="immutable main snapshot for exploiter selfplay")
+    p.add_argument("--exploiter-bonus", action=argparse.BooleanOptionalAction, default=True,
+                   help="exploiter schedule: pay the extra per-hit bonus (default, as before); --no-exploiter-bonus "
+                        "leaves the exploiter with the plain reward profile")
+    p.add_argument("--opponent-pool", nargs="+", default=[], help="frozen checkpoint paths")
+    p.add_argument("--eval-pool", nargs="+", help="validate against these frozen neural policies")
+    p.add_argument("--eval-com-opponents", type=csv_int_or_none,
+                   help="Lunatic COM gauntlet char IDs for 1-wave validation (or 'none' to disable)")
+    p.add_argument("--eval-com-difficulty", type=int, choices=range(4),
+                   help="COM difficulty for 1-wave validation gauntlet (default 3=Lunatic)")
+    p.add_argument("--probe-bundle", help="path to raw_val_probes.npz for <1s Tier C probes (or 'none')")
+    p.add_argument("--bc-gate-json", help="explicit BC gate JSON to verify before PPO launch")
+    p.add_argument("--allow-failed-bc-gate", action="store_true",
+                   help="bypass pre-PPO BC gate check (debug/ablation only)")
+    p.add_argument("--aggression", type=positive_aggression)
+    p.add_argument("--aggression-range", type=aggression_range, metavar="LO,HI")
+    p.add_argument("--com-fraction", type=float, default=.5)
+    p.add_argument("--difficulties", type=csv_int)
+    p.add_argument("--opponents", type=csv_int)
+    p.add_argument("--promote-rate", type=float, default=.75)
+    p.add_argument("--promote-streak", type=int, default=2)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--rollout-steps", type=int, default=1024)
+    p.add_argument("--updates", type=int, default=1000, help="additional rollout/update cycles")
+    p.add_argument("--chunk", type=int, default=32)
+    p.add_argument("--batch-chunks", type=int, default=8)
+    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--train-threads", type=int, default=8)
+    p.add_argument("--lr", type=float, default=3e-5)
+    p.add_argument("--critic-lr", type=float, help="critic encoder and value head Adam LR (default 5e-4)")
+    p.add_argument("--vf-coef", type=float)
+    p.add_argument("--gamma", type=float)
+    p.add_argument("--netplay-input-delay", type=int, metavar="N",
+                   help="train for netplay: the learner sees the current frame (no observation delay) and its inputs "
+                        "take effect N frames after it decides them; stored in the checkpoint, so validation, "
+                        "pool play and the live agent use the same condition")
+    p.add_argument("--gae-lambda", type=float)
+    p.add_argument("--clip", type=float)
+    p.add_argument("--reward-profile", choices=tuple(RLReward.PROFILES))
+    p.add_argument("--critic-warmup", type=int, help="critic-only updates at start or explicit reinit")
+    p.add_argument("--reinit-critic-from-actor", action="store_true",
+                   help="copy actor encoder to critic and reset value head and critic moments")
+    p.add_argument("--kl-btn-scale", type=float)
+    p.add_argument("--kl-dir-scale", type=float)
+    p.add_argument("--kl-threat-scale", type=float,
+                   help="defensive-only KL multiplier on threat frames (default 2.0 for v8, 1.0 legacy)")
+    p.add_argument("--entropy-btn-scale", type=float)
+    p.add_argument("--opp-pred-coef", type=float,
+                   help="weight of the auxiliary loss that makes the actor features predict the opponent's action "
+                        "class 15 frames ahead (default 0 = off: no head, no labels; inherited on resume)")
+    p.add_argument("--opp-pred-lr", type=float,
+                   help="learning rate of the prediction head itself (default 1e-3; the backbone keeps --lr)")
+    p.add_argument("--infer-elo", type=float,
+                   help="inference ELO conditioning (default 2000 for v8, 2200 legacy)")
+    p.add_argument("--hoist-critic-anchor", action=argparse.BooleanOptionalAction,
+                   help="hoist critic & anchor forward to batched learner pass (default True for v8)")
+    p.add_argument("--standby-workers", action=argparse.BooleanOptionalAction,
+                   help="enable Phase B lazy standby double-buffer on workers W..2W-1")
+    p.add_argument("--prod-opponent-parity", action=argparse.BooleanOptionalAction,
+                   help="run neural opponents with production InferenceSpec (v4 T=0.7+guard_gate; default True for v8)")
+    p.add_argument("--script-com", action=argparse.BooleanOptionalAction,
+                   help="play the COM share of training (--com-fraction, vscom) and the COM gauntlet of the "
+                        "validation against the th123_ai script of the opponent character instead of the "
+                        "built-in COM (default off; inherited on resume; the validation then reports com_script)")
+    p.add_argument("--random-decks", action=argparse.BooleanOptionalAction,
+                   help="training matches: each side plays a random one of its four tournament decks "
+                        "(validation keeps deck 1)")
+    p.add_argument("--deck-pool", help="per-character pool of real players' decks (scripts/build_deck_pool.py)")
+    p.add_argument("--pool-p2", type=float, metavar="P", help="probability that the opponent plays a deck from --deck-pool")
+    p.add_argument("--pool-p1", type=float, metavar="P", help="probability that the learner plays a deck from --deck-pool")
+    p.add_argument("--random-skill-decks", type=float, metavar="P",
+                   help="probability that a model opponent brings a random set of skill cards (one variant per "
+                        "skill slot) instead of a tournament deck; default 0")
+    p.add_argument("--allow-bc-eval", action=argparse.BooleanOptionalAction,
+                   help="allow 0-PPO BC checkpoints in --eval-pool (default False for v8)")
+    p.add_argument("--strict-best-gate", action=argparse.BooleanOptionalAction,
+                   help="enforce multi-metric hard gate before promoting best.pt (default True for v8)")
+    p.add_argument("--auto-stop", action=argparse.BooleanOptionalAction,
+                   help="auto-early-stop on sustained collapse / stagnation / overcook (default True for v8)")
+    p.add_argument("--upgrade-v5", action="store_true",
+                   help="zero-shock warm-start a v4 checkpoint into v5 (17-dim prev_action GRU)")
+    p.add_argument("--upgrade-v6", action="store_true",
+                   help="warm-start a v4 checkpoint into v6 (hold duration head)")
+    p.add_argument("--prioritize-com", action=argparse.BooleanOptionalAction,
+                   help="sample COM opponents by smoothed BO3 loss rate")
+    p.add_argument("--entropy-coef", type=float, default=.001)
+    p.add_argument("--kl-coef", type=float, default=.08)
+    p.add_argument("--kl-final", type=float, default=.025)
+    p.add_argument("--anneal-steps", type=int, default=3000000)
+    p.add_argument("--snapshot-every", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=50, help="0 disables held-out native games/best")
+    p.add_argument("--eval-matches", type=int, default=16,
+                   help="neural BO3s per validation (cycled over --eval-pool; at least one per entry)")
+    p.add_argument("--eval-com-matches", type=int,
+                   help="Lunatic COM BO3s per validation (cycled over the gauntlet; 0 = one per entry)")
+    p.add_argument("--async-sampling", action=argparse.BooleanOptionalAction,
+                   help="overlap rollout collection with the PPO update (one-version policy lag, ~1.6-1.9x fps)")
+    p.add_argument("--allow-eval-overlap", action=argparse.BooleanOptionalAction,
+                   help="permit --eval-pool entries that are also training opponents (biased validation)")
+    p.add_argument("--fresh", action="store_true", help="initialize weights only, e.g. a new exploiter")
+    p.add_argument("--seed", type=int, default=7)
+    # Distinguish "not specified" from an intentional CLI override on resume.
+    p.set_defaults(**dict.fromkeys(DEFAULTS))
+    return p
+
+
+def _compact_rollout_row(row):
+    return dict(
+        update=row["update"],
+        self_guard_eps=row.get("self_guard_eps", 0),
+        self_clean_hit_eps=row.get("self_clean_hit_eps", 0),
+        guard_rate=row.get("guard_rate", 0.0),
+        self_crushes_per_round=row.get("self_crushes_per_round", 0.0),
+        entropy=row.get("entropy", 3.0),
+        top3=row.get("top3", 0.0),
+        entropy_dir=row.get("entropy_dir", 1.0),
+        far_whiff_a_per_min=row.get("far_whiff_a_per_min", 0.0),
+        a_hold_gt10f_rate=row.get("a_hold_gt10f_rate", 0.0),
+        hold_hist=row.get("hold_hist"),
+        entropy_hold=row.get("entropy_hold", 1.0),
+        kl=row.get("kl", 0.0),
+        kl_dir=row.get("kl_dir", 0.0),
+        explained_variance=row.get("explained_variance", 0.0),
+    )
+
+
+def train(a):
+    from .worker import worker_lock
+    out = a.out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with worker_lock(out):
+        return _train(a)
+
+
+def _train(a):
+    net, weights, ck = load_policy(a.init_from)
+    upgraded = False
+    had_training = "training" in ck
+    if getattr(a, "upgrade_v6", False) and ck["config"].get("feature_version") == 4:
+        ck = upgrade_v4_to_v6(ck)
+        net = SokuActorCritic(ck["config"]["d"], 6, checkpoint_opp_pred(ck)).eval()
+        net.load_state_dict(ck["model_state_dict"])
+        upgraded = True
+    elif getattr(a, "upgrade_v5", False) and ck["config"].get("feature_version") == 4:
+        ck = upgrade_v4_to_v5(ck)
+        net = SokuActorCritic(ck["config"]["d"], 5, checkpoint_opp_pred(ck)).eval()
+        net.load_state_dict(ck["model_state_dict"])
+        upgraded = True
+
+    is_v8 = (net.feature_version >= 8)
+
+    # Pre-flight BC hard gate check (v8 BC init or explicit --bc-gate-json)
+    verify_bc_gate(
+        a.init_from,
+        ck,
+        bc_gate_json=getattr(a, "bc_gate_json", None),
+        allow_failed_bc_gate=bool(getattr(a, "allow_failed_bc_gate", False)),
+    )
+
+    settings = {} if (a.fresh or upgraded) else ck.get("training", {}).get("settings", {})
+    if not a.fresh and not upgraded and "training" in ck:
+        # Older PPO runs always used Reimu, regardless of their BC initializer.
+        settings = {"p1_char": 0, **settings}
+
+    # A pool-only invocation must not silently fall back to the vscom curriculum.
+    if a.eval_pool and not settings:
+        if a.schedule is None:
+            a.schedule = "league"
+        if a.com_fraction is None:
+            a.com_fraction = 0.25 if is_v8 else 0.0
+
+    for key, default in DEFAULTS.items():
+        if getattr(a, key) is None:
+            setattr(a, key, settings.get(key, default))
+
+    # Version-aware smart defaults (preserve 100% legacy fv<=7 behavior while enabling Phase 9 defaults on v8)
+    if a.kl_threat_scale is None:
+        a.kl_threat_scale = 2.0 if is_v8 else 1.0
+    if a.hoist_critic_anchor is None:
+        a.hoist_critic_anchor = bool(is_v8)
+    if a.prod_opponent_parity is None:
+        a.prod_opponent_parity = bool(is_v8)
+    if a.allow_bc_eval is None:
+        a.allow_bc_eval = not is_v8
+    if a.strict_best_gate is None:
+        a.strict_best_gate = bool(is_v8)
+    if a.auto_stop is None:
+        a.auto_stop = bool(is_v8)
+    if a.infer_elo is None:
+        a.infer_elo = float(checkpoint_infer_elo(ck))
+    if a.eval_com_opponents is None:
+        if is_v8 and a.schedule in ("league", "exploiter"):
+            a.eval_com_opponents = LUNATIC_COM_GAUNTLET_8 if a.workers >= 16 else LUNATIC_COM_GAUNTLET_6
+        else:
+            a.eval_com_opponents = ()
+    else:
+        a.eval_com_opponents = tuple(int(c) for c in a.eval_com_opponents)
+    if a.probe_bundle is None:
+        if is_v8 and DEFAULT_PROBE_BUNDLE.is_file():
+            a.probe_bundle = str(DEFAULT_PROBE_BUNDLE.resolve())
+        else:
+            a.probe_bundle = None
+    elif isinstance(a.probe_bundle, str) and a.probe_bundle.strip().lower() in ("", "none", "off"):
+        a.probe_bundle = None
+    else:
+        a.probe_bundle = str(Path(a.probe_bundle).resolve())
+
+    # `opponents` (which characters the COM and character-agnostic pool models play) may widen on resume: it only
+    # changes who the learner meets from here on, validation has its own --eval-com-opponents, and the per-character
+    # COM records simply gain entries.
+    if any(k in settings and settings[k] != getattr(a, k) for k in ("schedule", "difficulties", "p1_char")):
+        raise ValueError("changed curriculum/validation task: initialize a new --out-dir with --fresh")
+    if (
+        min(
+            a.updates, a.rollout_steps, a.chunk, a.epochs, a.batch_chunks, a.train_threads,
+            a.anneal_steps, a.snapshot_every, a.eval_matches, a.promote_streak,
+        ) < 1
+        or not 1 <= a.workers <= 64
+        or (a.standby_workers and a.workers * 2 > 64)
+        or a.rollout_steps % a.chunk
+        or a.eval_every < 0
+        or a.eval_com_matches < 0
+        or not 0 <= a.com_fraction <= 1
+        or not 0 <= a.promote_rate <= 1
+        or min(a.kl_coef, a.kl_final, a.entropy_coef, a.opp_pred_coef) < 0
+        or a.lr <= 0
+        or not all(
+            math.isfinite(x)
+            for x in (
+                a.lr, a.critic_lr, a.vf_coef, a.kl_btn_scale, a.kl_dir_scale,
+                a.kl_threat_scale, a.entropy_btn_scale, a.clip, a.infer_elo, a.opp_pred_coef,
+            )
+        )
+        or a.critic_lr <= 0
+        or a.vf_coef <= 0
+        or min(a.kl_btn_scale, a.kl_dir_scale, a.kl_threat_scale, a.entropy_btn_scale) < 0
+        or not 0 <= a.gamma <= 1
+        or not 0 <= a.gae_lambda <= 1
+        or not 0 < a.clip < 1
+        or a.critic_warmup < 0
+        or not a.difficulties
+        or any(i not in range(4) for i in a.difficulties)
+        or not a.opponents
+        or any(i not in range(20) for i in a.opponents)
+        or any(i not in range(20) for i in a.eval_com_opponents)
+        or a.eval_com_difficulty not in range(4)
+    ):
+        raise ValueError("invalid schedule, rollout, or optimizer arguments")
+    if a.schedule == "exploiter" and not a.target:
+        raise ValueError("--target required")
+
+    torch.set_num_threads(a.train_threads)
+    torch.manual_seed(a.seed)
+    cfg = {**ck["config"], "character": a.p1_char}
+    if a.netplay_input_delay is not None:
+        if not 0 <= a.netplay_input_delay <= 10:
+            raise ValueError("--netplay-input-delay must be in 0..10")
+        cfg.update(delay=0, delay_min=0, input_delay=int(a.netplay_input_delay))
+    if is_v8:
+        cfg["infer_elo"] = float(a.infer_elo)
+    # Auxiliary opponent-prediction head: a checkpoint that has one keeps it (load_policy built it from the
+    # config); --opp-pred-coef > 0 on a checkpoint without one attaches a freshly initialised head.
+    new_opp_head = a.opp_pred_coef > 0 and net.opp_pred is None
+    if new_opp_head:
+        net.add_opp_pred(N_CLASSES)
+        cfg["opp_pred"] = {"horizon": HORIZON, "classes": N_CLASSES}
+    opp_head = list(net.opp_pred.parameters()) if net.opp_pred is not None else []
+    actor, critic = parameter_groups(net)
+    cont = [net.action_continuity.weight] if net.feature_version == 5 else []
+    cont_ids = {id(p) for p in cont}
+    opp_ids = {id(p) for p in opp_head}
+    actor_main = [p for p in actor if id(p) not in cont_ids and id(p) not in opp_ids]
+    groups = [{"params": actor_main}, {"params": critic}]
+    lrs = [a.lr, a.critic_lr]
+    if cont:
+        groups.append({"params": cont})
+        lrs.append(min(1e-3, a.lr * 10))
+    if opp_head:
+        lrs.append(a.opp_pred_lr)
+        if not new_opp_head:
+            groups.append({"params": opp_head})
+    opt = torch.optim.Adam(groups, lr=a.lr, eps=1e-5)
+    state = training_state(ck, opt, a.fresh or upgraded)
+    if new_opp_head:
+        # Its own last group, added after the saved optimizer state (which has no such group) is restored,
+        # so switching the feature on in a running experiment keeps the Adam moments of everything else.
+        opt.add_param_group({"params": opp_head})
+    if a.prioritize_com:
+        state.setdefault("com_pool", {})
+    # Preserve an already-trained v4 PPO critic across --upgrade-v5 unless explicitly reinitialized.
+    changed = initialize_critic(
+        net,
+        {"training": True} if (upgraded and had_training) else ck,
+        a.reinit_critic_from_actor,
+    )
+    if upgraded:
+        changed = True
+        state["warmup_start"] = state["updates"]
+    elif changed:
+        for p in critic:
+            opt.state.pop(p, None)
+        state["warmup_start"] = state["updates"]
+    for group, lr in zip(opt.param_groups, lrs):
+        group["lr"] = lr
+
+    out = a.out_dir.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    latest = out / "latest.pt"
+    if latest.exists() and (latest != Path(a.init_from).resolve() or a.fresh):
+        raise FileExistsError("use a new --out-dir or resume its latest.pt")
+
+    target = freeze_input(a.target, out) if a.target else None
+    eval_pool = [freeze_input(p, out) for p in a.eval_pool] if a.eval_pool else None
+    # Fail fast if a 0-PPO BC sandbag was put in --eval-pool under anti-optimism gate
+    if eval_pool:
+        validate_neural_opponents(eval_pool, allow_bc_eval=a.allow_bc_eval)
+    if state["best"] is not None and (
+        eval_pool != settings.get("eval_pool") or a.aggression != settings.get("aggression", 1.)
+        # The COM gauntlet is part of the validation score: scripted and built-in opponents do not compare.
+        or bool(a.script_com) != bool(settings.get("script_com", False))
+    ):
+        raise ValueError("changed validation task: use --fresh for a new run")
+
+    paths = [freeze_input(p, out) for p in [a.kl_anchor, *a.opponent_pool]]
+    for key, path in (("kl_anchor", paths[0]), ("target", target)):
+        if settings.get(key) and Path(settings[key]).name != Path(path).name:
+            raise ValueError(f"changed {key}: use --fresh for a new run")
+
+    # Serialize settings with primitive types only (no Path objects -> weights_only=True safe!)
+    saved_settings = {}
+    for key in DEFAULTS:
+        val = getattr(a, key)
+        if isinstance(val, Path):
+            val = str(val)
+        saved_settings[key] = val
+    saved_settings.update(kl_anchor=paths[0], target=target, eval_pool=eval_pool)
+    if not a.opp_pred_coef:
+        del saved_settings["opp_pred_coef"]  # off: the checkpoint is exactly what it was before the flag existed
+        saved_settings.pop("opp_pred_lr", None)
+    if not a.script_com:
+        del saved_settings["script_com"]  # likewise
+    state["settings"] = saved_settings
+
+    old_anchor = settings.get("kl_anchor")
+    if old_anchor != paths[0] and old_anchor in state["pool"]:
+        state["pool"][paths[0]] = state["pool"].pop(old_anchor)
+    for path in paths:
+        state["pool"].setdefault(path, [0, 0])
+    if eval_pool:
+        # Frozen copies are content-addressed (sha256 names), so equal names == identical weights.
+        train_names = {Path(p).name for p in [*state["pool"], *([target] if target else [])]}
+        overlap = sorted(Path(p).name for p in eval_pool if Path(p).name in train_names)
+        if overlap:
+            msg = f"--eval-pool overlaps training opponents/anchor: {overlap}"
+            if not a.allow_eval_overlap:
+                raise ValueError(msg + " (validation would be biased; pass --allow-eval-overlap to accept)")
+            print(f"[WARN] {msg}", file=sys.stderr, flush=True)
+    for path in [*state["pool"], *([target] if target else [])]:
+        if not Path(path).is_file() or Path(path) in (latest, out / "best.pt"):
+            raise ValueError(f"missing or mutable opponent/anchor: {path}; use a frozen snapshot")
+    if state["stage"] >= len(a.difficulties):
+        raise ValueError("resume with the original difficulty list, or use --fresh")
+
+    # Learner-side hoisted anchor setup (when enabled)
+    anchor_net = anchor_w = anchor_h = None
+    anchor_fv = None
+    anchor_elo = 2200.0
+    if a.hoist_critic_anchor:
+        anchor_net, anchor_w, anchor_ck = load_policy(paths[0])
+        if "training" in anchor_ck:
+            raise ValueError("--kl-anchor must be a human BC checkpoint, not a learned PPO policy")
+        anchor_net.requires_grad_(False)
+        anchor_fv = anchor_net.feature_version
+        anchor_elo = checkpoint_infer_elo(anchor_ck)
+        anchor_h = torch.zeros((a.workers, anchor_net.gru.hidden_size), dtype=torch.float32)
+
+    use_suite = bool(is_v8 or a.eval_com_opponents or a.strict_best_gate or a.probe_bundle)
+
+    def payload():
+        return dict(
+            config=cfg,
+            model_state_dict=net.state_dict(),
+            optimizer=opt.state_dict(),
+            training=state,
+            rng=torch.get_rng_state(),
+        )
+
+    current = str(Path(a.init_from).resolve())
+    start = time.perf_counter()
+    start_steps = state["global_steps"]
+    early_stop_info = None
+
+    with ExitStack() as stack:
+        if changed:
+            # Worker values/bootstraps (including rollout zero) must come from
+            # the exact initialized critic, not the unmodified input checkpoint.
+            init_dir = Path(stack.enter_context(TemporaryDirectory(dir=out)))
+            initial = init_dir / "initial.pt"
+            atomic_save(initial, payload())
+            current = str(initial)
+
+        pools = []
+        for i in range(a.workers):
+            standby_i = (a.workers + i) if a.standby_workers else None
+            if a.hoist_critic_anchor or a.standby_workers:
+                init_args = (i, paths[0], a.seed + start_steps, a.hoist_critic_anchor, standby_i, anchor_fv)
+            else:
+                init_args = (i, paths[0], a.seed + start_steps)
+            pools.append(stack.enter_context(ProcessPoolExecutor(1, initializer=initialize, initargs=init_args)))
+
+        def close_games():
+            nonlocal anchor_h
+            # A dead sampler must not prevent healthy slots later in the list
+            # from receiving CLOSE. A dead process also releases its native job.
+            futures = []
+            errors = []
+            for pool in pools:
+                try:
+                    futures.append(pool.submit(close_slot))
+                except Exception as exc:
+                    errors.append(exc)
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception as exc:
+                    errors.append(exc)
+            if anchor_h is not None:
+                anchor_h = torch.zeros_like(anchor_h)
+            if errors:
+                raise ExceptionGroup("sampler cleanup", errors)
+
+        # Runs before shutting down executors, including exceptions and Ctrl-C.
+        stack.callback(close_games)
+
+        def submit_collect(path):
+            stage = state["stage"]
+            difficulty = a.difficulties[stage] if a.schedule == "vscom" else 3
+            com = round(a.workers * a.com_fraction)
+            if a.workers > 1 and 0 < a.com_fraction < 1:
+                com = min(a.workers - 1, max(1, com))
+            futures = []
+            for i, pool in enumerate(pools):
+                dual = a.schedule == "exploiter" or (a.schedule == "league" and i >= com)
+                plan = dict(
+                    dual=dual,
+                    p1_char=a.p1_char,
+                    opponents=a.opponents,
+                    difficulty=difficulty,
+                    pool={target: [0, 0]} if a.schedule == "exploiter" else state["pool"],
+                    aggressive=a.schedule == "exploiter" and a.exploiter_bonus,
+                    reward_profile=a.reward_profile,
+                    aggression=a.aggression,
+                    aggression_range=a.aggression_range,
+                    prod_opponent_parity=a.prod_opponent_parity,
+                    random_decks=a.random_decks,
+                    random_skill_decks=a.random_skill_decks,
+                    deck_pool=a.deck_pool,
+                    pool_p1=a.pool_p1,
+                    pool_p2=a.pool_p2,
+                    infer_elo=a.infer_elo,
+                )
+                if a.opp_pred_coef > 0:
+                    plan["opp_pred"] = cfg["opp_pred"]["horizon"]  # workers attach the labels to their rollouts
+                if a.script_com:
+                    plan["script_com"] = True  # COM matches are played by the scripted AI of that character
+                if a.prioritize_com and not dual:
+                    plan["com_weights"] = com_weights(
+                        state, SCRIPT_COM_KEY if a.script_com else difficulty, a.opponents
+                    )
+                futures.append(pool.submit(collect, path, a.rollout_steps, plan))
+            return futures, stage, difficulty
+
+        # --async-sampling: workers collect rollout k+1 with the pre-update weights while the learner
+        # trains on rollout k (one policy version of lag; PPO's ratio is taken against the stored
+        # behaviour log-probs, so the clipped objective stays correct). Off by default.
+        pending = None
+        for it in range(a.updates):
+            cycle = time.perf_counter()
+            if pending is None:
+                pending = submit_collect(current)
+            futures, stage, difficulty = pending
+            pending = None
+            rolls = [f.result() for f in futures]
+            sampled = time.perf_counter()
+            if a.async_sampling and it + 1 < a.updates:
+                pending = submit_collect(current)
+
+            # Phase A learner-hoisted batched critic V(s_t), exact V(h_T, s_T) bootstrap & persistent anchor_h
+            if a.hoist_critic_anchor and rolls and "hidden_next" in rolls[0]:
+                anchor_h = compute_hoisted_critic_and_anchor(
+                    net,
+                    anchor_net,
+                    anchor_w,
+                    rolls,
+                    anchor_h=anchor_h,
+                    infer_elo=a.infer_elo,
+                    anchor_elo=anchor_elo,
+                )
+            hoisted = time.perf_counter()
+
+            coef = a.kl_coef + (a.kl_final - a.kl_coef) * min(1, state["global_steps"] / a.anneal_steps)
+            is_critic_only = (state["updates"] - state.get("warmup_start", 0)) < a.critic_warmup
+            update_kw = dict(
+                chunk=a.chunk,
+                batch_chunks=a.batch_chunks,
+                epochs=a.epochs,
+                kl_coef=coef,
+                entropy_coef=a.entropy_coef,
+                gamma=a.gamma,
+                gae_lambda=a.gae_lambda,
+                clip=a.clip,
+                vf_coef=a.vf_coef,
+                kl_btn_scale=a.kl_btn_scale,
+                kl_dir_scale=a.kl_dir_scale,
+                entropy_btn_scale=a.entropy_btn_scale,
+                critic_only=is_critic_only,
+            )
+            if a.kl_threat_scale != 1.0 or is_v8:
+                update_kw["kl_threat_scale"] = a.kl_threat_scale
+            if is_v8 or a.infer_elo != 2200.0:
+                update_kw["infer_elo"] = a.infer_elo
+            if a.opp_pred_coef > 0:
+                update_kw["opp_pred_coef"] = a.opp_pred_coef
+            losses = update(net, weights, opt, rolls, **update_kw)
+            learned = time.perf_counter()
+
+            m = Metrics()
+            episodes = []
+            for r in rolls:
+                m.merge(r["metrics"])
+                episodes.extend(r["episodes"])
+            completed = [e for e in episodes if e["complete"]]
+            record_episodes(state, episodes, a.prioritize_com)
+            state["global_steps"] += m.frames
+            state["updates"] += 1
+            step = state["global_steps"]
+            u = state["updates"]
+
+            snap = out / f"snapshot_{step:012}.pt"
+            if u % a.snapshot_every == 0:
+                state["pool"].setdefault(str(snap), [0, 0])
+                atomic_save(snap, payload())
+            atomic_save(latest, payload())
+            if a.async_sampling:
+                # Workers may still be opening the previous behaviour file while we write; rotate
+                # three private copies instead of replacing latest.pt under a reader (Windows).
+                behaviour = out / f"_behaviour_{u % 3}.pt"
+                atomic_save(behaviour, payload())
+                current = str(behaviour)
+            else:
+                current = str(latest)
+
+            row = dict(
+                global_steps=step,
+                update=u,
+                difficulty=difficulty,
+                stage=stage,
+                schedule=a.schedule,
+                kl_coef=coef,
+                sample_seconds=sampled - cycle,
+                hoist_seconds=hoisted - sampled,
+                update_seconds=learned - hoisted,
+                completed_bo3=len(completed),
+                episodes=episodes,
+                orb_breaks=dict(self=m.self_breaks, opponent=m.opp_breaks),
+                win_rate=sum(e["win"] for e in completed) / len(completed) if completed else None,
+                mean_ep_reward=sum(e["reward"] for e in completed) / len(completed) if completed else None,
+                worker_pids=[r["pids"] for r in rolls],
+                worker_opponents=[r["opponents"] for r in rolls],
+                **losses,
+                **m.report(extended=True),
+            )
+            if a.script_com:
+                # Matches started in this update: played by a script / fallen back to the built-in COM because
+                # the character's script could not be used; Lua errors (each restarts the script).
+                for k in ("matches", "fallbacks", "errors"):
+                    row[f"script_com_{k}"] = sum(r.get("script_com", {}).get(k, 0) for r in rolls)
+            if net.has_hold:
+                hh = [sum(r.get("hold_hist", [0, 0, 0, 0])[k] for r in rolls) for k in range(4)]
+                row["hold_hist"] = hh
+
+            # Rolling training alarm monitoring
+            alarm_win = state.setdefault("rollout_alarm_window", [])
+            alarm_win.append(_compact_rollout_row(row))
+            if len(alarm_win) > 20:
+                del alarm_win[:-20]
+            roll_chk = check_rollout_alarms(alarm_win, post_warmup=not is_critic_only)
+            row["alarms"] = roll_chk["alarms"]
+            row["warnings"] = roll_chk["warnings"]
+            roll_hist = state.setdefault("rollout_alarm_history", [])
+            roll_hist.append(dict(update=u, alarms=roll_chk["alarms"]))
+            if len(roll_hist) > 30:
+                del roll_hist[:-30]
+            if roll_chk["alarms"]:
+                print(f"[ALARM] u={u} step={step} alarms={roll_chk['alarms']}", file=sys.stderr, flush=True)
+            if roll_chk["warnings"]:
+                print(f"[WARN] u={u} step={step} warnings={roll_chk['warnings']}", file=sys.stderr, flush=True)
+
+            if a.eval_every and u % a.eval_every == 0:
+                if a.standby_workers:
+                    eval_wids = [pool.submit(pause_standby).result() for pool in pools]
+                else:
+                    # Free these exact slots first. In-flight games were bootstrapped at rollout end;
+                    # they are never entered as validation wins/losses or PFSP observations.
+                    close_games()
+                    eval_wids = list(range(a.workers))
+
+                try:
+                    if not use_suite:
+                        val = evaluate(
+                            latest,
+                            max(a.eval_matches, len(eval_pool or [])),
+                            a.workers,
+                            difficulty,
+                            a.opponents,
+                            True,
+                            False,
+                            a.seed,
+                            target if a.schedule == "exploiter" and not eval_pool else None,
+                            p1_char=a.p1_char,
+                            aggression=a.aggression,
+                            eval_pool=eval_pool,
+                            worker_ids=eval_wids,
+                            prod_opponent_parity=a.prod_opponent_parity,
+                            allow_bc_eval=a.allow_bc_eval,
+                            infer_elo=a.infer_elo,
+                            **(dict(script_com=True) if a.script_com else {}),
+                        )
+                        (out / f"validation_{step}.json").write_text(json.dumps(val, indent=2), encoding="utf8")
+                        score = [difficulty, val["bo3_win_rate"], val["avg_hp_diff"]]
+                        best = record_validation(
+                            state, score, a.schedule, len(a.difficulties), a.promote_rate, a.promote_streak
+                        )
+                        row.update(validation_win_rate=score[1], next_stage=state["stage"], best_promoted=best)
+                    else:
+                        suite_neu = (
+                            eval_pool
+                            if eval_pool
+                            else ([target] if a.schedule == "exploiter" and target else None)
+                        )
+                        suite_com = (
+                            a.eval_com_opponents
+                            if a.eval_com_opponents
+                            else (a.opponents if a.schedule == "vscom" else None)
+                        )
+                        n_neu = max(a.eval_matches, len(suite_neu)) if suite_neu else None
+                        n_com = (
+                            max(a.eval_com_matches or (0 if suite_neu else a.eval_matches), len(suite_com))
+                            if suite_com else None
+                        )
+                        val_diff = difficulty if a.schedule == "vscom" else a.eval_com_difficulty
+                        val = evaluate_suite(
+                            latest,
+                            neural_pool=suite_neu,
+                            neural_matches=n_neu,
+                            com_opponents=suite_com,
+                            com_matches=n_com,
+                            workers=a.workers,
+                            worker_ids=eval_wids,
+                            difficulty=val_diff,
+                            p1_char=a.p1_char,
+                            use_macro=True,
+                            deterministic=False,
+                            seed=a.seed,
+                            aggression=a.aggression,
+                            prod_opponent_parity=a.prod_opponent_parity,
+                            allow_bc_eval=a.allow_bc_eval,
+                            infer_elo=a.infer_elo,
+                            probe_bundle=a.probe_bundle,
+                            probe_threads=a.train_threads,
+                            **(dict(script_com=True) if a.script_com else {}),
+                        )
+                        gate = evaluate_ppo_best_gate(
+                            val.get("neural"),
+                            val.get("com_lunatic"),
+                            val.get("probes"),
+                            p1_char=a.p1_char,
+                            hold_hist=val.get("hold_hist"),
+                            entropy_hold=row.get("entropy_hold") if net.has_hold else None,
+                            combined_rep=val.get("combined"),
+                        )
+                        if val.get("com_script"):
+                            # --script-com: the COM term of the score is the scripted gauntlet (win-rate lower
+                            # bound and HP margin of com_script). The behaviour checks of the gate still run on
+                            # all validation matches; its "Lunatic COM collapse" rule (< 25% wins) is calibrated
+                            # for the built-in COM and is applied only to matches that fell back to it.
+                            gate["score"] = compute_composite_score(val.get("neural"), val["com_script"])
+                            gate["score_com"] = "com_script"
+                        val_alarms = check_val_alarms(
+                            val.get("neural"),
+                            val.get("com_lunatic"),
+                            val.get("probes"),
+                            hold_hist=val.get("hold_hist"),
+                            entropy_hold=row.get("entropy_hold") if net.has_hold else None,
+                            combined_rep=val.get("combined"),
+                        )
+                        val["best_gate"] = gate
+                        val["alarms"] = val_alarms
+                        (out / f"validation_{step}.json").write_text(json.dumps(val, indent=2), encoding="utf8")
+
+                        neu_wr = val["neural"]["bo3_win_rate"] if val.get("neural") else None
+                        com_wr = val["com_lunatic"]["bo3_win_rate"] if val.get("com_lunatic") else None
+                        if val.get("com_script"):
+                            com_wr = val["com_script"]["bo3_win_rate"]
+                        state.setdefault("val_history", []).append(dict(
+                            update=u,
+                            global_steps=step,
+                            passed=gate["passed"],
+                            score=gate["score"],
+                            alarms=val_alarms,
+                            com_win_rate=com_wr,
+                            neural_win_rate=neu_wr,
+                            combined_hp_diff=val.get("avg_hp_diff"),
+                        ))
+
+                        score = [val_diff, gate["score"], float(val.get("avg_hp_diff") or 0.0)]
+                        eligible = not (a.strict_best_gate and not gate["passed"])
+                        if not eligible:
+                            print(
+                                f"[BEST_BLOCKED] u={u} step={step} score={gate['score']:.3f} "
+                                f"reasons={gate['reasons']}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        # Curriculum promotion compares the raw COM win rate (vscom), never the LCB composite.
+                        promote_wr = com_wr if com_wr is not None else val.get("bo3_win_rate")
+                        best = record_validation(
+                            state, score, a.schedule, len(a.difficulties), a.promote_rate, a.promote_streak,
+                            promote_value=promote_wr, eligible=eligible,
+                        )
+                        if val_alarms:
+                            print(f"[ALARM] val u={u} step={step} alarms={val_alarms}", file=sys.stderr, flush=True)
+                        row.update(
+                            validation_win_rate=val["bo3_win_rate"],
+                            validation_neural_win_rate=neu_wr,
+                            validation_com_win_rate=com_wr,
+                            validation_score=gate["score"],
+                            validation_gate_passed=gate["passed"],
+                            validation_gate_reasons=gate["reasons"],
+                            validation_advisories=gate.get("advisories", []),
+                            validation_alarms=val_alarms,
+                            next_stage=state["stage"],
+                            best_promoted=best,
+                        )
+                finally:
+                    if a.standby_workers:
+                        for pool in pools:
+                            pool.submit(resume_standby).result()
+
+                if best:
+                    atomic_save(out / "best.pt", payload())
+                atomic_save(latest, payload())
+                if u % a.snapshot_every == 0:
+                    atomic_save(snap, payload())
+
+            # Calibrated auto-early-stop check
+            if a.auto_stop:
+                best_obj = state.get("best")
+                best_sc = (
+                    float(best_obj[1])
+                    if isinstance(best_obj, (list, tuple)) and len(best_obj) >= 2
+                    else (float(best_obj) if isinstance(best_obj, (int, float)) else None)
+                )
+                stop_now, stop_reason = should_early_stop(
+                    state.get("val_history", []),
+                    state.get("rollout_alarm_history", []),
+                    has_best=(best_obj is not None),
+                    best_score=best_sc,
+                )
+                if stop_now:
+                    early_stop_info = dict(
+                        stopped=True,
+                        reason=stop_reason,
+                        update=u,
+                        global_steps=step,
+                        has_best=(best_obj is not None),
+                        best_score=best_sc,
+                        val_history=state.get("val_history", [])[-5:],
+                        last_rollout_alarms=roll_chk["alarms"],
+                    )
+                    (out / "early_stop.json").write_text(json.dumps(early_stop_info, indent=2), encoding="utf8")
+                    row["early_stop"] = early_stop_info
+                    print(f"[EARLY_STOP] u={u} step={step} reason={stop_reason}", file=sys.stderr, flush=True)
+
+            row["fps"] = m.frames / max(time.perf_counter() - cycle, 1e-6)
+            row["run_fps"] = (step - start_steps) / max(time.perf_counter() - start, 1e-6)
+            line = json.dumps(row, allow_nan=False)
+            with (out / "metrics.jsonl").open("a", encoding="utf8") as f:
+                print(line, file=f)
+            print(line, flush=True)
+
+            if early_stop_info is not None:
+                break
+
+    seconds = time.perf_counter() - start
+    summary = dict(
+        frames=state["global_steps"] - start_steps,
+        wall_seconds=seconds,
+        end_to_end_fps=(state["global_steps"] - start_steps) / max(seconds, 1e-6),
+        closed_workers=a.workers,
+        early_stopped=early_stop_info is not None,
+        early_stop_reason=early_stop_info["reason"] if early_stop_info else None,
+    )
+    print(json.dumps(summary), flush=True)
+    return summary
+
+
+if __name__ == "__main__":
+    res = train(parser().parse_args())
+    if res and res.get("early_stopped"):
+        sys.exit(2)

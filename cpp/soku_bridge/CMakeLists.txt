@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(SokuBridge LANGUAGES CXX)
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+  message(FATAL_ERROR "Use MSVC Win32")
+endif()
+set(CMAKE_CXX_STANDARD 20)
+add_compile_options(/utf-8 /MP)
+add_subdirectory(../../vendor/SokuLib sokulib EXCLUDE_FROM_ALL)
+add_library(soku_bridge SHARED bridge.cpp null_sound.cpp)
+target_link_libraries(soku_bridge PRIVATE SokuLib ws2_32 ole32)
+add_executable(wire_fixture fixture.cpp)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+find_file(D3D9_HEADER d3d9.h PATHS ENV INCLUDE REQUIRED)
+set(DX9 "${CMAKE_CURRENT_SOURCE_DIR}/../../vendor/SokuLib/directx")
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/null_base.hpp"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/null_base.py"
+          "${D3D9_HEADER}" "${CMAKE_CURRENT_BINARY_DIR}/null_base.hpp" "${DX9}/d3dx9effect.h"
+  DEPENDS null_base.py "${D3D9_HEADER}" "${DX9}/d3dx9effect.h" VERBATIM)
+add_library(soku_null SHARED null.cpp "${CMAKE_CURRENT_BINARY_DIR}/null_base.hpp")
+target_include_directories(soku_null PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_executable(null_fixture null_fixture.cpp)
+add_dependencies(null_fixture soku_null)

@@ -1,0 +1,3 @@
+[submodule "vendor/SokuLib"]
+	path = vendor/SokuLib
+	url = https://github.com/SokuDev/SokuLib.git

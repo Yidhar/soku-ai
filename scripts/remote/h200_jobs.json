@@ -1,0 +1,345 @@
+[
+ {
+  "name": "p10e_min_5_youmu_g995",
+  "char": 5,
+  "init": "data/p10c_v10_5_youmu_r2/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10e_min_5_youmu_g999",
+  "char": 5,
+  "init": "data/p10c_v10_5_youmu_r2/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--gamma",
+   "0.999"
+  ]
+ },
+ {
+  "name": "p10e_min_18_utsuho",
+  "char": 18,
+  "init": "data/p10_v10_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10e_v9_18_utsuho",
+  "char": 18,
+  "init": "data/p10_v10_18_utsuho/best.pt",
+  "reward": "clean_v9",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10e_min_18_utsuho_from_r2",
+  "char": 18,
+  "init": "data/p10c_v10_18_utsuho_r2/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10e_min_18_utsuho_g999",
+  "char": 18,
+  "init": "data/p10_v10_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--gamma",
+   "0.999"
+  ]
+ },
+ {
+  "name": "p10f_net3_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3"
+  ]
+ },
+ {
+  "name": "p10f_net3_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3"
+  ]
+ },
+ {
+  "name": "p10f_ctl_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10f_ctl_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10f_net3_18_utsuho_r2",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho_from_r2/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3"
+  ]
+ },
+ {
+  "name": "p10f_net3_5_youmu_g999",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g999/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--gamma",
+   "0.999",
+   "--netplay-input-delay",
+   "3"
+  ]
+ },
+ {
+  "name": "p10g_net3_head01_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3",
+   "--opp-pred-coef",
+   "0.1"
+  ]
+ },
+ {
+  "name": "p10g_net3_head05_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3",
+   "--opp-pred-coef",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10g_net3_head01_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3",
+   "--opp-pred-coef",
+   "0.1"
+  ]
+ },
+ {
+  "name": "p10g_net3_head05_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--netplay-input-delay",
+   "3",
+   "--opp-pred-coef",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10g_head01_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.1"
+  ]
+ },
+ {
+  "name": "p10g_head05_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10g_head01_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.1"
+  ]
+ },
+ {
+  "name": "p10g_head05_18_utsuho",
+  "char": 18,
+  "init": "data/p10e_min_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10h_t125_18_utsuho",
+  "char": 18,
+  "init": "data/p10f_ctl_18_utsuho/best.pt",
+  "reward": "minimal_t125",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10h_t125_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_t125",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10h_t150_18_utsuho",
+  "char": 18,
+  "init": "data/p10f_ctl_18_utsuho/best.pt",
+  "reward": "minimal_t150",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10h_t150_5_youmu",
+  "char": 5,
+  "init": "data/p10e_min_5_youmu_g995/best.pt",
+  "reward": "minimal_t150",
+  "pool_file": "data/h200_s2_pool_5.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10h_ctl_18_utsuho",
+  "char": 18,
+  "init": "data/p10f_ctl_18_utsuho/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/h200_s2_pool_18.json",
+  "updates": 300,
+  "seed": 23
+ },
+ {
+  "name": "p10x_exploit_7_yuyuko_vs_u18",
+  "char": 7,
+  "init": "data/p10_v10_7_yuyuko/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_target_u18.json",
+  "updates": 300,
+  "seed": 23,
+  "set_args": {
+   "--schedule": "exploiter"
+  },
+  "drop_args": [
+   "--eval-pool",
+   "data/p7_r5_polish_0_reimu/best.pt",
+   "data/p7_r4_prodeck_6_remilia/best.pt",
+   "data/roster_models_backup_v8ppo_1208/char_1.pt",
+   "data/roster_models_backup_v8ppo_1208/char_9.pt",
+   "data/p9_v8_5_youmu_s2/best.pt",
+   "data/p9_v8_18_utsuho_s2/best.pt"
+  ],
+  "extra_args": [
+   "--target",
+   "data/p10f_ctl_18_utsuho/best.pt",
+   "--no-exploiter-bonus"
+  ]
+ },
+ {
+  "name": "p10x_exploit_4_patchouli_vs_u18",
+  "char": 4,
+  "init": "data/p10_v10_4_patchouli/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_target_u18.json",
+  "updates": 300,
+  "seed": 23,
+  "set_args": {
+   "--schedule": "exploiter"
+  },
+  "drop_args": [
+   "--eval-pool",
+   "data/p7_r5_polish_0_reimu/best.pt",
+   "data/p7_r4_prodeck_6_remilia/best.pt",
+   "data/roster_models_backup_v8ppo_1208/char_1.pt",
+   "data/roster_models_backup_v8ppo_1208/char_9.pt",
+   "data/p9_v8_5_youmu_s2/best.pt",
+   "data/p9_v8_18_utsuho_s2/best.pt"
+  ],
+  "extra_args": [
+   "--target",
+   "data/p10f_ctl_18_utsuho/best.pt",
+   "--no-exploiter-bonus"
+  ]
+ }
+]

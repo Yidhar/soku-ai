@@ -1,0 +1,15 @@
+# game installs, training data, models and caches stay local
+data/
+data_v12/
+build/
+runtime*/
+vendor/*/build/
+__pycache__/
+*.pyc
+*.pt
+*.npz
+*.zip
+*.out
+# tables extracted from the game files (regenerate with tools/)
+python/soku_ai/object_activation_*.json
+python/soku_ai/object_triggers_*.json

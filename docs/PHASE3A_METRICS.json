@@ -1,0 +1,415 @@
+{
+  "checkpoint": "data/reimu_bc_v3.pt",
+  "sha256": "a76c3f60f9e528ed17dcb2981899af90b5007f325b84aba0e2e9060b53ee9e15",
+  "origin": "data/reimu_bc_v3_transfer.pt",
+  "audit": {
+    "epoch": 2,
+    "val_metrics": {
+      "intent_label_hist": [
+        15518,
+        9,
+        0,
+        4,
+        0,
+        8,
+        25,
+        12
+      ],
+      "intent_acc": 0.9814458140729327,
+      "intent_positive_recall": 0.1206896551724138,
+      "intent_positives": 58,
+      "loss": 2.8929711707858594,
+      "direction_acc": 0.6461222393425783,
+      "onset_dir_acc": 0.2846481876332623,
+      "button_bit_acc": 0.9605482794042116,
+      "button_prec": 0.8238095238095238,
+      "button_rec": 0.12673992673992673,
+      "button_f1": 0.21968253968253967,
+      "onset_btn_rec": 0.005390835579514825,
+      "samples": 15576,
+      "updates": 245
+    },
+    "full_val_metrics": {
+      "intent_label_hist": [
+        37267,
+        26,
+        2,
+        6,
+        0,
+        24,
+        54,
+        34
+      ],
+      "intent_acc": 0.9819848715687061,
+      "intent_positive_recall": 0.06164383561643835,
+      "intent_positives": 146,
+      "intent_predicted_positive": 552,
+      "intent_positive_precision": 0.016304347826086956,
+      "loss": 3.20670864059858,
+      "direction_acc": 0.6458182984524096,
+      "onset_dir_acc": 0.26442721791559,
+      "button_bit_acc": 0.9627535883249138,
+      "button_prec": 0.8044473512099412,
+      "button_rec": 0.13237193284545845,
+      "button_f1": 0.22733573606875518,
+      "onset_btn_rec": 0.010089686098654708,
+      "samples": 37413,
+      "updates": 587
+    },
+    "perturbations": {
+      "previous_keys": {
+        "n": 156,
+        "mean_abs_logit": 0,
+        "max_abs_logit": 0,
+        "mean_abs_probability": 0
+      },
+      "opponent_position": {
+        "n": 156,
+        "mean_abs_logit": 0.04628601842201673,
+        "max_abs_logit": 0.42545604705810547,
+        "mean_abs_probability": 0.0019482783376331963
+      },
+      "own_spirit": {
+        "n": 156,
+        "mean_abs_logit": 0.08397340144699392,
+        "max_abs_logit": 0.941676139831543,
+        "mean_abs_probability": 0.004324559690594936
+      },
+      "enemy_objects": {
+        "n": 80,
+        "mean_abs_logit": 0.06155435795080848,
+        "max_abs_logit": 0.7149777412414551,
+        "mean_abs_probability": 0.0023249669603046643
+      }
+    },
+    "label_counts": [
+      {
+        "0": 258538,
+        "1": 101,
+        "2": 20,
+        "3": 102,
+        "5": 174,
+        "6": 280,
+        "7": 234
+      },
+      {
+        "0": 39060,
+        "1": 26,
+        "2": 2,
+        "3": 6,
+        "5": 24,
+        "6": 54,
+        "7": 34
+      }
+    ]
+  },
+  "bc_native_bo3": {
+    "mode": "vscom",
+    "pid": 43376,
+    "native_level": 3,
+    "chars": [
+      0,
+      1
+    ],
+    "reset_s": 11.052939400076866,
+    "frames": 7935,
+    "battle_s": 5.275467700092122,
+    "fps": 1504.1320411954066,
+    "score": [
+      0,
+      2
+    ],
+    "distinct_nonzero": [
+      4972,
+      0
+    ],
+    "next_exact": [
+      4926,
+      0
+    ],
+    "p2_attack_onsets": 119,
+    "checkpoint": "data/reimu_bc_v3_transfer.pt",
+    "macro_starts": [
+      7920,
+      1,
+      0,
+      0,
+      0,
+      0,
+      4,
+      0
+    ],
+    "native_audit": [
+      "scene=5 sub=1 mode=2 chars=0:1 params=3 actual=3",
+      "native_poll_exact=7766/7785,0/0 joint_distinct_exact=0"
+    ],
+    "distinct_by_state": {},
+    "ranges": {
+      "max_spirit": [
+        800,
+        1000
+      ],
+      "spirit_regen_delay": [
+        0,
+        119
+      ],
+      "time_with_broken_orb": [
+        0,
+        4795
+      ]
+    }
+  },
+  "comparison": {
+    "checkpoint": "data/reimu_bc_v3_reimu_only.pt",
+    "sha256": "a7644126c1ea59dfd9a81d73a790992d3ef056eeead69a353d81cb858f2e8291",
+    "full_val_metrics": {
+      "intent_label_hist": [
+        37267,
+        26,
+        2,
+        6,
+        0,
+        24,
+        54,
+        34
+      ],
+      "intent_acc": 0.9726832919038837,
+      "intent_positive_recall": 0.1095890410958904,
+      "intent_positives": 146,
+      "intent_predicted_positive": 919,
+      "intent_positive_precision": 0.017410228509249184,
+      "loss": 3.2646365978051355,
+      "direction_acc": 0.6318124716007805,
+      "onset_dir_acc": 0.29069767441860467,
+      "button_bit_acc": 0.9623081103716177,
+      "button_prec": 0.7944720056697377,
+      "button_rec": 0.12064141196728369,
+      "button_f1": 0.20947397925815192,
+      "onset_btn_rec": 0.010089686098654708,
+      "samples": 37413,
+      "updates": 587
+    }
+  },
+  "selfplay_reset_runs": [
+    {
+      "mode": "selfplay",
+      "pid": 17480,
+      "native_level": 3,
+      "chars": [
+        0,
+        19
+      ],
+      "reset_s": 10.825467400019988,
+      "frames": 5938,
+      "battle_s": 0.8021590998396277,
+      "fps": 7402.521521213384,
+      "score": [
+        2,
+        0
+      ],
+      "distinct_nonzero": [
+        5928,
+        3640
+      ],
+      "next_exact": [
+        5647,
+        3531
+      ],
+      "p2_attack_onsets": 32,
+      "native_audit": [
+        "scene=5 sub=1 mode=3 chars=0:19 params=3 actual=3",
+        "native_poll_exact=5627/5788,5736/5788 joint_distinct_exact=5596"
+      ],
+      "ranges": {
+        "max_spirit": [
+          1000,
+          1000
+        ],
+        "spirit_regen_delay": [
+          0,
+          119
+        ],
+        "time_with_broken_orb": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "mode": "selfplay",
+      "pid": 59364,
+      "native_level": 3,
+      "chars": [
+        0,
+        19
+      ],
+      "reset_s": 10.660310899838805,
+      "frames": 4858,
+      "battle_s": 0.6547616000752896,
+      "fps": 7419.494361675133,
+      "score": [
+        2,
+        0
+      ],
+      "distinct_nonzero": [
+        4849,
+        2980
+      ],
+      "next_exact": [
+        4561,
+        2870
+      ],
+      "p2_attack_onsets": 21,
+      "native_audit": [
+        "scene=5 sub=1 mode=3 chars=0:19 params=3 actual=3",
+        "native_poll_exact=4542/4708,4656/4708 joint_distinct_exact=4510"
+      ],
+      "ranges": {
+        "max_spirit": [
+          1000,
+          1000
+        ],
+        "spirit_regen_delay": [
+          0,
+          119
+        ],
+        "time_with_broken_orb": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "mode": "selfplay",
+      "pid": 110524,
+      "native_level": 3,
+      "chars": [
+        0,
+        19
+      ],
+      "reset_s": 10.8973453999497,
+      "frames": 4571,
+      "battle_s": 0.6067915000021458,
+      "fps": 7533.065311534251,
+      "score": [
+        2,
+        0
+      ],
+      "distinct_nonzero": [
+        4561,
+        2802
+      ],
+      "next_exact": [
+        4268,
+        2695
+      ],
+      "p2_attack_onsets": 21,
+      "native_audit": [
+        "scene=5 sub=1 mode=3 chars=0:19 params=3 actual=3",
+        "native_poll_exact=4248/4421,4369/4421 joint_distinct_exact=4214"
+      ],
+      "ranges": {
+        "max_spirit": [
+          1000,
+          1000
+        ],
+        "spirit_regen_delay": [
+          0,
+          119
+        ],
+        "time_with_broken_orb": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "mode": "selfplay",
+      "pid": 46176,
+      "native_level": 3,
+      "chars": [
+        0,
+        19
+      ],
+      "reset_s": 10.707382299937308,
+      "frames": 4666,
+      "battle_s": 0.6687103000003844,
+      "fps": 6977.610483937989,
+      "score": [
+        2,
+        0
+      ],
+      "distinct_nonzero": [
+        4665,
+        2862
+      ],
+      "next_exact": [
+        4370,
+        2755
+      ],
+      "p2_attack_onsets": 20,
+      "native_audit": [
+        "scene=5 sub=1 mode=3 chars=0:19 params=3 actual=3",
+        "native_poll_exact=4342/4516,4464/4516 joint_distinct_exact=4315"
+      ],
+      "ranges": {
+        "max_spirit": [
+          1000,
+          1000
+        ],
+        "spirit_regen_delay": [
+          0,
+          119
+        ],
+        "time_with_broken_orb": [
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "mode": "selfplay",
+      "pid": 99844,
+      "native_level": 3,
+      "chars": [
+        0,
+        19
+      ],
+      "reset_s": 10.697126999963075,
+      "frames": 5147,
+      "battle_s": 0.9052953999489546,
+      "fps": 5685.437041092018,
+      "score": [
+        2,
+        0
+      ],
+      "distinct_nonzero": [
+        5117,
+        3155
+      ],
+      "next_exact": [
+        4829,
+        3050
+      ],
+      "p2_attack_onsets": 27,
+      "native_audit": [
+        "scene=5 sub=1 mode=3 chars=0:19 params=3 actual=3",
+        "native_poll_exact=4830/4997,4944/4997 joint_distinct_exact=4792"
+      ],
+      "ranges": {
+        "max_spirit": [
+          1000,
+          1000
+        ],
+        "spirit_regen_delay": [
+          0,
+          119
+        ],
+        "time_with_broken_orb": [
+          0,
+          0
+        ]
+      }
+    }
+  ]
+}

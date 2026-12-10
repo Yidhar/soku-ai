@@ -1,0 +1,909 @@
+"""One persistent sampler process per owned game slot. No per-tick IPC to the learner.
+
+Phase 9 (v8) upgrades:
+- Full v8 support (FrameTracker, actor_step/actor_heads, EGO-conditioned hold head,
+  v8_mode act/log_prob, expose_opp_cards, interruptible hold_durations=(1,2,3,4), infer_elo).
+- P0 #3 exact active/alive/boundary masking & true_round_start resets (zero dead-frame leakage).
+- Phase A Learner-Hoisted Critic + Anchor: skips worker-side critic & anchor forwards, returns
+  `hidden_next`, exact non-mutating post-step `bootstrap_h_T`/`bootstrap_critic` (P1 #10),
+  and `reset_anchor_start` for persistent learner-side `anchor_h[W, d]`.
+- Phase B Lazy Standby Double-Buffer: boots next BO3 in background on `standby_worker` once
+  the active BO3 reaches match-point (`max_wins >= 1` or `steps >= 5000`), swaps in <5ms,
+  and exposes `pause_standby()` / `resume_standby()` returning the guaranteed-free worker ID
+  for concurrent zero-restart evaluation.
+- Production-parity opponent inference via `InferenceSpec.from_checkpoint(ck)` (v4 T=0.7 +
+  guard_gate=0.35 + far_a_floor; v8 native contract), while preserving legacy fv<=7 behavior.
+"""
+import random
+import sys
+import threading
+import time
+
+import torch
+from .env import HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck
+
+_REAL_HEADLESS_ENV = HeadlessBattleEnv
+LAUNCH_STAGGER_SECONDS = 0.35
+LAUNCH_RETRIES = 2
+
+
+def _is_transient_launch_error(exc: BaseException) -> bool:
+    """True for transient cold-HDD process/socket startup failures on env.reset()."""
+    if isinstance(exc, (TimeoutError, EOFError, OSError)):
+        return True
+    if isinstance(exc, RuntimeError) and str(exc).startswith("game exited:"):
+        return True
+    return False
+from .model import (
+    ActionHistory,
+    FrameTracker,
+    checkpoint_feature_version,
+    checkpoint_hold_durations,
+    checkpoint_infer_elo,
+    features,
+    human_policy_logits,
+)
+from .opp_pred import opp_pred_labels, opp_pred_tick
+from .policy import (
+    InferenceSpec,
+    act,
+    checkpoint_character,
+    checkpoint_delay,
+    checkpoint_input_delay,
+    load_policy,
+    log_prob,
+    opponent_temperature,
+)
+from .rewards import RLReward, is_defense_threat_frame
+from .telemetry import Metrics
+from .train_bc import collate
+
+
+def pfsp_weights(records, floor=.05):
+    """Beta(1,1) smoothed loss probability squared, with a uniform coverage floor."""
+    raw = [floor + (1 - (wins + 1) / (games + 2)) ** 2 for wins, games in records]
+    total = sum(raw)
+    return [v / total for v in raw]
+
+
+class Sampler:
+    def __init__(self, worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None):
+        torch.set_num_threads(1)
+        if standby_worker is not None and standby_worker == worker:
+            raise ValueError("standby_worker must differ from active worker")
+        self.worker = int(worker)
+        self.standby_worker = int(standby_worker) if standby_worker is not None else None
+        self.hoist_critic_anchor = bool(hoist_critic_anchor)
+        self.anchor = None
+        self.aw = None
+        self.anchor_fv = anchor_fv
+        self.anchor_elo = 2200.0
+        if not self.hoist_critic_anchor:
+            self.anchor, self.aw, checkpoint = load_policy(anchor)
+            if "training" in checkpoint:
+                raise ValueError("--kl-anchor must be a human BC checkpoint, not a learned PPO policy")
+            self.anchor.requires_grad_(False)
+            self.anchor_fv = self.anchor.feature_version
+            self.anchor_elo = checkpoint_infer_elo(checkpoint)
+        torch.manual_seed(seed + self.worker)
+        self.rng = random.Random(seed + self.worker)
+        # --script-com: the scripted AI that stands in for the built-in COM in this match (None: the COM itself
+        # or a model opponent). Its state belongs to the match, so round resets leave it alone. The scripts get
+        # their own random stream; self.rng is drawn exactly as without the flag.
+        self.script_predict = None
+        self.script_state = None
+        self._script_seed = seed + self.worker
+        self._script_rng = None
+        self._script_counts = [0, 0, 0]  # matches played by a script, matches that fell back to the COM, Lua errors
+        self._script_errors_seen = 0
+        self._script_warned = set()
+        self.env = None
+        self.view = None
+        self.info = None
+        self.opponent = None
+        self.ow = None
+        self.opponent_path = None
+        self.opp_ck = None
+        self.opp_spec = None
+        self.opp_temperature = 1.0
+        self.h = self.ah = self.oh = None
+        self.hist = ActionHistory()
+        self.ohist = ActionHistory()
+        self.tracker = FrameTracker()
+        self.critic_tracker = FrameTracker()
+        self.otracker = FrameTracker()
+        self.atracker = FrameTracker()
+        self.ep_aggr = 1.0
+        self.ep_reward = 0.0
+        self.elo = torch.tensor([2200.0])
+        self.style = torch.tensor([0])
+        self._reset_anchor_start = True
+        self._needs_launch_stagger = True
+        self._opp_cache = {}
+        # Phase B lazy standby double-buffer state
+        self._standby_lock = threading.Lock()
+        self._standby_env = None
+        self._standby_payload = None
+        self._standby_thread = None
+        self._standby_cancel = threading.Event()
+        self._standby_paused = False
+        self._standby_error = None
+
+    def _load_opponent_cached(self, path):
+        cached = self._opp_cache.get(path)
+        if cached is not None:
+            return cached
+        loaded = load_policy(path)
+        self._opp_cache[path] = loaded
+        return loaded
+
+    def _clear_standby(self):
+        """Cancel and join any booting standby thread and close any parked standby env."""
+        self._standby_cancel.set()
+        t = self._standby_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=70.0)
+        self._standby_thread = None
+        with self._standby_lock:
+            s_env = self._standby_env
+            self._standby_env = None
+            self._standby_payload = None
+            self._standby_error = None
+        if s_env is not None:
+            try:
+                s_env.close()
+            except Exception:
+                pass
+        self._standby_cancel.clear()
+
+    def pause_standby(self):
+        """Stop/close standby game while keeping active self.env alive; return guaranteed-free worker ID."""
+        self._standby_paused = True
+        self._clear_standby()
+        return self.standby_worker
+
+    def resume_standby(self):
+        """Re-enable lazy standby pre-boot after concurrent validation finishes."""
+        self._standby_paused = False
+
+    def close(self):
+        """Close BOTH active and standby environments safely (never leak a zombie th123.exe)."""
+        err = None
+        try:
+            self._clear_standby()
+        except Exception as exc:
+            err = exc
+        finally:
+            if self.env is not None:
+                try:
+                    self.env.close()
+                finally:
+                    self.env = None
+            self.h = self.ah = self.oh = None
+            self.hist.reset()
+            self.ohist.reset()
+            self.tracker.reset()
+            self.critic_tracker.reset()
+            self.otracker.reset()
+            self.atracker.reset()
+            self._reset_anchor_start = True
+            self._needs_launch_stagger = True
+        if err is not None:
+            raise err
+
+    def _sample_match_spec(self, plan, learner_ck):
+        """Sample next match's opponent, character, aggression, and env kwargs on the main thread."""
+        dual = bool(plan.get("dual", False))
+        p1_char = int(plan.get("p1_char", 0))
+        difficulty = int(plan.get("difficulty", 3))
+        learner_fv = checkpoint_feature_version(learner_ck) if learner_ck else 4
+        delay, delay_min = checkpoint_delay(learner_ck) if learner_ck else (14, None)
+        p1_input_delay = checkpoint_input_delay(learner_ck) if learner_ck else 0
+        p2_input_delay = 0
+        p1_holds = checkpoint_hold_durations(learner_ck) if learner_ck else (1, 2, 3, 6)
+        p1_v8 = (learner_fv >= 8)
+
+        opp_path = None
+        opp_loaded = None
+        opp_spec = None
+        opp_temp = 1.0
+        p2_delay = p2_delay_min = None
+        p2_expose = False
+        p2_holds = (1, 2, 3, 6)
+        p2_v8 = False
+
+        if dual:
+            paths, records = zip(*plan["pool"].items())
+            opp_path = self.rng.choices(paths, pfsp_weights(records))[0]
+            opp_loaded = self._load_opponent_cached(opp_path)
+            _, _, ock = opp_loaded
+            char = checkpoint_character(ock, default=None)
+            if char is None:
+                char = self.rng.choice(plan["opponents"])
+            p2_delay, p2_delay_min = checkpoint_delay(ock)
+            p2_input_delay = checkpoint_input_delay(ock)
+            opp_fv = checkpoint_feature_version(ock)
+            p2_v8 = (opp_fv >= 8)
+            p2_expose = p2_v8
+            p2_holds = checkpoint_hold_durations(ock)
+            opp_temp = opponent_temperature(ock)
+            prod_parity = bool(plan.get("prod_opponent_parity", p1_v8))
+            if prod_parity or p2_v8:
+                opp_spec = InferenceSpec.from_checkpoint(ock)
+        elif "com_weights" in plan:
+            char = self.rng.choices(plan["opponents"], weights=plan["com_weights"])[0]
+        else:
+            char = self.rng.choice(plan["opponents"])
+
+        script = script_reason = None
+        if not dual and plan.get("script_com"):
+            # The scripted AI of that character plays instead of the built-in COM; a character whose script
+            # cannot be used here falls back to the COM (counted, see collect()).
+            from . import script_ai
+            if self._script_rng is None:
+                self._script_rng = random.Random(f"script-com:{self._script_seed}")
+            script, script_reason = script_ai.script_com_predictor(char, seed=self._script_rng.getrandbits(31))
+
+        span = plan.get("aggression_range")
+        ep_aggr = self.rng.uniform(*span) if span else plan.get("aggression", 1.0)
+        reward_factory = RLReward.factory(plan.get("reward_profile", "default"), ep_aggr)
+        env_kwargs = dict(
+            mode="selfplay" if dual else "vscom",
+            p1_char=p1_char,
+            p2_char=char,
+            difficulty=difficulty,
+            delay=delay,
+            delay_min=delay_min,
+            p2_delay=p2_delay,
+            p2_delay_min=p2_delay_min,
+            reward_factory=reward_factory,
+            learner_wait=True,
+            p1_expose_opp_cards=p1_v8,
+            p2_expose_opp_cards=p2_expose,
+            p1_hold_durations=p1_holds,
+            p2_hold_durations=p2_holds,
+            p1_interruptible=p1_v8,
+            p2_interruptible=p2_v8,
+            p1_v8_macro=p1_v8,
+            p2_v8_macro=p2_v8,
+            p1_input_delay=p1_input_delay,
+            p2_input_delay=p2_input_delay,
+        )
+        if plan.get("random_decks"):
+            # Both sides draw one of their character's four tournament decks per match; with a fixed deck the
+            # learner only ever practises (and only ever faces) the cards of slot 1.
+            env_kwargs.update(p1_deck=self.rng.randrange(4), p2_deck=self.rng.randrange(4))
+        if plan.get("deck_pool"):
+            # Decks of real players (scripts/build_deck_pool.py): the opponent, and sometimes the learner, play a
+            # deck drawn from all high-rated decks of their character instead of the four tournament decks.
+            pool = self._deck_pool(plan["deck_pool"])
+            if self.rng.random() < float(plan.get("pool_p2", 0)) and pool.get(str(char)):
+                env_kwargs.update(p2_deck=draw_pool_deck(pool, char, self.rng))
+            if self.rng.random() < float(plan.get("pool_p1", 0)) and pool.get(str(p1_char)):
+                env_kwargs.update(p1_deck=draw_pool_deck(pool, p1_char, self.rng))
+        if plan.get("random_skill_decks") and dual and self.rng.random() < float(plan["random_skill_decks"]):
+            # The model opponent brings a random set of skill cards instead of a tournament deck, so that every
+            # alternative skill shows up in training (the COM keeps its own deck, the learner keeps its deck).
+            env_kwargs.update(p2_deck=random_skill_deck(char, self.rng))
+        if script is not None:
+            # Player 2 is driven from here, on the true frame, one frame of raw input per tick (what the tool
+            # does). Everything of player 1 above is what a COM match gets.
+            env_kwargs.update(
+                mode="selfplay", p2_delay=0, p2_delay_min=0, p2_expose_opp_cards=True, p2_hold_durations=(1,),
+                p2_interruptible=False, p2_v8_macro=True, p2_input_delay=0,
+            )
+            deck = script_ai.SCRIPT_DECKS.get(char)
+            if deck is not None:
+                env_kwargs.update(p2_deck=deck)
+            if plan.get("script_ext"):
+                # The game also sends its extension packets (SOKU_BRIDGE_EXT=1) and the script reads the real
+                # values from them instead of estimating (script_ai, protocol.Ext). Off unless the plan asks.
+                env_kwargs.update(ext=True)
+        spec = dict(
+            dual=dual,
+            p1_char=p1_char,
+            difficulty=difficulty,
+            opp_path=opp_path,
+            opp_loaded=opp_loaded,
+            opp_spec=opp_spec,
+            opp_temp=opp_temp,
+            ep_aggr=ep_aggr,
+            env_kwargs=env_kwargs,
+        )
+        if not dual and plan.get("script_com"):
+            spec.update(script_com=True, script=script, script_reason=script_reason, script_char=char)
+            if plan.get("script_ext"):
+                spec.update(script_ext=True)
+        return spec
+
+    def _boot_standby_worker(self, spec, standby_worker_id):
+        env = None
+        try:
+            if self._standby_cancel.is_set() or self._standby_paused:
+                return
+            kw = dict(spec["env_kwargs"], worker=standby_worker_id)
+            mode = kw.pop("mode")
+            env = HeadlessBattleEnv(mode, **kw)
+            view, info = env.reset()
+            with self._standby_lock:
+                if self._standby_cancel.is_set() or self._standby_paused:
+                    env.close()
+                    env = None
+                    return
+                self._standby_env = env
+                self._standby_payload = (view, info, spec)
+                env = None
+        except BaseException as exc:
+            if env is not None:
+                try:
+                    env.close()
+                except Exception:
+                    pass
+            with self._standby_lock:
+                self._standby_error = exc
+
+    def _maybe_start_standby(self, plan, learner_ck):
+        if (
+            self.standby_worker is None
+            or self._standby_paused
+            or self._standby_env is not None
+            or self._standby_thread is not None
+            or self.env is None
+            or self.env.done
+        ):
+            return
+        cur = self.info.get("critic") if self.info else None
+        if cur is None:
+            return
+        match_point = max(int(cur.p1_wins), int(cur.p2_wins)) >= 1
+        long_game = getattr(self.env, "steps", 0) >= 5000
+        if not (match_point or long_game):
+            return
+        spec = self._sample_match_spec(plan, learner_ck)
+        self._standby_cancel.clear()
+        self._standby_error = None
+        t = threading.Thread(
+            target=self._boot_standby_worker,
+            args=(spec, self.standby_worker),
+            name=f"standby-w{self.standby_worker}",
+            daemon=True,
+        )
+        self._standby_thread = t
+        t.start()
+
+    def _deck_pool(self, path):
+        cache = getattr(self, "_deck_pool_cache", None)
+        if cache is None or cache[0] != path:
+            cache = (path, load_deck_pool(path))
+            self._deck_pool_cache = cache
+        return cache[1]
+
+    def _reset_recurrent_state(self):
+        self.h = self.ah = self.oh = None
+        self.hist.reset()
+        self.ohist.reset()
+        self.tracker.reset()
+        self.critic_tracker.reset()
+        self.otracker.reset()
+        self.atracker.reset()
+
+    def _count_script_errors(self):
+        if self.script_predict is not None:
+            n = len(self.script_predict.errors)
+            self._script_counts[2] += n - self._script_errors_seen
+            self._script_errors_seen = n
+
+    def _start_script_match(self, spec):
+        """--script-com bookkeeping at the start of a match; without the flag it only clears two attributes."""
+        self._count_script_errors()
+        self.script_predict = spec.get("script")
+        self.script_state = None
+        self._script_errors_seen = 0
+        if spec.get("script_com"):
+            if self.script_predict is not None:
+                self._script_counts[0] += 1
+            else:
+                self._script_counts[1] += 1
+                if spec["script_char"] not in self._script_warned:
+                    self._script_warned.add(spec["script_char"])
+                    print(
+                        f"[rollout] worker={self.worker} no script AI for character {spec['script_char']} "
+                        f"({spec['script_reason']}); playing the built-in COM instead",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+    def reset(self, plan, learner_ck):
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+
+        # Try swapping in an already-booted (or nearly-booted) Phase B standby game.
+        swapped = False
+        if self.standby_worker is not None and not self._standby_paused:
+            t = self._standby_thread
+            if t is not None and t.is_alive():
+                t.join(timeout=70.0)
+            self._standby_thread = None
+            with self._standby_lock:
+                s_env = self._standby_env
+                payload = self._standby_payload
+                self._standby_env = None
+                self._standby_payload = None
+                self._standby_error = None
+            if s_env is not None and payload is not None:
+                view, info, spec = payload
+                same_task = (
+                    spec["dual"] == bool(plan.get("dual", False))
+                    and spec["p1_char"] == int(plan.get("p1_char", 0))
+                    and spec["difficulty"] == int(plan.get("difficulty", 3))
+                    and bool(spec.get("script_com")) == bool(plan.get("script_com") and not plan.get("dual", False))
+                    and bool(spec.get("script_ext")) == bool(
+                        plan.get("script_ext") and plan.get("script_com") and not plan.get("dual", False))
+                )
+                if same_task:
+                    self.env = s_env
+                    self.view, self.info = view, info
+                    self.opponent_path = spec["opp_path"]
+                    if spec["opp_loaded"] is not None:
+                        self.opponent, self.ow, self.opp_ck = spec["opp_loaded"]
+                    else:
+                        self.opponent = self.ow = self.opp_ck = None
+                    self.opp_spec = spec["opp_spec"]
+                    self.opp_temperature = spec["opp_temp"]
+                    self.ep_aggr = spec["ep_aggr"]
+                    self._start_script_match(spec)
+                    # Swap active and standby worker IDs so the newly freed slot becomes the next standby!
+                    self.worker, self.standby_worker = self.standby_worker, self.worker
+                    swapped = True
+                else:
+                    try:
+                        s_env.close()
+                    except Exception:
+                        pass
+
+        if not swapped:
+            is_real_env = (HeadlessBattleEnv is _REAL_HEADLESS_ENV)
+            if is_real_env and self._needs_launch_stagger:
+                stagger_rank = self.worker % 16
+                if stagger_rank > 0:
+                    time.sleep(stagger_rank * LAUNCH_STAGGER_SECONDS)
+            self._needs_launch_stagger = False
+            spec = self._sample_match_spec(plan, learner_ck)
+            self.opponent_path = spec["opp_path"]
+            if spec["opp_loaded"] is not None:
+                self.opponent, self.ow, self.opp_ck = spec["opp_loaded"]
+            else:
+                self.opponent = self.ow = self.opp_ck = None
+            self.opp_spec = spec["opp_spec"]
+            self.opp_temperature = spec["opp_temp"]
+            self.ep_aggr = spec["ep_aggr"]
+            self._start_script_match(spec)
+            kw = dict(spec["env_kwargs"], worker=self.worker)
+            mode = kw.pop("mode")
+            max_attempts = LAUNCH_RETRIES + 1
+            for attempt in range(1, max_attempts + 1):
+                cand = HeadlessBattleEnv(mode, **kw)
+                try:
+                    self.view, self.info = cand.reset()
+                    self.env = cand
+                    break
+                except BaseException as exc:
+                    try:
+                        cand.close()
+                    except Exception:
+                        pass
+                    if attempt < max_attempts and _is_transient_launch_error(exc):
+                        print(
+                            f"[rollout] worker={self.worker} transient launch error "
+                            f"(attempt {attempt}/{max_attempts}): {exc}; retrying...",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        if is_real_env:
+                            time.sleep(1.0 * attempt)
+                        continue
+                    raise
+
+        self._reset_recurrent_state()
+        self.ep_reward = 0.0
+
+    @torch.inference_mode()
+    def collect(self, path, steps, plan):
+        net, weights, ck = load_policy(path)
+        net_fv = net.feature_version
+        is_v8 = (net_fv >= 8)
+        uses_pa = net.uses_prev_action
+        has_hold = net.has_hold
+        eff_elo = (
+            float(plan["infer_elo"])
+            if plan.get("infer_elo") is not None
+            else (checkpoint_infer_elo(ck) if ck else 2200.0)
+        )
+        elo_t = torch.tensor([eff_elo], dtype=torch.float32)
+        prod_parity = bool(plan.get("prod_opponent_parity", is_v8))
+        use_macro = bool(plan.get("use_macro", True))
+
+        same_enc = (
+            self.anchor_fv is None
+            or self.anchor_fv == net_fv
+            or {self.anchor_fv, net_fv} <= {4, 5, 6}
+        )
+        need_sep_anchor = not same_enc
+        anchor_elo_t = torch.tensor([self.anchor_elo], dtype=torch.float32)
+
+        actor = []
+        critic = []
+        anchor_actor = [] if (self.hoist_critic_anchor and need_sep_anchor) else None
+        hidden = []
+        hidden_next = [] if self.hoist_critic_anchor else None
+        behaviour = []
+        prior = [] if not self.hoist_critic_anchor else None
+        decisions = []
+        alives = []
+        threats = []
+        actions = []
+        prev_actions = []
+        rewards = []
+        values = [] if not self.hoist_critic_anchor else None
+        dones = []
+        aggressions = []
+        m = Metrics()
+        episodes = []
+        pids = set()
+        opponents = set()
+        hold_hist = [0, 0, 0, 0]
+        # Auxiliary opponent-prediction labels: only when the learner asks for them (plan["opp_pred"] = horizon).
+        opp_horizon = plan.get("opp_pred")
+        opp_ticks = [] if opp_horizon else None
+        episode = 0
+
+        reset_anchor_start = bool(self._reset_anchor_start or self.env is None or self.env.done)
+        self._reset_anchor_start = False
+
+        dual = False
+        script = None
+        two = False
+        self._script_counts = [0, 0, 0]
+        for t in range(steps):
+            if self.env is None or self.env.done:
+                self.reset(plan, ck)
+                episode += 1
+            dual = self.opponent is not None
+            script = self.script_predict      # the scripted stand-in for the COM, when this match has one
+            two = dual or script is not None  # the environment runs both players
+            view = self.view[0] if two else self.view
+            critic_f_raw = self.info["critic"]
+            if opp_ticks is not None:
+                # The true frame of this tick, for the learner's side (player 0, as everywhere in this loop).
+                opp_ticks.append(opp_pred_tick(critic_f_raw, 0, episode))
+            pids.add(self.env.proc.pid)
+            opponents.add(
+                f"{self.opponent_path}:{self.env.chars[1]}"
+                if dual else (
+                    f"SCRIPT:{self.env.chars[1]}" if script is not None
+                    else f"COM:{self.env.difficulty}:{self.env.chars[1]}"
+                )
+            )
+
+            if is_v8:
+                self.tracker.update(view, 0)
+                self.critic_tracker.update(critic_f_raw, 0)
+                actor_ft = features(view, 0, "cpu", net_fv, tracker=self.tracker)
+                critic_ft = features(critic_f_raw, 0, "cpu", net_fv, tracker=self.critic_tracker)
+            else:
+                actor_ft = features(view, 0, "cpu", net_fv)
+                critic_ft = features(critic_f_raw, 0, "cpu", net_fv)
+            actor.append(actor_ft)
+            critic.append(critic_ft)
+            aggressions.append(self.ep_aggr)
+            hidden.append(self.h if self.h is not None else torch.zeros(1, net.gru.hidden_size))
+            pa_vec = self.hist.vector()
+            prev_actions.append(pa_vec)
+
+            if is_v8:
+                enc_a = net.encode_actor(actor_ft)
+                self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
+                raw_base = net.actor_heads(feat)
+                ego, cmd, hold_log = act(
+                    raw_base,
+                    weights,
+                    view.players[0].face,
+                    macro=use_macro,
+                    net=net,
+                    policy_feat=feat,
+                    v8_mode=True,
+                    return_hold_logits=True,
+                )
+                behaviour.append(torch.cat(human_policy_logits((*raw_base, hold_log), weights), 1))
+                if self.hoist_critic_anchor:
+                    hidden_next.append(self.h)
+                else:
+                    v = net.critic_value(self.h, net.encode_critic(critic_ft))
+                    values.append(v.item())
+            else:
+                if self.hoist_critic_anchor:
+                    enc_a = net.encode_actor(actor_ft)
+                    self.h, feat = net.actor_step(
+                        enc_a, elo_t, self.style, self.h, self.ep_aggr, pa_vec if uses_pa else None
+                    )
+                    heads = net.actor_heads(feat, pa_vec if uses_pa else None)
+                    hidden_next.append(self.h)
+                else:
+                    if uses_pa:
+                        heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr, pa_vec)
+                    else:
+                        heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr)
+                    values.append(v.item())
+                behaviour.append(torch.cat(human_policy_logits(heads, weights), 1))
+                ego, cmd = act(heads, weights, view.players[0].face)
+
+            # Anchor prior: either hoisted to learner (zero worker cost) or evaluated inline (legacy)
+            if self.hoist_critic_anchor:
+                if anchor_actor is not None:
+                    if self.anchor_fv >= 8:
+                        self.atracker.update(view, 0)
+                        anchor_actor.append(features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker))
+                    else:
+                        anchor_actor.append(features(view, 0, "cpu", self.anchor_fv))
+            else:
+                if same_enc:
+                    base = actor_ft
+                elif self.anchor_fv >= 8:
+                    self.atracker.update(view, 0)
+                    base = features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker)
+                else:
+                    base = features(view, 0, "cpu", self.anchor_fv)
+                if self.anchor_fv >= 8:
+                    a_enc = self.anchor.encode_actor(base)
+                    self.ah, a_feat = self.anchor.actor_step(a_enc, anchor_elo_t, self.style, self.ah, self.ep_aggr)
+                    ref_base = self.anchor.actor_heads(a_feat)
+                    ref_hold = self.anchor.hold_logits(a_feat, ego[0], ego[1])
+                    ref = (*ref_base, ref_hold)
+                elif self.anchor.uses_prev_action:
+                    ref, self.ah = self.anchor.policy_encoded(
+                        self.anchor.actor(base), anchor_elo_t, self.style, self.ah, self.ep_aggr, pa_vec
+                    )
+                else:
+                    ref, self.ah = self.anchor.policy_encoded(
+                        self.anchor.actor(base), anchor_elo_t, self.style, self.ah, self.ep_aggr
+                    )
+                ref_h = human_policy_logits(ref, self.aw)
+                if has_hold and len(ref_h) == 3:
+                    ref_h = (*ref_h, torch.zeros((1, 4), dtype=ref_h[0].dtype))
+                elif not has_hold and len(ref_h) == 4:
+                    ref_h = ref_h[:3]
+                prior.append(torch.cat(ref_h, 1))
+
+            if dual:
+                opp = self.view[1]
+                opp_fv = self.opponent.feature_version
+                opp_elo_t = torch.tensor(
+                    [self.opp_spec.elo if self.opp_spec is not None else 2200.0], dtype=torch.float32
+                )
+                if opp_fv >= 8:
+                    self.otracker.update(opp, 1)
+                    o_enc = self.opponent.encode_actor(features(opp, 1, "cpu", opp_fv, tracker=self.otracker))
+                    self.oh, o_feat = self.opponent.actor_step(o_enc, opp_elo_t, self.style, self.oh, 1.0)
+                    oh = self.opponent.actor_heads(o_feat)
+                    ospec = self.opp_spec
+                    oego, cmd2 = act(
+                        oh,
+                        self.ow,
+                        opp.players[1].face,
+                        macro=ospec.use_macro if ospec else True,
+                        temperature=ospec.temperature if ospec else self.opp_temperature,
+                        btn_temperature=ospec.btn_temperature if ospec else 1.0,
+                        btn_floor=ospec.btn_floor if ospec else 0.0,
+                        guard_gate=ospec.guard_gate if ospec else 0.0,
+                        far_a_floor=ospec.far_a_floor if ospec else 0.0,
+                        frame=opp,
+                        side=1,
+                        net=self.opponent,
+                        policy_feat=o_feat,
+                        v8_mode=True,
+                    )
+                else:
+                    o_enc = self.opponent.actor(features(opp, 1, "cpu", opp_fv))
+                    if self.opponent.uses_prev_action:
+                        oh, self.oh = self.opponent.policy_encoded(
+                            o_enc, opp_elo_t, self.style, self.oh, prev_action=self.ohist.vector()
+                        )
+                    else:
+                        oh, self.oh = self.opponent.policy_encoded(o_enc, opp_elo_t, self.style, self.oh)
+                    if prod_parity and self.opp_spec is not None:
+                        ospec = self.opp_spec
+                        oego, cmd2 = act(
+                            oh,
+                            self.ow,
+                            opp.players[1].face,
+                            macro=ospec.use_macro,
+                            temperature=ospec.temperature,
+                            btn_temperature=ospec.btn_temperature,
+                            btn_floor=ospec.btn_floor,
+                            guard_gate=ospec.guard_gate,
+                            far_a_floor=ospec.far_a_floor,
+                            frame=opp,
+                            side=1,
+                        )
+                    else:
+                        oego, cmd2 = act(oh, self.ow, opp.players[1].face, temperature=self.opp_temperature)
+                cmd = (cmd, cmd2)
+            elif script is not None:
+                # The tool reads live memory: the script decides on the true frame of this tick.
+                script_ext = self.info.get("ext")   # only a game started for plan["script_ext"] sends one
+                if script_ext is None:
+                    cmd2, self.script_state = script(critic_f_raw, 1, self.script_state)
+                else:
+                    cmd2, self.script_state = script(critic_f_raw, 1, self.script_state, script_ext)
+                cmd = (cmd, cmd2)
+
+            # Causal defensive threat flag on actor's fair delayed view (excludes opp_is_crushed)
+            is_threat = bool(is_defense_threat_frame(view, 0))
+            prev = critic_f_raw
+            self.view, r, term, trunc, self.info = self.env.step(cmd)
+            sent_keys = self.info.get("sent")
+            if sent_keys:
+                self.hist.update_world(sent_keys[0], prev.players[0].face)
+                if dual and len(sent_keys) > 1:
+                    self.ohist.update_world(sent_keys[1], prev.players[1].face)
+            else:
+                self.hist.update(ego[0], ego[1])
+                if dual:
+                    self.ohist.update(oego[0], oego[1])
+
+            e = self.info["events"][0]
+            m.add(e)
+            reward = r[0] if two else r
+            if plan.get("aggressive"):
+                # Only a confirmed hit earns the exploiter's extra pressure bonus.
+                reward += .12 * e.dealt / 10000
+            self.ep_reward += reward
+            actions.append(ego)
+            rewards.append(reward)
+            threats.append(is_threat)
+
+            # P0 #3: Credit active gameplay ticks & the KO-causing input, mask fade-in & post-KO dead ticks.
+            is_alive = bool(is_active_match_state(prev) and all(p.hp > 0 for p in prev.players))
+            active_dec = bool(e.active_decision and is_alive)
+            alives.append(is_alive)
+            decisions.append(active_dec)
+            if has_hold and active_dec and ego[2] == 0:
+                hold_hist[ego[3]] += 1
+
+            round_start = bool(self.info.get("true_round_start", self.info.get("round_change", False)))
+            boundary = bool(term or trunc or round_start or e.result or not is_alive)
+            dones.append(boundary)
+            if boundary:
+                self._reset_recurrent_state()
+            if term or trunc:
+                episodes.append(dict(
+                    reward=self.ep_reward,
+                    opponent=self.opponent_path,
+                    aggression=self.ep_aggr,
+                    opponent_char=self.env.chars[1],
+                    decks=list(getattr(self.env, "decks", (0, 0))),
+                    # A scripted stand-in is still the COM share of training (PFSP books it in com_pool).
+                    mode="vscom" if script is not None else self.env.mode,
+                    difficulty=self.env.difficulty,
+                    win=self.info["critic"].p1_wins == 2,
+                    complete=term,
+                ))
+                if script is not None:
+                    episodes[-1]["script"] = True
+            else:
+                self._maybe_start_standby(plan, ck)
+
+        # P1 #10: Exact post-step terminal bootstrap V(h_T, critic(s_T)) using non-mutating tracker.peek().
+        bootstrap = 0.0
+        bootstrap_h_T = None
+        bootstrap_critic = None
+        if not dones[-1]:
+            f_T = self.view[0] if two else self.view
+            c_T = self.info["critic"]
+            if is_v8:
+                fa_T = features(f_T, 0, "cpu", net_fv, tracker=self.tracker.peek(f_T, 0))
+                fc_T = features(c_T, 0, "cpu", net_fv, tracker=self.critic_tracker.peek(c_T, 0))
+            else:
+                fa_T = features(f_T, 0, "cpu", net_fv)
+                fc_T = features(c_T, 0, "cpu", net_fv)
+            if self.hoist_critic_anchor:
+                enc_T = net.encode_actor(fa_T)
+                h_T, _ = net.actor_step(
+                    enc_T, elo_t, self.style, self.h, self.ep_aggr, self.hist.vector() if uses_pa else None
+                )
+                bootstrap_h_T = h_T.numpy()
+                bootstrap_critic = [v.numpy() for v in collate([fc_T])]
+            elif is_v8:
+                enc_T = net.encode_actor(fa_T)
+                h_T, _ = net.actor_step(enc_T, elo_t, self.style, self.h, self.ep_aggr)
+                bootstrap = net.critic_value(h_T, net.encode_critic(fc_T)).item()
+            else:
+                bootstrap = (
+                    net(fa_T, fc_T, elo_t, self.style, self.h, self.ep_aggr, self.hist.vector())[1].item()
+                    if uses_pa
+                    else net(fa_T, fc_T, elo_t, self.style, self.h, self.ep_aggr)[1].item()
+                )
+
+        actions_t = torch.tensor(actions, dtype=torch.long)
+        splits = (9, 6, 8, 4) if has_hold else (9, 6, 8)
+        old = log_prob(torch.cat(behaviour).split(splits, 1), actions_t, v8_mode=is_v8)
+
+        out = dict(
+            actor=[v.numpy() for v in collate(actor)],
+            critic=[v.numpy() for v in collate(critic)],
+            action=actions_t.numpy(),
+            prev_action=torch.cat(prev_actions).numpy(),
+            old=old.numpy(),
+            hidden=torch.cat(hidden).numpy(),
+            done=dones,
+            active=decisions,
+            alive=alives,
+            threat=threats,
+            reward=rewards,
+            aggression=aggressions,
+            metrics=m,
+            episodes=episodes,
+            pids=sorted(pids),
+            opponents=sorted(opponents),
+            hold_hist=hold_hist,
+        )
+        if self.hoist_critic_anchor:
+            out["hidden_next"] = torch.cat(hidden_next).numpy()
+            out["bootstrap_h_T"] = bootstrap_h_T
+            out["bootstrap_critic"] = bootstrap_critic
+            out["reset_anchor_start"] = reset_anchor_start
+            out["anchor_actor"] = [v.numpy() for v in collate(anchor_actor)] if anchor_actor is not None else None
+        else:
+            out["prior"] = torch.cat(prior).numpy()
+            out["value"] = values
+            out["bootstrap"] = bootstrap
+        if plan.get("script_com"):
+            self._count_script_errors()
+            out["script_com"] = dict(zip(("matches", "fallbacks", "errors"), self._script_counts))
+        if opp_ticks is not None:
+            # int8 [steps] each; label -1 = masked (see opp_pred_labels: also the last `horizon` ticks).
+            out["opp_pred_label"], out["opp_pred_cur"] = opp_pred_labels(opp_ticks, int(opp_horizon))
+        return out
+
+
+# A single-process executor per slot preserves the native socket, delayed history,
+# Macro queue, recurrent states and BO3 across arbitrary rollout boundaries.
+# Use thread-local storage so single-process ThreadPoolExecutor tests with workers>1 stay isolated too.
+_local = threading.local()
+
+
+def _get_sampler():
+    return _local.sampler
+
+
+def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None):
+    _local.sampler = Sampler(
+        worker,
+        anchor,
+        seed,
+        hoist_critic_anchor=hoist_critic_anchor,
+        standby_worker=standby_worker,
+        anchor_fv=anchor_fv,
+    )
+
+
+def collect(*args):
+    s = _get_sampler()
+    try:
+        return s.collect(*args)
+    except BaseException:
+        s.close()
+        raise
+
+
+def pause_standby():
+    return _get_sampler().pause_standby()
+
+
+def resume_standby():
+    _get_sampler().resume_standby()
+
+
+def close_slot():
+    _get_sampler().close()

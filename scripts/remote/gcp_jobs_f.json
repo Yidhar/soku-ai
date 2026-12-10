@@ -1,0 +1,32 @@
+[
+ {
+  "name": "p10m_17_meiling",
+  "char": 17,
+  "init": "data/p10_v10_17_meiling/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ },
+ {
+  "name": "p10m_8_yukari",
+  "char": 8,
+  "init": "data/p10_v10_8_yukari/best.pt",
+  "reward": "minimal_v1",
+  "pool_file": "data/pool_p10m.json",
+  "updates": 600,
+  "seed": 23,
+  "extra_args": [
+   "--opp-pred-coef",
+   "0.5",
+   "--random-skill-decks",
+   "0.5"
+  ]
+ }
+]

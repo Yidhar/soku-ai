@@ -1,0 +1,52 @@
+[
+ {
+  "name": "p10q_s35t125_18_utsuho",
+  "char": 18,
+  "init": "data/p10i_head05_18_utsuho/best.pt",
+  "reward": "minimal_t125",
+  "pool_file": "data/pool_p10q.json",
+  "updates": 300,
+  "seed": 23,
+  "set_args": {
+   "--com-fraction": "0.35"
+  },
+  "extra_args": [
+   "--script-com",
+   "--opp-pred-coef",
+   "0.5",
+   "--deck-pool",
+   "data/deck_pool_v1.json",
+   "--pool-p2",
+   "0.7",
+   "--pool-p1",
+   "0.15",
+   "--random-skill-decks",
+   "0.2"
+  ]
+ },
+ {
+  "name": "p10q_s35t125_5_youmu",
+  "char": 5,
+  "init": "data/p10g_head05_5_youmu/best.pt",
+  "reward": "minimal_t125",
+  "pool_file": "data/pool_p10q.json",
+  "updates": 300,
+  "seed": 23,
+  "set_args": {
+   "--com-fraction": "0.35"
+  },
+  "extra_args": [
+   "--script-com",
+   "--opp-pred-coef",
+   "0.5",
+   "--deck-pool",
+   "data/deck_pool_v1.json",
+   "--pool-p2",
+   "0.7",
+   "--pool-p1",
+   "0.15",
+   "--random-skill-decks",
+   "0.2"
+  ]
+ }
+]
