@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from soku_ai import protocol as w
 from soku_ai.env import Delay, HOLD_DURATIONS, InputDelay, Macro, is_true_round_start
+from soku_ai.model_v12 import hold_lock_on
 from soku_ai.rewards import Detector
 from soku_ai.telemetry import Metrics
 
@@ -225,6 +226,13 @@ class Agent:
         self.predict = predict
         self.total = 0  # --frames bounds the invocation, including reconnects.
         self.net_side = {}  # netplay scene id -> side our inputs were seen to drive (kept for rematches)
+        self.cur_ext = None  # protocol.Ext of the last frame (--ext: the bridge sends one after every frame)
+
+    def read_frame(self, reader):
+        if getattr(self.args, "ext", False):
+            f, self.cur_ext = w.frame_ext(reader)
+            return f
+        return w.frame(reader)
 
     def finished(self):
         return bool(self.args.frames and self.total >= self.args.frames)
@@ -238,12 +246,12 @@ class Agent:
         reader = _InterruptibleReader(sock) if a.loop else sock
         if a.native_lockstep:
             sock.sendall(b"RL3!")
-        mode, side = w.handshake(reader)
+        mode, side = w.handshake(reader, bool(getattr(a, "ext", False)))
         if mode not in (1, 2, 3):
             raise RuntimeError("control refused; select a controllable match and enable agent_control")
         if mode == 2:
             sock.sendall(w.packet(4, 0, b"\x01"))
-        f = w.frame(reader)
+        f = self.read_frame(reader)
         while True:
             # GUI continues publishing victory frames, then goes quiet in the
             # menus. There is no second Hello or reset command on this socket.
@@ -251,9 +259,9 @@ class Agent:
                 self.play_match(sock, reader, mode, side, f)
             if self.finished() or not a.loop or mode != 1:
                 return
-            f = w.frame(reader)
+            f = self.read_frame(reader)
             while _terminal(f) or not _controllable_frame(f):
-                f = w.frame(reader)
+                f = self.read_frame(reader)
 
     def play_match(self, sock, reader, mode, side, f):
         a = self.args
@@ -275,7 +283,7 @@ class Agent:
             if not _controllable_frame(f):
                 if a.loop and mode == 1:
                     break
-                prev, prev_view, prev_wall, last_seq, f = None, None, None, None, w.frame(reader)
+                prev, prev_view, prev_wall, last_seq, f = None, None, None, None, self.read_frame(reader)
                 continue
             now = time.perf_counter()
             diag.packet(now)
@@ -288,7 +296,7 @@ class Agent:
                     sock.sendall(w.packet(3, f.seq, w.INPUT.pack(*sent)))
                 last_seq = f.seq
                 prev_wall = time.perf_counter()
-                f = w.frame(reader)
+                f = self.read_frame(reader)
                 continue
             cur_side = _effective_side(f, side)
             if f.scene_id in (13, 14):
@@ -376,6 +384,9 @@ class Agent:
                 model_lag = int(getattr(predict, "input_delay", 0) or 0)
                 own_lag = max(0, model_lag - getattr(a, "net_input_lag", 2)) if f.scene_id in (13, 14) else model_lag
                 pad = InputDelay(own_lag)
+                # v12 sees its own pending inputs (decided, not yet executed): the last model_lag decisions.
+                decided = collections.deque(maxlen=model_lag) if model_lag else None
+                hold_lock = bool(getattr(predict, "hold_lock", False))
                 det = Detector(cur_side)
                 h = None
                 prev_view = None
@@ -400,12 +411,21 @@ class Agent:
 
             view = delay.push(f)
             macro.maybe_interrupt(prev_view, view, cur_side)
+            if hold_lock:
+                # v12 hold lock, as in training: decide every frame in combos and at close range.
+                macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
             use_defer = predict is not None and getattr(predict, "feature_version", 0) in (5, 7)
-            if predict:
+            if predict and getattr(predict, "feature_version", 0) >= 12:
+                act, h = predict(view, cur_side, h, ext=self.cur_ext,
+                                 pending=tuple(decided) if decided is not None else None)
+            elif predict:
                 act, h = predict(view, cur_side, h, defer_hist=True) if use_defer else predict(view, cur_side, h)
             else:
                 act = rule(t, player.face)
-            sent = pad.push(macro.tick(act, player.face))
+            key = macro.tick(act, player.face)
+            if decided is not None:
+                decided.append(key)
+            sent = pad.push(key)
             if use_defer and h is not None:
                 h[1].update_world(sent, player.face)
             sock.sendall(w.packet(3, wire_seq, w.INPUT.pack(*sent)))
@@ -427,13 +447,13 @@ class Agent:
             if self.finished():
                 if mode == 3:
                     # Last input already released the barrier. Close on its successor.
-                    last = w.frame(reader)
+                    last = self.read_frame(reader)
                     if not _terminal(last):
                         sock.sendall(w.packet(4, last.seq, w.CONTROL.pack(2)))
                     sock.shutdown(socket.SHUT_WR)
                 break
             prev_wall = time.perf_counter()
-            prev, prev_side, prev_view, f = f, cur_side, view, w.frame(reader)
+            prev, prev_side, prev_view, f = f, cur_side, view, self.read_frame(reader)
         summary = diag.summary(f if f is not None else prev)
         diag.dump_trace()
         if summary:
@@ -475,6 +495,10 @@ def main(argv=None):
                         "an input is executed 3 frames after the frame it answers online, 1 offline. A model "
                         "trained with a larger input delay gets the difference added by the agent")
     p.add_argument("--netplay-delay", type=int, default=0, help="extra observation lag in netplay scenes 13/14 (0 avoids stacking on giuroll; -1 uses checkpoint delay)")
+    p.add_argument("--ext", action="store_true",
+                   help="ask the bridge for its extension packets (needs a soku_bridge.dll with SOKU_BRIDGE_EXT "
+                        "support and the game started with SOKU_BRIDGE_EXT=1); v12 models read them, without it they "
+                        "see the 'missing' flag")
     p.add_argument("--use-macro", action=argparse.BooleanOptionalAction, default=True, help="enable motion/hold macros (default: on; pass --no-use-macro to disable)")
     p.add_argument("--prewarm", action=argparse.BooleanOptionalAction, default=None, help="eagerly load roster checkpoints before the 60Hz loop (default: on in unlimited --loop mode)")
     p.add_argument("--greedy", action="store_true")

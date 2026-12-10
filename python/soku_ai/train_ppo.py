@@ -40,6 +40,7 @@ from .model import (
     checkpoint_feature_version,
     checkpoint_infer_elo,
     checkpoint_opp_pred,
+    net_from_checkpoint,
     upgrade_v4_to_v5,
     upgrade_v4_to_v6,
 )
@@ -313,7 +314,7 @@ def parser():
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--rollout-steps", type=int, default=1024)
     p.add_argument("--updates", type=int, default=1000, help="additional rollout/update cycles")
-    p.add_argument("--chunk", type=int, default=32)
+    p.add_argument("--chunk", type=int, default=None, help="BPTT chunk (default 32; 64 for v12 models)")
     p.add_argument("--batch-chunks", type=int, default=8)
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--train-threads", type=int, default=8)
@@ -437,8 +438,14 @@ def _train(a):
         net = SokuActorCritic(ck["config"]["d"], 5, checkpoint_opp_pred(ck)).eval()
         net.load_state_dict(ck["model_state_dict"])
         upgraded = True
+    if ck["config"].get("upgraded_to_v12") and "optimizer" not in ck:
+        # model_v12.upgrade_to_v12 output: a new run (fresh optimizer and curriculum), the critic is kept.
+        upgraded = True
 
     is_v8 = (net.feature_version >= 8)
+    resumed = {} if (a.fresh or upgraded) else ck.get("training", {}).get("settings", {})
+    if a.chunk is None and net.feature_version >= 12 and "chunk" not in resumed:
+        a.chunk = 64          # v12 default: 64-step BPTT chunks (rollout-steps must be a multiple)
 
     # Pre-flight BC hard gate check (v8 BC init or explicit --bc-gate-json)
     verify_bc_gate(
@@ -486,8 +493,10 @@ def _train(a):
             a.eval_com_opponents = ()
     else:
         a.eval_com_opponents = tuple(int(c) for c in a.eval_com_opponents)
+    if net.feature_version >= 12 and a.probe_bundle not in (None, "none", "off", ""):
+        raise ValueError("the Tier C offline probes (scripts/audit_bc.py) do not support v12; pass --probe-bundle none")
     if a.probe_bundle is None:
-        if is_v8 and DEFAULT_PROBE_BUNDLE.is_file():
+        if is_v8 and net.feature_version < 12 and DEFAULT_PROBE_BUNDLE.is_file():
             a.probe_bundle = str(DEFAULT_PROBE_BUNDLE.resolve())
         else:
             a.probe_bundle = None
@@ -542,6 +551,12 @@ def _train(a):
 
     torch.set_num_threads(a.train_threads)
     torch.manual_seed(a.seed)
+    if net.feature_version >= 12 and a.netplay_input_delay is not None:
+        # v12 observes its pending inputs: the input layers grow by 15 zero columns per delayed frame.
+        from .model_v12 import set_v12_input_delay
+        ck = set_v12_input_delay(ck, int(a.netplay_input_delay))
+        net = net_from_checkpoint(ck).eval()
+        net.load_state_dict(ck["model_state_dict"])
     cfg = {**ck["config"], "character": a.p1_char}
     if a.netplay_input_delay is not None:
         if not 0 <= a.netplay_input_delay <= 10:
@@ -662,6 +677,8 @@ def _train(a):
             raise ValueError("--kl-anchor must be a human BC checkpoint, not a learned PPO policy")
         anchor_net.requires_grad_(False)
         anchor_fv = anchor_net.feature_version
+        if (anchor_fv >= 12) != (net.feature_version >= 12):
+            raise ValueError("a v12 learner needs a v12 --kl-anchor (e.g. an upgraded imitation model) and vice versa")
         anchor_elo = checkpoint_infer_elo(anchor_ck)
         anchor_h = torch.zeros((a.workers, anchor_net.gru.hidden_size), dtype=torch.float32)
 

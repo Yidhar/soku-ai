@@ -43,6 +43,7 @@ from .model import (
     upgrade_v8_to_v9,
 )
 from .policy import V8_INTENT_INDICES, _V8_INTENT_TO_COMPACT
+from .model_v12 import HOLD_LOCK_PX_DEFAULT, V12_INTENT_INDICES, V12_INTENT_TO_COMPACT, ar_dbi
 from .wire_cache import (
     DEFAULT_CACHE_DIR,
     IntentLabels,
@@ -554,7 +555,7 @@ def _v8_step_and_accumulate(
 
     # 1. 7-way v8 intent CE over V8_INTENT_INDICES=(0,1,2,3,4,6,7), population-normalized iw * state_w
     logits_v8 = logits.index_select(1, v8_idx_t)
-    iy_compact = v8_map_t[iy.clamp(0, 7)]
+    iy_compact = v8_map_t[iy.clamp(0, v8_map_t.shape[0] - 1)]
     iw = weights[iy]
     intent_ce = F.cross_entropy(logits_v8, iy_compact, reduction="none")
     sw_sum = sw.sum().clamp_min(1e-6)
@@ -563,6 +564,8 @@ def _v8_step_and_accumulate(
     # 2. Direction CE masked strictly to direct frames (iy == 0)
     m_dir = iy == 0
     m_sk = (iy >= 1) & (iy <= 4)
+    if logits.shape[1] == 9:
+        m_sk = m_sk | (iy == 8)          # v12: 421 is a skill motion with a B/C trigger
     if m_dir.any():
         dir_ce = F.cross_entropy(d[m_dir], y[m_dir], reduction="none")
         sw_d = sw[m_dir]
@@ -632,7 +635,7 @@ def _v8_step_and_accumulate(
         # (argmax recall is ~0 by construction for a class that is right on <1% of decisions.)
         p_int = i_deb_v8.softmax(1)
         p_sum = p_int.sum(0).tolist()
-        for c_i, v8_i in enumerate(V8_INTENT_INDICES):
+        for c_i, v8_i in enumerate(v8_idx_t.tolist()):
             acc["int_p_sum"][v8_i] += p_sum[c_i]
         pos_m = iy != 0
         if pos_m.any():
@@ -762,7 +765,7 @@ def _v8_step_and_accumulate(
                 acc["hold_pred_hist"][k] += int((hp == k).sum().item())
 
 
-def _new_v8_acc():
+def _new_v8_acc(n_int=8):
     return dict(
         loss_sum=0.0, n=0, updates=0, label_hist=Counter(),
         unw_dir_sum=0.0, unw_dir_n=0, unw_btn_sum=0.0, unw_btn_n=0,
@@ -772,7 +775,7 @@ def _new_v8_acc():
         intent_ok=0, positive_ok=0, positive_n=0, pred_positive=0,
         dir_ok=0, dir_n=0, od_ok=0, od_n=0,
         chg_dir_sum=0.0, chg_dir_n=0, chg_btn_sum=0.0, chg_btn_n=0,
-        int_p_sum=[0.0] * 8, int_true_p_sum=0.0,
+        int_p_sum=[0.0] * n_int, int_true_p_sum=0.0,
         bit_ok=0, btn_tp=0, btn_pp=0, btn_pos=0, ob_hit=0, ob_n=0,
         btn_p50_hits=0, btn_p50_n=0,
         cc_tp=0, cc_pp=0, cc_pos=0, sp_tp=0, sp_pp=0, sp_pos=0,
@@ -833,7 +836,7 @@ def _finalize_v8_metrics(acc):
     rate_ratio = (acc["ob_soft_pp"] / acc["ob_elig_pos"]) if acc["ob_elig_pos"] > 0 else 1.0
 
     return dict(
-        intent_label_hist=[acc["label_hist"][i] for i in range(8)],
+        intent_label_hist=[acc["label_hist"][i] for i in range(len(acc["int_p_sum"]))],
         intent_acc=acc["intent_ok"] / n,
         intent_positive_recall=acc["positive_ok"] / acc["positive_n"] if acc["positive_n"] else None,
         intent_positives=acc["positive_n"],
@@ -915,7 +918,7 @@ def _ddp_reduce_acc(acc):
     ips = torch.tensor(acc["int_p_sum"], dtype=torch.float64)
     dist.all_reduce(ips, op=dist.ReduceOp.SUM)
     acc["int_p_sum"] = ips.tolist()
-    lh = torch.tensor([float(acc["label_hist"][i]) for i in range(8)], dtype=torch.float64)
+    lh = torch.tensor([float(acc["label_hist"][i]) for i in range(len(acc["int_p_sum"]))], dtype=torch.float64)
     th = torch.tensor(acc["hold_true_hist"], dtype=torch.float64)
     ph = torch.tensor(acc["hold_pred_hist"], dtype=torch.float64)
     for t in (vec, lh, th, ph):
@@ -1008,21 +1011,31 @@ def _run_epoch_v8_cached(
     bf16,
     prefetch=True,
     ddp=None,
+    ext_sidecar=None,
+    hold_lock_px=HOLD_LOCK_PX_DEFAULT,
 ):
     """High-throughput vectorized Phase 9 (v8) BC epoch over lossless RawWireCache (zero .npz I/O).
+    v12 (net.feature_version 12): delay 0, autoregressive heads teacher-forced on the true intent / direction /
+    buttons, 421 labels, v12 habit + extension features (`ext_sidecar`: wire_cache_v12.ExtSidecar or None),
+    and the hold lock as forced decision frames (every locked frame and the frame after it decide anew).
     With `prefetch`, batch assembly runs one/two batches ahead in a background thread; the produced
     batches and their order are identical to the serial path, so results are bit-identical."""
     net.train(opt is not None)
     if not rows:
         return None
 
-    acc = _new_v8_acc()
-    v8_idx_t = torch.tensor(V8_INTENT_INDICES, device=dev, dtype=torch.long)
-    v8_map_t = torch.tensor(_V8_INTENT_TO_COMPACT, device=dev, dtype=torch.long)
+    is_v12 = net.feature_version >= 12
+    if is_v12:
+        from .wire_cache_v12 import extract_v12_batch, habit12_segment_from_cache, hold_lock_from_cache
+        if delay_frames != 0 or delay_min not in (None, 0):
+            raise ValueError("v12 imitation runs at observation delay 0 (--delay 0)")
+    acc = _new_v8_acc(9 if is_v12 else 8)
+    v8_idx_t = torch.tensor(V12_INTENT_INDICES if is_v12 else V8_INTENT_INDICES, device=dev, dtype=torch.long)
+    v8_map_t = torch.tensor(V12_INTENT_TO_COMPACT if is_v12 else _V8_INTENT_TO_COMPACT, device=dev, dtype=torch.long)
     hold_durs_t = torch.tensor(HOLD_DURATIONS_V8, device=dev, dtype=torch.float32)
     mirror_modes = (False, True) if use_mirror else (False,)
     use_skill = net.feature_version >= 10
-    use_habit = net.feature_version >= 11
+    use_habit = net.feature_version == 11
     habit_lag = habit_nominal_lag(delay_frames, delay_min)
     eff_h_drop = float(h_dropout) if opt is not None else 0.0
     eff_h_zero = float(h_zero_prob) if opt is not None else 0.0
@@ -1035,7 +1048,8 @@ def _run_epoch_v8_cached(
         T = int(entry["num_frames"])
         if T <= 1:
             continue
-        labels = {s: label_intents_from_cache(raw_cache, f_start, f_end, s, retire_spell_intent=True) for s in sides}
+        labels = {s: label_intents_from_cache(raw_cache, f_start, f_end, s, retire_spell_intent=True, with_421=is_v12)
+                  for s in sides}
         aggrs = {s: human_aggression_from_cache(raw_cache, f_start, f_end, s) for s in sides}
         skills = (
             {s: skill_state_from_cache(raw_cache, f_start, f_end, s) for s in (0, 1)} if use_skill else None
@@ -1086,6 +1100,14 @@ def _run_epoch_v8_cached(
         habit_seg = (
             habit_segment_from_cache(raw_cache, f_start, f_end, s, seg_data, habit_lag) if use_habit else None
         )
+        intr = np.asarray(seg_data["intr"])
+        if is_v12:
+            habit_seg = habit12_segment_from_cache(raw_cache, f_start, f_end, s, seg_data["g_me"])
+            # Hold lock: the policy decides on every locked frame and on the frame after one (env.Macro).
+            lock = hold_lock_from_cache(raw_cache, seg_data["g_me"], s, hold_lock_px)
+            forced = lock.copy()
+            forced[1:] |= lock[:-1]
+            intr = intr | forced
         p_sl = np.asarray(raw_cache.p_i8[g0 : g1 + 1, s])  # one RAM copy; avoid per-element memmap access
         face = p_sl[:, 0]
         kx = p_sl[:, 2]
@@ -1094,8 +1116,12 @@ def _run_epoch_v8_cached(
 
         sup, h_sup, hold_y, cmin = split_hold_runs_v8(
             kx.tolist(), ky.tolist(), btns.tolist(), face.tolist(), lbls, seg_s, seg_e,
-            np.asarray(seg_data["intr"]).tolist(), HOLD_DURATIONS_V8, base_off=seg_s,
+            intr.tolist(), HOLD_DURATIONS_V8, base_off=seg_s,
         )
+        if is_v12:
+            # On a locked frame the game holds the key for one frame whatever the model says, and the human's
+            # run there is cut by the forced decision: no hold target (it would teach 'hold 1' near the opponent).
+            h_sup = [bool(h) and not bool(lock[k]) for k, h in enumerate(h_sup)]
         ego = np.where(face[:-1] >= 0, 1, -1)
         ekx = np.clip(kx[1:].astype(np.int32) * ego, -1, 1)
         eky = np.clip(ky[1:].astype(np.int32), -1, 1)
@@ -1164,7 +1190,10 @@ def _run_epoch_v8_cached(
             sides_b = np.zeros(N, dtype=np.int64)
             tracker_b = np.zeros((N, 12), dtype=np.float32)
             skill_b = np.zeros((N, 10), dtype=np.uint8) if use_skill else None
-            habit_b = np.zeros((N, 15), dtype=np.int32) if use_habit else None
+            habit_b = (
+                np.zeros((N, 50), dtype=np.float32) if is_v12
+                else (np.zeros((N, 15), dtype=np.int32) if use_habit else None)
+            )
 
             y_b = np.zeros(N, dtype=np.int64)
             raw_bits_b = np.zeros((N, 6), dtype=np.float32)
@@ -1203,7 +1232,7 @@ def _run_epoch_v8_cached(
                 tracker_b[sl_dst] = seg["tracker"][sl_src]
                 if use_skill:
                     skill_b[sl_dst] = seg["skill"][sl_src]
-                if use_habit:
+                if habit_b is not None:
                     habit_b[sl_dst] = seg["habit"][sl_src]
 
                 y_b[sl_dst] = seg["d_idx"][sl_src]
@@ -1228,17 +1257,21 @@ def _run_epoch_v8_cached(
                     tracker_b[pad_sl] = seg["tracker"][last_i]
                     if use_skill:
                         skill_b[pad_sl] = seg["skill"][last_i]
-                    if use_habit:
+                    if habit_b is not None:
                         habit_b[pad_sl] = seg["habit"][last_i]
 
                 cursors[b] = end_c
                 if end_c >= seg["length"]:
                     done_slots.append(b)
 
-            feats = extract_v8_batch(
-                raw_cache, g_me_b, g_opp_b, ready_b, sides_b, tracker_b,
-                v9=(net.feature_version >= 9), skill=skill_b, habit=habit_b,
-            )
+            if is_v12:
+                feats = extract_v12_batch(raw_cache, g_me_b, sides_b, tracker_b, skill_b, habit_b, ext_sidecar,
+                                          net.input_delay)
+            else:
+                feats = extract_v8_batch(
+                    raw_cache, g_me_b, g_opp_b, ready_b, sides_b, tracker_b,
+                    v9=(net.feature_version >= 9), skill=skill_b, habit=habit_b,
+                )
             yield dict(
                 L=L, N=N, reset=reset, feats=feats, elo=elo_list, ag=ag_list,
                 y=y_b, raw_bits=raw_bits_b, prev_bits=prev_bits_b, iy=iy_b, trig=trig_b, hy=hy_b,
@@ -1287,13 +1320,19 @@ def _run_epoch_v8_cached(
                     h_seq, h_last = net.unroll_gru(x_seq, h)
                     feat = net.policy_features(enc, h_seq, h_dropout=eff_h_drop, h_zero_prob=eff_h_zero)
                     feat_flat = feat.reshape(N, -1)
-                    d_all, b_all, i_all = net.actor_heads(feat_flat)
+                    y_all = torch.from_numpy(bt["y"]).to(dev)
+                    if is_v12:
+                        # Teacher forcing: the true intent, and the direction the macro would send with it.
+                        iy_t = torch.from_numpy(bt["iy"]).to(dev)
+                        d_all, b_all, i_all = ar_dbi(net, feat_flat, iy_t, torch.where(iy_t == 0, y_all, 0))
+                    else:
+                        d_all, b_all, i_all = net.actor_heads(feat_flat)
 
                 _v8_step_and_accumulate(
                     net=net, opt=opt, dev=dev,
                     feat_flat=feat_flat, d_all=d_all, b_all=b_all, i_all=i_all,
                     sup_mask=sup_mask, h_mask=h_mask,
-                    y_all=torch.from_numpy(bt["y"]).to(dev),
+                    y_all=y_all,
                     raw_bits_all=torch.from_numpy(bt["raw_bits"]).to(dev),
                     prev_bits_all=torch.from_numpy(bt["prev_bits"]).to(dev),
                     iy_all=torch.from_numpy(bt["iy"]).to(dev),
@@ -1343,15 +1382,19 @@ def run_epoch(
     h_zero_prob=0.0,
     bf16=False,
     ddp=None,
+    ext_sidecar=None,
+    hold_lock_px=HOLD_LOCK_PX_DEFAULT,
 ):
     is_v8 = net.feature_version >= 8
-    weights = torch.tensor(intent_weights or ([1] + [16] * 7), device=dev, dtype=torch.float32)
+    n_int = 9 if net.feature_version >= 12 else 8
+    weights = torch.tensor(intent_weights or ([1] + [16] * (n_int - 1)), device=dev, dtype=torch.float32)
 
     if is_v8 and raw_cache is not None:
+        extra = dict(ext_sidecar=ext_sidecar, hold_lock_px=hold_lock_px) if net.feature_version >= 12 else {}
         return _run_epoch_v8_cached(
             rows, net, dev, chunk, opt, max_updates, frames_per_match, seed,
             raw_cache, use_mirror, weights, delay_frames, delay_min, batch_size,
-            h_dropout, h_zero_prob, bf16, ddp=ddp,
+            h_dropout, h_zero_prob, bf16, ddp=ddp, **extra,
         )
     if ddp is not None:
         raise ValueError("--ddp-procs requires the v8/v9 raw-cache BC path")
@@ -1828,6 +1871,7 @@ def _compute_intent_weights(
 ):
     counts = Counter()
     is_v8 = feature_version >= 8
+    is_v12 = feature_version >= 12
     if is_v8 and raw_cache is not None:
         for path, m, sides in train_rows:
             entry = raw_cache.shard_for(path)
@@ -1835,7 +1879,8 @@ def _compute_intent_weights(
             f_end = int(entry["frame_end"])
             segs = playable_segments_from_cache(raw_cache, f_start, f_end)
             for side in sides:
-                lbls = label_intents_from_cache(raw_cache, f_start, f_end, side, retire_spell_intent=True)
+                lbls = label_intents_from_cache(raw_cache, f_start, f_end, side, retire_spell_intent=True,
+                                                with_421=is_v12)
                 for seg_s, seg_e in segs:
                     g0, g1 = f_start + seg_s, f_start + seg_e
                     seg_d = prepare_v8_segment(
@@ -1885,17 +1930,18 @@ def _compute_intent_weights(
 
     if is_v8:
         # P0 #4: retire intent=5, require min_count>=10, cap positive weight <= 50.0
-        pos_classes = (1, 2, 3, 4, 6, 7)
+        idx = V12_INTENT_INDICES if is_v12 else V8_INTENT_INDICES
+        pos_classes = tuple(k for k in idx if k != 0)
         present = sum(counts[k] >= 10 for k in pos_classes)
-        raw_w = [1.0] * 8
+        raw_w = [1.0] * len(_V8_INTENT_TO_COMPACT if not is_v12 else V12_INTENT_TO_COMPACT)
         for k in pos_classes:
             if counts[k] >= 10:
                 raw_w[k] = min(50.0, counts[0] / max(1, present * counts[k]))
             else:
                 raw_w[k] = 1.0
-        tot = sum(counts[k] for k in V8_INTENT_INDICES)
-        mean = sum(counts[k] * raw_w[k] for k in V8_INTENT_INDICES) / max(1, tot)
-        return [raw_w[k] / mean if k in V8_INTENT_INDICES else 1.0 for k in range(8)]
+        tot = sum(counts[k] for k in idx)
+        mean = sum(counts[k] * raw_w[k] for k in idx) / max(1, tot)
+        return [raw_w[k] / mean if k in idx else 1.0 for k in range(len(raw_w))]
 
     present = sum(counts[k] > 0 for k in range(1, 8))
     weights = [1.0] + [
@@ -1922,7 +1968,8 @@ def calibrate_intent_bias(net, rows, run, *, passes=4, min_count=30):
         if not m:
             break
         hist, exp = m["intent_label_hist"], m["intent_expected"]
-        ratios = {k: (exp[k] / hist[k]) for k in V8_INTENT_INDICES if k != 0 and hist[k] >= min_count}
+        indices = V12_INTENT_INDICES if len(hist) == 9 else V8_INTENT_INDICES
+        ratios = {k: (exp[k] / hist[k]) for k in indices if k != 0 and hist[k] >= min_count}
         if it == 0:
             report["before"] = {str(k): round(v, 3) for k, v in ratios.items()}
         report["after"] = {str(k): round(v, 3) for k, v in ratios.items()}
@@ -1971,6 +2018,9 @@ def train(
     select_metric="blend",
     ddp_procs=1,
     calibrate_intent=True,
+    d_ext=64,
+    hold_lock_px=HOLD_LOCK_PX_DEFAULT,
+    ext_cache=None,
     _ddp=None,
 ):
     """`ddp_procs > 1` spawns that many CPU processes (gloo) that split the match streams and average
@@ -1994,6 +2044,20 @@ def train(
     eff_h_zero_prob = (0.15 if is_v8 else 0.0) if h_zero_prob is None else float(h_zero_prob)
 
     raw_cache = _resolve_raw_cache(Path(path), cache_dir, feature_version)
+    is_v12 = feature_version >= 12
+    ext_sidecar = None
+    if is_v12:
+        if raw_cache is None:
+            raise ValueError("v12 BC requires the raw wire cache (--cache-dir)")
+        if delay != 0 or delay_min not in (None, 0):
+            raise ValueError("v12 BC runs at observation delay 0: pass --delay 0")
+        delay_min = 0
+        from .wire_cache_v12 import ExtSidecar
+        ext_root = Path(ext_cache) if ext_cache else raw_cache.root.parent / "ext_v12"
+        ext_sidecar = ExtSidecar(ext_root, raw_cache)
+        if rank == 0:
+            print(f"v12 extension sidecar {ext_root}: {len(ext_sidecar)} matches with extension data "
+                  f"(the rest train with the 'missing' flag)", flush=True)
 
     def _call_split(ch):
         if not is_v8 and val_fraction is None and raw_cache is None:
@@ -2036,14 +2100,32 @@ def train(
                 and ck["config"]["feature_version"] < feature_version:
             # Warm start from an older v8-family BC: new dims start with zero input weights.
             ck = {**ck, **upgrade_v8_family(ck, feature_version)}
+        elif is_v12 and ck["config"].get("feature_version") in V8_FAMILY:
+            # Warm start v12 from a v8..v11 model: function-preserving upgrade at width d.
+            from .model_v12 import upgrade_to_v12
+            ck = {**ck, **upgrade_to_v12(ck, d=int(ck["config"]["d"]) + int(d_ext), hold_lock_px=hold_lock_px)}
+            ck.pop("training", None)
+        elif is_v12 and ck["config"].get("feature_version") == 12:
+            # A v12 model with older inputs gains the object activation / game knowledge inputs (zero weights).
+            from .model_v12 import upgrade_v12_knowledge
+            ck = upgrade_v12_knowledge(ck)
         if ck["config"].get("wire_version") != wire.VERSION or ck["config"].get("feature_version", 1) != feature_version:
             raise ValueError("init checkpoint feature_version mismatch")
         d = int(ck["config"]["d"])
-        net = SokuActorCritic(d=d, feature_version=feature_version).to(dev)
+        if is_v12:
+            from .model import net_from_checkpoint
+            net = net_from_checkpoint(ck).to(dev)
+        else:
+            net = SokuActorCritic(d=d, feature_version=feature_version).to(dev)
         sd = ck["model_state_dict"]
         if feature_version == 5 and "action_continuity.weight" not in sd:
             sd = {**sd, "action_continuity.weight": torch.zeros_like(net.action_continuity.weight)}
         net.load_state_dict(sd)
+    elif is_v12:
+        from .model_v12 import new_v12_inputs
+        net = SokuActorCritic(d=d, feature_version=12,
+                              v12=dict(d_ext=d_ext, input_delay=0, hold_lock_px=hold_lock_px, ext=True,
+                                       **new_v12_inputs())).to(dev)
     else:
         net = SokuActorCritic(d=d, feature_version=feature_version).to(dev)
     if _ddp is not None:
@@ -2053,7 +2135,7 @@ def train(
         torch.manual_seed(seed * 1009 + rank)  # distinct dropout masks per rank
 
     cache = None if raw_cache is not None else ({} if (character != -1 or len(train_rows) + len(val_rows) <= 120) else None)
-    weights = [1.0] + [16.0] * 7
+    weights = [1.0] + [16.0] * (8 if is_v12 else 7)
     if is_v8:
         weights[5] = 1.0
     if balance_intents:
@@ -2065,7 +2147,7 @@ def train(
     # P0 #4: Re-shift pretrained intent.bias when transferring to new class weights so step 0 has zero prior shock.
     if init_from and is_v8:
         old_w = ck.get("config", {}).get("intent_loss_weights")
-        if old_w is not None and len(old_w) == 8:
+        if old_w is not None and len(old_w) == len(weights):
             old_wt = torch.tensor(old_w, device=dev, dtype=net.intent.bias.dtype).clamp_min(1e-6)
             new_wt = torch.tensor(weights, device=dev, dtype=net.intent.bias.dtype).clamp_min(1e-6)
             delta_b = new_wt.log() - old_wt.log()
@@ -2120,6 +2202,17 @@ def train(
             split_seed=eff_split_seed,
         )
     config["intent_loss_weights"] = weights
+    if is_v12:
+        config["delay_min"] = 0
+        config["input_delay"] = 0
+        config["v12"] = dict(d_ext=int(net.d_ext), input_delay=0, hold_lock_px=hold_lock_px, ext=True,
+                             obj_dim=int(net.obj_dim), knowledge=net.knowledge)
+        config["labels_421"] = True
+        if init_from and ck is not None:
+            for k in ("upgraded_to_v12", "upgraded_from_feature_version", "upgraded_from_d", "opp_pred",
+                      "upgraded_v12_inputs_from"):
+                if ck["config"].get(k) is not None:
+                    config[k] = ck["config"][k]
 
     losses = []
     best_score = float("inf")
@@ -2149,6 +2242,8 @@ def train(
             bf16=bf16,
             ddp=_ddp,
         )
+        if is_v12:
+            options.update(ext_sidecar=ext_sidecar, hold_lock_px=hold_lock_px)
         tr = run_epoch(train_rows, net, dev, chunk, opt, steps, frames_per_match, seed + epoch, **options)
         if not tr:
             raise ValueError("no contiguous training transitions")
@@ -2247,7 +2342,11 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--delay", type=int, default=14)
     p.add_argument("--delay-min", type=int)
-    p.add_argument("--feature-version", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10, 11), default=FEATURE_VERSION)
+    p.add_argument("--feature-version", type=int, choices=(3, 4, 5, 6, 7, 8, 9, 10, 11, 12), default=FEATURE_VERSION)
+    p.add_argument("--d-ext", type=int, default=64, help="v12: width of the extension stream (d = core + ext)")
+    p.add_argument("--hold-lock-px", type=float, default=HOLD_LOCK_PX_DEFAULT,
+                   help="v12: decide every frame closer than this (and in combos)")
+    p.add_argument("--ext-cache", help="v12: extension sidecar dir (default: <raw cache>/../ext_v12)")
     p.add_argument("--upgrade-v5", action="store_true", help="warm-start v5 BC from a v4 checkpoint")
     p.add_argument("--upgrade-v6", action="store_true", help="warm-start v6 hold BC from a v4 checkpoint")
     p.add_argument("--prev-action-dropout", type=float, default=0.2, help="drop prev_action during v5/v7 BC training to prevent copy collapse")

@@ -14,8 +14,16 @@ from .model import (
     checkpoint_infer_elo,
     checkpoint_opp_pred,
     checkpoint_uses_prev_action,
+    checkpoint_v12,
     features,
     human_policy_logits,
+    net_from_checkpoint,
+)
+from .model_v12 import (
+    NUM_INTENTS_V12,
+    SKILL_INTENTS_V12,
+    V12_INTENT_INDICES,
+    V12_INTENT_TO_COMPACT,
 )
 from .protocol import VERSION
 from .env import DIR, validate_delay
@@ -23,6 +31,20 @@ from .env import DIR, validate_delay
 # Phase 9 (v8): intent=5 (legacy spell macro) is retired; buttons[5] owns SpellCard cleanly without clobbering.
 V8_INTENT_INDICES = (0, 1, 2, 3, 4, 6, 7)
 _V8_INTENT_TO_COMPACT = (0, 1, 2, 3, 4, 0, 5, 6)
+
+
+def _intent_tables(n_intents):
+    """(valid intent ids, intent -> compact index, skill intents) for 8 (v8..v11) or 9 (v12, + 421) intents."""
+    if n_intents == NUM_INTENTS_V12:
+        return V12_INTENT_INDICES, V12_INTENT_TO_COMPACT, SKILL_INTENTS_V12
+    return V8_INTENT_INDICES, _V8_INTENT_TO_COMPACT, (1, 2, 3, 4)
+
+
+def _skill_mask(intent, skills):
+    m = (intent >= 1) & (intent <= 4)
+    if 8 in skills:
+        m = m | (intent == 8)
+    return m
 
 
 def checkpoint_character(ck, default=0):
@@ -235,9 +257,12 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
         eff_elo = spec.elo
 
     ego_dir = bool(cfg.get("ego_dir", False))
-    net = SokuActorCritic(cfg["d"], version, checkpoint_opp_pred(ck)).eval()
+    net = net_from_checkpoint(ck).eval()
+    v12 = checkpoint_v12(ck)
+    input_delay = checkpoint_input_delay(ck)
     # Undo the training loss's class-prior shift when *sampling* human actions.
-    intent_weights = torch.tensor(cfg.get("intent_loss_weights", [1] + [16] * 7), dtype=torch.float32)
+    default_w = [1] + [16] * (8 if version >= 12 else 7)
+    intent_weights = torch.tensor(cfg.get("intent_loss_weights", default_w), dtype=torch.float32)
     _load_net_weights(net, ck["model_state_dict"])
     bc_trigger_assist = "training" not in ck
     e, s = torch.tensor([eff_elo], dtype=torch.float32), torch.tensor([spec.style], dtype=torch.long)
@@ -246,11 +271,13 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
     last_tracker = {}
 
     @torch.inference_mode()
-    def predict(f, side, h, *, defer_hist=False):
+    def predict(f, side, h, *, defer_hist=False, ext=None, pending=None):
+        """v12 also reads `ext` (the protocol.Ext of frame `f`, None when the game sends none) and `pending`
+        (world keys sent but not executed yet; used when the checkpoint has input_delay > 0)."""
         if version >= 8:
             if h is None:
                 # New round (or first call): fresh timing state, but equipped skills are match-level.
-                gru_h, tracker = None, FrameTracker()
+                gru_h, tracker = None, FrameTracker(v12=version >= 12)
                 prev_tr = last_tracker.get(side)
                 if prev_tr is not None:
                     tracker.inherit_match(prev_tr)
@@ -258,7 +285,8 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
                 gru_h, tracker = h
             last_tracker[side] = tracker
             tracker.update(f, side)
-            enc = net.encode_actor(features(f, side, "cpu", version, tracker=tracker))
+            enc = net.encode_actor(features(f, side, "cpu", version, tracker=tracker, ext=ext,
+                                            pending=pending, input_delay=input_delay))
             gru_h, feat = net.actor_step(enc, e, s, gru_h, condition)
             heads = net.actor_heads(feat)
             ego, world = act(
@@ -345,6 +373,10 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
     predict.v8_mode = spec.v8_mode
     predict.infer_elo = eff_elo
     predict.spec = spec
+    # v12: decide every frame in combos / at close range (env.Macro frame control), extension packets wanted.
+    predict.hold_lock_px = v12.get("hold_lock_px") if v12 else None
+    predict.hold_lock = bool(v12) and bool(v12.get("hold_lock", True))
+    predict.wants_ext = bool(v12.get("ext")) if v12 else False
     return predict
 
 
@@ -355,10 +387,11 @@ def load_policy(path):
     if cfg["ego_dir"] != True:
         raise ValueError(f"incompatible checkpoint: {path}")
     with torch.random.fork_rng(devices=[]):
-        net = SokuActorCritic(cfg["d"], version, checkpoint_opp_pred(ck)).eval()
+        net = net_from_checkpoint(ck).eval()
     _load_net_weights(net, ck["model_state_dict"])
     weights = torch.tensor(cfg["intent_loss_weights"], dtype=torch.float32)
-    if weights.shape != (8,) or not torch.isfinite(weights).all() or weights.min() <= 0:
+    n_int = NUM_INTENTS_V12 if version >= 12 else 8
+    if weights.shape != (n_int,) or not torch.isfinite(weights).all() or weights.min() <= 0:
         raise ValueError("invalid intent prior")
     return net, weights, ck
 
@@ -368,9 +401,77 @@ def direction_world(idx, face):
     return DIR.index((x if face >= 0 else -x, y))
 
 
+def _act_v12(net, feat, weights, face, *, macro, greedy, temperature, btn_temperature, btn_floor, guard_gate,
+             far_a_floor, frame, side, ego_dir, return_hold_logits, return_heads):
+    """Autoregressive v12 sampling: intent -> direction | intent -> buttons | intent, direction -> hold |
+    direction, buttons. The temperatures, gates and greedy rules are those of the v8 path, applied to the
+    conditional distributions. `return_heads`: also the raw (d, b, i, hold) logits at the sampled prefix, which
+    are what `log_prob` / PPO score (the same numbers `net.ar_heads` gives for this action)."""
+    from .model_v12 import NUM_INTENTS_V12 as NI
+    i_raw = net.intent(feat)
+    i = i_raw - torch.as_tensor(weights, dtype=i_raw.dtype, device=i_raw.device).log()
+    if not macro:
+        intent_val = 0
+    else:
+        idx_t = torch.tensor(V12_INTENT_INDICES, device=i.device, dtype=torch.long)
+        i_valid = i.index_select(-1, idx_t)
+        c_idx = int(i_valid.argmax(-1).item()) if greedy else int(torch.multinomial(i_valid.softmax(-1), 1).item())
+        intent_val = V12_INTENT_INDICES[c_idx]
+    io = F.one_hot(torch.tensor([intent_val], device=feat.device), NI).to(feat.dtype)
+    d = net.direction(torch.cat((feat, io), -1))
+    if intent_val == 0:
+        if greedy:
+            ego_d = int(d.argmax(-1).item())
+        else:
+            ego_d = int(torch.multinomial((d / temperature if temperature != 1. else d).softmax(-1), 1).item())
+        do = F.one_hot(torch.tensor([ego_d], device=feat.device), 9).to(feat.dtype)
+        b = net.buttons(torch.cat((feat, io, do), -1))
+        if greedy:
+            bits = (b[0] >= 0).tolist()
+        else:
+            d_probs = d.softmax(-1)[0]
+            bp = (b / btn_temperature if btn_temperature != 1. else b).sigmoid()[0]
+            bp = _apply_button_gates(
+                bp, d_probs, ego_d, btn_floor=btn_floor, guard_gate=guard_gate, far_a_floor=far_a_floor,
+                ego_dir=ego_dir, frame=frame, side=side,
+            )
+            bits = torch.bernoulli(bp).tolist()
+        bitmask = sum(int(v) << j for j, v in enumerate(bits))
+        hl = net.hold_logits(feat, ego_d, bitmask)
+        hold_val = int(hl.argmax(-1).item()) if greedy else int(torch.multinomial(hl.softmax(-1), 1).item())
+    else:
+        ego_d = 0
+        do = F.one_hot(torch.tensor([0], device=feat.device), 9).to(feat.dtype)
+        b = net.buttons(torch.cat((feat, io, do), -1))
+        if intent_val in SKILL_INTENTS_V12:
+            trig_logits = b[0, 1:3] if (greedy or btn_temperature == 1.) else (b[0, 1:3] / btn_temperature)
+            trig = int(trig_logits.argmax().item()) if greedy else int(torch.multinomial(trig_logits.softmax(0), 1).item())
+            bitmask = 2 if trig == 0 else 4
+        else:
+            bitmask = 0                   # dash motions: no buttons
+        hold_val = 0
+        hl = net.hold_logits(feat, ego_d, bitmask) if (return_hold_logits or return_heads) else None
+    ego = (ego_d, bitmask, intent_val, hold_val)
+    world = (direction_world(ego_d, face), bitmask, intent_val, hold_val)
+    if return_heads:
+        return ego, world, (d, b, i_raw, hl)
+    if return_hold_logits:
+        return ego, world, hl
+    return ego, world
+
+
 def act(heads, weights, face, *, macro=True, greedy=False, temperature=1., btn_temperature=1.,
         btn_floor=0.0, guard_gate=0.0, far_a_floor=0.0, frame=None, side=0,
-        net=None, policy_feat=None, v8_mode=False, ego_dir=True, return_hold_logits=False):
+        net=None, policy_feat=None, v8_mode=False, ego_dir=True, return_hold_logits=False, return_heads=False):
+    if net is not None and net.feature_version >= 12:
+        if policy_feat is None:
+            raise ValueError("v12 act() requires net and policy_feat")
+        return _act_v12(
+            net, policy_feat, weights, face, macro=macro, greedy=greedy, temperature=temperature,
+            btn_temperature=btn_temperature, btn_floor=btn_floor, guard_gate=guard_gate, far_a_floor=far_a_floor,
+            frame=frame, side=side, ego_dir=ego_dir, return_hold_logits=return_hold_logits,
+            return_heads=return_heads,
+        )
     is_v8 = bool(v8_mode or (net is not None and net.feature_version >= 8))
     if is_v8:
         if net is None or policy_feat is None:
@@ -480,16 +581,19 @@ def log_prob(heads, action, *, v8_mode=False):
             raise ValueError("v8 log_prob requires 4-tuple (d, b, i, hold)")
         d, b, i, h = heads
         di, packed, intent, hold = action.unbind(-1)
-        idx_t = torch.tensor(V8_INTENT_INDICES, device=i.device, dtype=torch.long)
-        map_t = torch.tensor(_V8_INTENT_TO_COMPACT, device=i.device, dtype=torch.long)
+        valid, compact, skills = _intent_tables(i.shape[-1])
+        idx_t = torch.tensor(valid, device=i.device, dtype=torch.long)
+        map_t = torch.tensor(compact, device=i.device, dtype=torch.long)
         i_valid = i.index_select(-1, idx_t)
-        compact_i = map_t[intent.clamp(0, 7)]
+        compact_i = map_t[intent.clamp(0, len(compact) - 1)]
         lp_intent = i_valid.log_softmax(-1).gather(-1, compact_i[..., None]).squeeze(-1)
 
         m_dir = (intent == 0).to(d.dtype)
         m_btn_direct = (intent == 0).to(b.dtype)
-        m_btn_skill = ((intent >= 1) & (intent <= 4)).to(b.dtype)
-        m_hold = (intent == 0).to(h.dtype)
+        m_btn_skill = _skill_mask(intent, skills).to(b.dtype)
+        # A hold index past the last bucket marks a decision whose hold the game ignored (v12 hold lock).
+        m_hold = ((intent == 0) & (hold < h.shape[-1])).to(h.dtype)
+        hold = hold.clamp(max=h.shape[-1] - 1)
 
         bits = ((packed[..., None] >> torch.arange(6, device=b.device)) & 1).to(b.dtype)
         lp_dir = m_dir * d.log_softmax(-1).gather(-1, di[..., None]).squeeze(-1)
@@ -520,7 +624,7 @@ def log_prob(heads, action, *, v8_mode=False):
     )
 
 
-def policy_stats(heads, prior, intent=None, *, v8_mode=False):
+def policy_stats(heads, prior, intent=None, *, v8_mode=False, hold=None):
     """Exact forward KL(policy || corrected human) and entropy in nats per head."""
     ds = torch.distributions
     if v8_mode:
@@ -528,7 +632,8 @@ def policy_stats(heads, prior, intent=None, *, v8_mode=False):
             raise ValueError("v8 policy_stats requires 4-tuple heads and prior")
         d, b, i, h = heads
         pd, pb, pi, ph = prior
-        idx_t = torch.tensor(V8_INTENT_INDICES, device=i.device, dtype=torch.long)
+        valid, _, skills = _intent_tables(i.shape[-1])
+        idx_t = torch.tensor(valid, device=i.device, dtype=torch.long)
 
         p_d, q_d = ds.Categorical(logits=d), ds.Categorical(logits=pd)
         kl_d, ent_d = ds.kl_divergence(p_d, q_d), p_d.entropy()
@@ -548,11 +653,12 @@ def policy_stats(heads, prior, intent=None, *, v8_mode=False):
 
         if intent is not None:
             m0 = (intent == 0).to(kl_d.dtype)
-            m_sk = ((intent >= 1) & (intent <= 4)).to(kl_d.dtype)
+            m_sk = _skill_mask(intent, skills).to(kl_d.dtype)
             kl_d, ent_d = kl_d * m0, ent_d * m0
             kl_b = kl_b6 * m0 + kl_bc * m_sk
             ent_b = ent_b6 * m0 + ent_bc * m_sk
-            kl_h, ent_h = kl_h * m0, ent_h * m0
+            m_h = m0 if hold is None else m0 * (hold < h.shape[-1]).to(m0.dtype)   # v12 hold lock: no hold choice
+            kl_h, ent_h = kl_h * m_h, ent_h * m_h
         else:
             kl_b, ent_b = kl_b6, ent_b6
         return torch.stack((kl_d, kl_b, kl_i, kl_h), -1), torch.stack((ent_d, ent_b, ent_i, ent_h), -1)

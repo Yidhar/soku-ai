@@ -62,6 +62,9 @@ HABIT_COUNTERS = (
 (H_T, H_AIR, H_JUMP, H_AIRDASH, H_DASH_F, H_DASH_B, H_MELEE, H_BULLET, H_SKILL,
  H_BLOCK, H_HIT, H_WAKE_ROLL, H_WAKE_STAY, H_AB_END, H_AB_JUMP) = range(15)
 _NO_HABIT = (0,) * len(HABIT_COUNTERS)
+# v12 habit state (model_v12.habit12_step): decayed rates x 2 time constants, their weights, the last 4 wake-up
+# and after-block choices (newest first, -1 empty), and the open after-block window's age.
+NO_HABIT12 = ((0.0,) * 20, (0.0, 0.0), (-1, -1, -1, -1), (-1, -1, -1, -1), -1)
 HABIT_AB_WINDOW = 30
 # Shrinkage: every rate starts at its prior with HABIT_PRIOR_MINUTES of pseudo-observation; the
 # shares use the pseudo-counts below.
@@ -355,7 +358,7 @@ def _visual_state_flags(a: int, v9: bool = False) -> tuple[float, ...]:
 
 def checkpoint_feature_version(ck) -> int:
     version = ck["config"].get("feature_version")
-    if type(version) is not int or version not in (3, 4, 5, 6, 7, 8, 9, 10, 11):
+    if type(version) is not int or version not in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
         raise ValueError("incompatible checkpoint feature_version")
     return version
 
@@ -390,6 +393,29 @@ def checkpoint_opp_pred(ck) -> int:
     return int(spec["classes"]) if spec else 0
 
 
+def checkpoint_v12(ck):
+    """v12 settings of a checkpoint (d_ext, input_delay, hold_lock_px, ext, obj_dim, knowledge); {} below v12."""
+    if checkpoint_feature_version(ck) < 12:
+        return {}
+    cfg = dict(ck["config"].get("v12") or {})
+    cfg.setdefault("d_ext", 64)
+    cfg.setdefault("input_delay", int(ck["config"].get("input_delay") or 0))
+    # 2026-12-10 (user decision): the close-range distance rule is dropped for every checkpoint, including ones
+    # saved with 220 px; per-frame decisions stay only while the opponent is in hitstun / guard crush.
+    cfg["hold_lock_px"] = None
+    cfg.setdefault("ext", True)
+    cfg.setdefault("hold_lock", True)   # False: no per-frame decisions, the macro holds as in v8..v11
+    cfg.setdefault("obj_dim", 24)       # object token width; 34 with the activation / knowledge / trigger dims
+    cfg.setdefault("knowledge", None)   # game_knowledge.KNOWLEDGE_VERSION of the fixed game-knowledge inputs
+    return cfg
+
+
+def net_from_checkpoint(ck):
+    """An (untrained-weights) SokuActorCritic with the architecture of checkpoint `ck`."""
+    fv = checkpoint_feature_version(ck)
+    return SokuActorCritic(ck["config"]["d"], fv, checkpoint_opp_pred(ck), v12=checkpoint_v12(ck) or None)
+
+
 # --- Causal Fair-View FrameTracker (zero previous-key leakage, replaces corrupted p.flight & dead opp.untech) ---
 
 class FrameTrackerSnapshot(NamedTuple):
@@ -408,6 +434,7 @@ class FrameTrackerSnapshot(NamedTuple):
     skill_me: tuple = _NO_SKILLS
     skill_opp: tuple = _NO_SKILLS
     habit: tuple = _NO_HABIT
+    habit12: tuple = NO_HABIT12
 
 
 class FrameTracker:
@@ -429,9 +456,12 @@ class FrameTracker:
         # Opponent habit counters (v11): match-level like the skills. `habit_ab_age` is the short
         # "just left blockstun" window, which is round-level timing state.
         "habit", "habit_ab_age",
+        # v12 habit state (match-level); only maintained when `v12` is set (v8..v11 trackers skip it).
+        "habit12", "v12",
     )
 
-    def __init__(self):
+    def __init__(self, v12=False):
+        self.v12 = bool(v12)
         self.reset(match=True)
 
     def inherit_match(self, other: "FrameTracker"):
@@ -439,6 +469,8 @@ class FrameTracker:
         previous tracker of the same match."""
         self.skill_me, self.skill_opp = other.skill_me, other.skill_opp
         self.habit = other.habit
+        self.habit12 = other.habit12
+        self.v12 = other.v12
         self.match_seq, self.match_wins = other.match_seq, other.match_wins
         # prev_*_cards / prev_round stay None: hands are never compared across a round reset
         self.match_me_char, self.match_opp_char = other.match_me_char, other.match_opp_char
@@ -450,6 +482,7 @@ class FrameTracker:
         if match:
             self.skill_me = self.skill_opp = _NO_SKILLS
             self.habit = _NO_HABIT
+            self.habit12 = NO_HABIT12
             self.match_seq = self.match_wins = self.match_me_char = self.match_opp_char = None
         self.habit_ab_age = -1
         # Hands are only compared between consecutive frames of one round.
@@ -484,7 +517,7 @@ class FrameTracker:
             self.opp_frames_since_hit, self.me_flight_age, self.opp_flight_age,
             self.me_hitstop, self.me_action_onset, self.opp_action_onset,
             self.opp_dmg_edge, self.opp_spirit_edge, self.me_dmg_edge,
-            self.skill_me, self.skill_opp, self.habit,
+            self.skill_me, self.skill_opp, self.habit, self.habit12,
         )
 
     def _is_new_match(self, view, side: int) -> bool:
@@ -508,6 +541,18 @@ class FrameTracker:
             return counts, -1
         prev = self.prev_opp_action if (self.prev_opp_known and not fresh) else None
         return habit_step(counts, -1 if fresh else self.habit_ab_age, prev, opp.action, opp.y)
+
+    def _habit12_next(self, view, side):
+        """v12 habit state after seeing `view` (pure); same match / visibility rules as `_habit_next`."""
+        from .model_v12 import habit12_step
+        opp = view.players[1 - side]
+        known = opp.face != 0
+        fresh = self._is_new_match(view, side) or (
+            known and self.match_opp_char is not None and opp.character != self.match_opp_char
+        )
+        state = NO_HABIT12 if fresh else self.habit12
+        prev = self.prev_opp_action if (self.prev_opp_known and not fresh) else None
+        return habit12_step(state, prev, opp.action, opp.y, view.match_state == 2 and known)
 
     def _skills_next(self, view, side: int):
         """Equipped skill variant per slot after seeing `view` (pure). Two engine facts feed it:
@@ -550,6 +595,8 @@ class FrameTracker:
         skill_me, skill_opp = self._skills_next(view, side)
         habit, ab_age = self._habit_next(view, side)
         snap = self._compute_timing(view, side)._replace(skill_me=skill_me, skill_opp=skill_opp, habit=habit)
+        if self.v12:
+            snap = snap._replace(habit12=self._habit12_next(view, side))
         return snap, ab_age
 
     def _compute_timing(self, view, side: int) -> FrameTrackerSnapshot:
@@ -631,7 +678,7 @@ class FrameTracker:
             self.opp_frames_since_hit, self.me_flight_age, self.opp_flight_age,
             self.me_hitstop, self.me_action_onset, self.opp_action_onset,
             self.opp_dmg_edge, self.opp_spirit_edge, self.me_dmg_edge,
-            self.skill_me, self.skill_opp, self.habit,
+            self.skill_me, self.skill_opp, self.habit, self.habit12,
         ) = snap
         self.match_seq = view.seq
         self.match_wins = view.p1_wins + view.p2_wins
@@ -1082,8 +1129,12 @@ def _features_v8(frame, side, dev, tracker=None, v9=False, v10=False, v11=False)
     )
 
 
-def features(frame, side, dev, version=FEATURE_VERSION, tracker=None):
-    """Ego-centric, left/right-equivariant features with ZERO previous-key leakage."""
+def features(frame, side, dev, version=FEATURE_VERSION, tracker=None, ext=None, pending=None, input_delay=0):
+    """Ego-centric, left/right-equivariant features with ZERO previous-key leakage.
+    v12 only: `ext` (protocol.Ext of the same frame or None), `pending` / `input_delay` (model_v12)."""
+    if version == 12:
+        from .model_v12 import features_v12
+        return features_v12(frame, side, dev, tracker=tracker, ext=ext, pending=pending, input_delay=input_delay)
     if version in V8_FAMILY:
         return _features_v8(
             frame, side, dev, tracker=tracker, v9=(version >= 9), v10=(version >= 10), v11=(version >= 11)
@@ -1321,10 +1372,14 @@ class Encoder(nn.Module):
 
 
 class SokuActorCritic(nn.Module):
-    def __init__(self, d=64, feature_version=FEATURE_VERSION, opp_pred=0):
+    def __init__(self, d=64, feature_version=FEATURE_VERSION, opp_pred=0, *, v12=None):
         super().__init__()
         self.d = d
         self.feature_version = feature_version
+        if feature_version == 12:
+            from .model_v12 import init_v12
+            init_v12(self, d, opp_pred, v12)
+            return
         self.has_hold = feature_version in (6, 7, 8, 9, 10, 11)
         self.uses_prev_action = feature_version in (5, 7)
         self.has_enc_skip = feature_version in V8_FAMILY
@@ -1359,7 +1414,7 @@ class SokuActorCritic(nn.Module):
 
     def add_opp_pred(self, classes):
         """Attach a freshly initialised opponent-prediction head (training only; inference ignores it)."""
-        lin = self.direction
+        lin = self.intent   # same in_features as direction below v12
         self.opp_pred = nn.Sequential(
             nn.Linear(lin.in_features, 128), nn.ReLU(), nn.Linear(128, int(classes)),
         ).to(lin.weight.device)
@@ -1491,6 +1546,15 @@ class SokuActorCritic(nn.Module):
         if not self.has_enc_skip:
             return h
         hb = h
+        if self.feature_version == 12:
+            from .model_v12 import fuse
+            if h_dropout > 0.0:
+                hb = F.dropout(hb, p=float(h_dropout), training=True)
+            if h_zero_prob > 0.0:
+                p = float(h_zero_prob)
+                keep = (torch.rand((*hb.shape[:-1], 1), device=hb.device) >= p).to(hb.dtype)
+                hb = hb * (keep / (1.0 - p))
+            return fuse(self, torch.cat((hb, enc), dim=-1))
         if h_dropout > 0.0:
             hb = F.dropout(hb, p=float(h_dropout), training=True)
         if h_zero_prob > 0.0:
@@ -1513,6 +1577,9 @@ class SokuActorCritic(nn.Module):
         Returns `(d_log, b_log, i_log)` for v3/v4/v5/v8 (v8 hold is conditioned via `hold_logits`),
         or `(d_log, b_log, i_log, hold_log)` for legacy v6/v7.
         """
+        if self.feature_version == 12:
+            from .model_v12 import ARHeads
+            return ARHeads(feat, self.intent(feat))
         d_log, b_log, i_log = self.direction(feat), self.buttons(feat), self.intent(feat)
         if self.feature_version == 5:
             pa = (
@@ -1525,6 +1592,11 @@ class SokuActorCritic(nn.Module):
         if self.feature_version in (6, 7):
             return (d_log, b_log, i_log, self.hold(feat))
         return (d_log, b_log, i_log)
+
+    def ar_heads(self, feat, intent, ego_dir, buttons):
+        """v12: teacher-forced (direction, buttons, intent, hold) logits at the given action prefix."""
+        from .model_v12 import ar_heads
+        return ar_heads(self, feat, intent, ego_dir, buttons)
 
     def hold_logits(self, feat, ego_dir=None, buttons=None):
         """Compute 4-way hold duration logits.

@@ -134,6 +134,9 @@ class Delay:
 DIR = ((0, 0), (-1, 1), (0, 1), (1, 1), (-1, 0), (1, 0), (-1, -1), (0, -1), (1, -1))
 _DIR_TO_IDX = {d: i for i, d in enumerate(DIR)}
 MOTIONS = {1: (2, 3, 5), 2: (5, 2, 3), 3: (2, 1, 4), 4: (2, 0, 2), 6: (5, 0, 5), 7: (4, 0, 4)}
+# v12 adds 421 (numpad 4, 2, 1 relative to facing) as intent 8; v8..v11 heads have 8 intents and never emit it.
+MOTIONS[8] = (4, 2, 1)
+SKILL_MOTION_INTENTS = (1, 2, 3, 4, 8)   # motions that end with the B/C trigger
 HOLD_DURATIONS = HOLD_DURATIONS_LEGACY  # (1, 2, 3, 6) preserved for legacy v6/v7 tests; v8 uses HOLD_DURATIONS_V8=(1,2,3,4)
 
 
@@ -255,7 +258,7 @@ class Macro:
             direction, buttons, intent, hold_idx = action
         else:
             raise ValueError("policy action")
-        if not 0 <= direction < 9 or not 0 <= buttons < 64 or not 0 <= intent < 8 or not 0 <= hold_idx < len(self.hold_durations):
+        if not 0 <= direction < 9 or not 0 <= buttons < 64 or not 0 <= intent < 9 or not 0 <= hold_idx < len(self.hold_durations):
             raise ValueError("policy action")
         if self.q:
             key = self.q.popleft()
@@ -271,7 +274,7 @@ class Macro:
                 seq = [0] + seq
             for j, d in enumerate(seq):
                 x, y = DIR[d]
-                self.q.append((x * face, y, buttons if j == len(seq) - 1 and intent < 6 else 0))
+                self.q.append((x * face, y, buttons if j == len(seq) - 1 and intent in SKILL_MOTION_INTENTS else 0))
             self._in_motion = len(self.q) > 1
             key = self.q.popleft()
             self._record_world(key, face)
@@ -503,7 +506,8 @@ class HeadlessBattleEnv:
                  p1_interruptible=False, p2_interruptible=False,
                  p1_v8_macro=False, p2_v8_macro=False, p1_deck=None, p2_deck=None,
                  p1_input_delay=0, p2_input_delay=0,
-                 p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False):
+                 p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False,
+                 p1_hold_lock_px=None, p2_hold_lock_px=None):
         self.ext = bool(ext)
         self.current_ext = None
         for k in (p1_deck, p2_deck):
@@ -542,6 +546,9 @@ class HeadlessBattleEnv:
         # netplay-like input delay, and single-frame decisions while the opponent is in hitstun / guard crush.
         self.input_delay = (int(p1_input_delay), int(p2_input_delay))
         self.combo_frame_control = (bool(p1_combo_frame_control), bool(p2_combo_frame_control))
+        # v12 hold lock: with combo frame control on, also decide every frame while the fighters are closer than
+        # this many pixels (model_v12.hold_lock_on). None: the combo rule alone, as before.
+        self.hold_lock_px = (p1_hold_lock_px, p2_hold_lock_px)
         for k in self.input_delay:
             InputDelay(k)
         self.sides = range(2 if mode == "selfplay" else 1)
@@ -641,6 +648,7 @@ class HeadlessBattleEnv:
             self.steps = 0
             self.done = False
             views = [d.push(self.current) for d in self.buffers]
+            self._apply_frame_control(views, at_reset=True)
             self._last_views = views
             return self._perspectives(views), self._info({"critic": self.current})
         except BaseException as exc:
@@ -657,6 +665,23 @@ class HeadlessBattleEnv:
         if self.ext:
             info["ext"] = self.current_ext
         return info
+
+    def _apply_frame_control(self, views, at_reset=False):
+        for i in self.sides:
+            # (the combo-only experiment switch never looked at the first frame; the v12 hold lock does)
+            if self.combo_frame_control[i] and not (at_reset and self.hold_lock_px[i] is None):
+                if self.hold_lock_px[i] is None:
+                    o = views[i].players[1 - i]
+                    on = o.face != 0 and (is_hitstun_v9(o.action) or is_crushed(o.action))
+                else:
+                    from .model_v12 import hold_lock_on
+                    on = hold_lock_on(views[i], i, self.hold_lock_px[i])
+                self.macros[i].set_frame_control(on)
+
+    def pending_keys(self, i=0):
+        """World keys player `i` has sent that the game has not executed yet (input delay), oldest first."""
+        pending = getattr(self, "pending", None)
+        return tuple(pending[i].q) if pending else ()
 
     def _abort(self, exc):
         if self.proc:
@@ -700,10 +725,7 @@ class HeadlessBattleEnv:
             if not round_start:
                 for i in self.sides:
                     self.macros[i].maybe_interrupt(self._last_views[i], views[i], i)
-            for i in self.sides:
-                if self.combo_frame_control[i]:
-                    o = views[i].players[1 - i]
-                    self.macros[i].set_frame_control(o.face != 0 and (is_hitstun_v9(o.action) or is_crushed(o.action)))
+            self._apply_frame_control(views)
             self._last_views = views
             self.done = terminal or trunc
             info = self._info({

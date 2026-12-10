@@ -38,6 +38,7 @@ from .model import (
     checkpoint_feature_version,
     checkpoint_hold_durations,
     checkpoint_infer_elo,
+    checkpoint_v12,
     features,
 )
 from .policy import (
@@ -202,6 +203,7 @@ def eval_worker_jobs(
     delay, delay_min = checkpoint_delay(ck)
     p1_input_delay = checkpoint_input_delay(ck)
     p1_holds = checkpoint_hold_durations(ck)
+    p1_v12 = checkpoint_v12(ck)
     p1_elo = float(infer_elo) if infer_elo is not None else checkpoint_infer_elo(ck)
     eff_parity = p1_v8 if prod_opponent_parity is None else bool(prod_opponent_parity)
     use_p1_gates = (btn_floor > 0.0 or guard_gate > 0.0 or far_a_floor > 0.0)
@@ -221,6 +223,7 @@ def eval_worker_jobs(
         p2_expose = False
         p2_holds = (1, 2, 3, 6)
         p2_v8 = False
+        p2_v12 = {}
         opp_spec = None
         opp_elo_t = torch.tensor([2200.0], dtype=torch.float32)
         opponent = ow = ock = None
@@ -244,6 +247,7 @@ def eval_worker_jobs(
             p2_v8 = (opp_fv >= 8)
             p2_expose = p2_v8
             p2_holds = checkpoint_hold_durations(ock)
+            p2_v12 = checkpoint_v12(ock)
             if eff_parity or p2_v8:
                 opp_spec = InferenceSpec.from_checkpoint(ock)
                 opp_elo_t = torch.tensor([opp_spec.elo], dtype=torch.float32)
@@ -253,7 +257,7 @@ def eval_worker_jobs(
         torch.manual_seed(seed + index)
         m, h, oh = Metrics(), None, None
         hist, ohist = ActionHistory(), ActionHistory()
-        tracker, otracker = FrameTracker(), FrameTracker()
+        tracker, otracker = FrameTracker(v12=bool(p1_v12)), FrameTracker(v12=bool(p2_v12))
         hold_hist = [0, 0, 0, 0]
         prev_score = (0, 0)
         round_result = 0
@@ -271,6 +275,15 @@ def eval_worker_jobs(
                 script_kw["p2_deck"] = deck
             if script_ext:
                 script_kw["ext"] = True
+        for k, v12 in (("p1", p1_v12), ("p2", p2_v12)):
+            # v12: hold lock (decide every frame in combos / at close range) and extension packets
+            if v12 and v12.get("hold_lock", True):
+                script_kw.update({f"{k}_combo_frame_control": True, f"{k}_hold_lock_px": v12["hold_lock_px"]})
+            if v12:
+                if v12.get("ext"):
+                    script_kw["ext"] = True
+        p1_in_delay = int(p1_v12.get("input_delay", 0)) if p1_v12 else 0
+        p2_in_delay = int(p2_v12.get("input_delay", 0)) if p2_v12 else 0
         two = bool(rival) or script is not None
         for attempt in range(1, max_attempts + 1):
             cand = HeadlessBattleEnv(
@@ -323,7 +336,11 @@ def eval_worker_jobs(
                 face0 = me.players[0].face
                 if p1_v8:
                     tracker.update(me, 0)
-                    enc_me = net.encode_actor(features(me, 0, "cpu", p1_fv, tracker=tracker))
+                    enc_me = net.encode_actor(features(
+                        me, 0, "cpu", p1_fv, tracker=tracker, ext=info.get("ext") if p1_v12 else None,
+                        pending=env.pending_keys(0) if p1_in_delay and hasattr(env, "pending_keys") else None,
+                        input_delay=p1_in_delay,
+                    ))
                     h, feat_me = net.actor_step(enc_me, elo_p1, style, h, aggression)
                     heads_me = net.actor_heads(feat_me)
                     ego, command = act(
@@ -382,7 +399,11 @@ def eval_worker_jobs(
                     face1 = them.players[1].face
                     if p2_v8:
                         otracker.update(them, 1)
-                        enc_opp = opponent.encode_actor(features(them, 1, "cpu", opp_fv, tracker=otracker))
+                        enc_opp = opponent.encode_actor(features(
+                            them, 1, "cpu", opp_fv, tracker=otracker, ext=info.get("ext") if p2_v12 else None,
+                            pending=env.pending_keys(1) if p2_in_delay and hasattr(env, "pending_keys") else None,
+                            input_delay=p2_in_delay,
+                        ))
                         oh, o_feat = opponent.actor_step(enc_opp, opp_elo_t, style, oh, 1.0)
                         heads_opp = opponent.actor_heads(o_feat)
                         oego, reply = act(

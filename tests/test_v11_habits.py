@@ -145,7 +145,7 @@ def test_v11_dims_and_older_versions_unchanged():
     assert n11.has_hold and n11.has_enc_skip and not n11.uses_prev_action
     assert checkpoint_feature_version({"config": {"feature_version": 11}}) == 11
     with pytest.raises(ValueError):
-        checkpoint_feature_version({"config": {"feature_version": 12}})
+        checkpoint_feature_version({"config": {"feature_version": 13}})   # (12 exists since model_v12)
 
 
 # --- 2. Warm start from v10 -----------------------------------------------------------------------

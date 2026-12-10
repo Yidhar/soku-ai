@@ -6,7 +6,7 @@ s=slots/$1
 mkdir -p $s
 cp -r python scripts $s/ 2>/dev/null || true
 cp run_ppo.py h200_slot.py h200_jobs.py h200_stage2.py $s/
-for i in $(seq 0 $(( ${SLOT_TREES:-24} - 1 ))); do
+for i in $(seq 0 23); do
   d=$s/runtime_headless; [ $i -gt 0 ] && d=$s/runtime_headless_worker$i
   [ -d $d ] && continue
   cp -al runtime_headless $d

@@ -40,6 +40,25 @@ from soku_ai.policy import (  # noqa: E402
 )
 
 
+def _v12_env(ck, prefix):
+    """HeadlessBattleEnv keywords a v12 checkpoint plays under (hold lock, extension packets); {} below v12."""
+    from soku_ai.model import checkpoint_v12
+    v12 = checkpoint_v12(ck)
+    if not v12:
+        return {}
+    kw = {f"{prefix}_combo_frame_control": True, f"{prefix}_hold_lock_px": v12["hold_lock_px"]} if v12.get("hold_lock", True) else {}
+    if v12.get("ext"):
+        kw["ext"] = True
+    return kw
+
+
+def _decide(predict, view, side, h, info, env):
+    if getattr(predict, "feature_version", 0) >= 12:
+        return predict(view, side, h, ext=info.get("ext"),
+                       pending=env.pending_keys(side) if getattr(predict, "input_delay", 0) else None)
+    return predict(view, side, h)
+
+
 def play_models(ck, char, opp_ck, opp, worker, temperature, deck=None, opp_deck=None, netplay_like=None,
                 combo_frame_control=False):
     """Model vs model. The opponent samples the way pool opponents do in training (BC: 0.6, PPO: 1.0)."""
@@ -56,18 +75,21 @@ def play_models(ck, char, opp_ck, opp, worker, temperature, deck=None, opp_deck=
         delay=0 if netplay_like is not None else d1[0], delay_min=0 if netplay_like is not None else d1[1],
         p2_delay=d2[0], p2_delay_min=d2[1],
         p1_input_delay=netplay_like if netplay_like is not None else checkpoint_input_delay(ck),
-        p2_input_delay=checkpoint_input_delay(opp_ck), p1_combo_frame_control=combo_frame_control,
+        p2_input_delay=checkpoint_input_delay(opp_ck),
+        p1_combo_frame_control=combo_frame_control or "p1_combo_frame_control" in _v12_env(ck, "p1"),
         p1_expose_opp_cards=spec.expose_opp_cards, p2_expose_opp_cards=ospec.expose_opp_cards,
         p1_hold_durations=spec.hold_durations, p2_hold_durations=ospec.hold_durations,
         p1_interruptible=spec.interruptible, p2_interruptible=ospec.interruptible,
         p1_v8_macro=spec.v8_mode, p2_v8_macro=ospec.v8_mode,
+        **{k: v for k, v in {**_v12_env(ck, "p1"), **_v12_env(opp_ck, "p2")}.items()
+           if k != "p1_combo_frame_control"},
     ) as env:
         views, info = env.reset()
         frames.append(info["critic"])
         h = oh = None
         while True:
-            act, h = predict(views[0], 0, h)
-            oact, oh = opp_predict(views[1], 1, oh)
+            act, h = _decide(predict, views[0], 0, h, info, env)
+            oact, oh = _decide(opp_predict, views[1], 1, oh, info, env)
             views, _, term, trunc, info = env.step((act, oact))
             frames.append(info["critic"])
             if info.get("true_round_start"):
@@ -101,11 +123,12 @@ def play_script(ck, char, script, opp, worker, temperature, deck=None, opp_deck=
         delay=0 if netplay_like is not None else d1[0], delay_min=0 if netplay_like is not None else d1[1],
         p2_delay=0, p2_delay_min=0,
         p1_input_delay=netplay_like if netplay_like is not None else checkpoint_input_delay(ck),
-        p2_input_delay=script_input_delay, p1_combo_frame_control=combo_frame_control,
+        p2_input_delay=script_input_delay, p1_combo_frame_control=combo_frame_control or "p1_combo_frame_control" in _v12_env(ck, "p1"),
         p1_expose_opp_cards=spec.expose_opp_cards, p2_expose_opp_cards=True,
         p1_hold_durations=spec.hold_durations, p2_hold_durations=script_predict.hold_durations,
         p1_interruptible=spec.interruptible, p2_interruptible=False,
         p1_v8_macro=spec.v8_mode, p2_v8_macro=True, **(dict(ext=True) if script_ext else {}),
+        **{k: v for k, v in _v12_env(ck, "p1").items() if k != "p1_combo_frame_control"},
     ) as env:
         views, info = env.reset()
         frames.append(info["critic"])
@@ -114,8 +137,10 @@ def play_script(ck, char, script, opp, worker, temperature, deck=None, opp_deck=
             ext = info.get("ext")                                # None unless the game runs with --script-ext
             if ext_out is not None:
                 ext_out.append(ext)
-            act, h = predict(views[0], 0, h)
-            oact, oh = script_predict(info["critic"], 1, oh, ext)     # the true frame, not the fair view
+            act, h = _decide(predict, views[0], 0, h, info, env)
+            # A v12 learner makes the game send extension packets; the script reads them only with --script-ext,
+            # so that its stage number (and with it its reaction mode) stays as in every other evaluation.
+            oact, oh = script_predict(info["critic"], 1, oh, ext if script_ext else None)
             views, _, term, trunc, info = env.step((act, oact))
             frames.append(info["critic"])
             if info.get("true_round_start"):
@@ -140,14 +165,16 @@ def play(ck, char, opp, worker, difficulty, temperature, deck=None, opp_deck=Non
     frames = []
     with HeadlessBattleEnv(
         "vscom", worker=worker, p1_char=char, p2_char=opp, difficulty=difficulty, p1_deck=deck, p2_deck=opp_deck,
-        delay=4, delay_min=1, p1_expose_opp_cards=spec.expose_opp_cards,
+        delay=checkpoint_delay(ck)[0] if _v12_env(ck, "p1") else 4, delay_min=checkpoint_delay(ck)[1] if _v12_env(ck, "p1") else 1,
+        p1_expose_opp_cards=spec.expose_opp_cards,
         p1_hold_durations=spec.hold_durations, p1_interruptible=spec.interruptible, p1_v8_macro=spec.v8_mode,
+        **_v12_env(ck, "p1"),
     ) as env:
         view, info = env.reset()
         frames.append(info["critic"])
         h = None
         while True:
-            act, h = predict(view, 0, h)
+            act, h = _decide(predict, view, 0, h, info, env)
             view, _, term, trunc, info = env.step(act)
             frames.append(info["critic"])
             if info.get("true_round_start"):

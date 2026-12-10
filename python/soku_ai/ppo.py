@@ -71,6 +71,8 @@ def compute_hoisted_critic_and_anchor(
     Populates `roll["value"]`, `roll["bootstrap"]`, and `roll["prior"]` in-place on `rolls`,
     and returns the updated persistent `anchor_h` tensor `[W, d_anchor]`.
     """
+    if (anchor.feature_version >= 12) != (net.feature_version >= 12):
+        raise ValueError("a v12 learner needs a v12 KL anchor (and a v12 anchor a v12 learner): the intent sets differ")
     W = len(rolls)
     T = len(rolls[0]["reward"])
     d_anchor = anchor.gru.hidden_size
@@ -153,14 +155,17 @@ def compute_hoisted_critic_and_anchor(
     ah_flat = ah_seq.reshape(N_tot, d_anchor)
     pa_flat = pa_t.reshape(N_tot, -1) if pa_t is not None else None
     feat = anchor.policy_features(a_enc_flat, ah_flat)
-    raw_heads = anchor.actor_heads(feat, pa_flat)
     actions_flat = torch.stack([torch.as_tensor(r["action"], dtype=torch.long) for r in rolls]).reshape(N_tot, -1).to(adev)
 
-    if anchor.feature_version >= 8:
+    if anchor.feature_version >= 12:
+        # Autoregressive anchor: its conditionals along the learner's sampled action prefix.
+        ref_heads = anchor.ar_heads(feat, actions_flat[:, 2], actions_flat[:, 0], actions_flat[:, 1])
+    elif anchor.feature_version >= 8:
+        raw_heads = anchor.actor_heads(feat, pa_flat)
         ref_hold = anchor.hold_logits(feat, actions_flat[:, 0], actions_flat[:, 1])
         ref_heads = (*raw_heads, ref_hold)
     else:
-        ref_heads = raw_heads
+        ref_heads = anchor.actor_heads(feat, pa_flat)
 
     ref_h = human_policy_logits(ref_heads, aw)
     net_has_hold = net.has_hold
@@ -194,6 +199,7 @@ def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=
         policy, prior,
         intent=act_a[..., 2] if len(heads) == 4 else None,
         v8_mode=v8_mode,
+        hold=act_a[..., 3] if v8_mode and len(heads) == 4 else None,
     )
     kl_m = kl.mean(0)
     ent_m = ent.mean(0)
@@ -337,9 +343,11 @@ def update(
     policy_stats_sum = torch.zeros(11)
     decisions = 0
     direct_total = 0.0  # active frames on the direct (intent==0) path, for un-diluted dir/hold stats
+    hold_total = 0.0    # of those, frames whose hold was a choice (v12: not under the hold lock)
     has_hold = net.has_hold
     is_v8 = (net.feature_version >= 8)
-    ref_splits = (9, 6, 8, 4) if has_hold else (9, 6, 8)
+    is_v12 = (net.feature_version >= 12)
+    ref_splits = (9, 6, 9, 4) if is_v12 else ((9, 6, 8, 4) if has_hold else (9, 6, 8))
     eff_elo = float(infer_elo) if infer_elo is not None else (INFER_ELO_DEFAULT if is_v8 else 2200.0)
     # Respect monkeypatched `net.policy_encoded` in legacy tests; otherwise use fused nn.GRU.
     patched_pe = ("policy_encoded" in net.__dict__) or (type(net).policy_encoded is not SokuActorCritic.policy_encoded)
@@ -355,7 +363,9 @@ def update(
             # Like the policy terms, the auxiliary head is only measured (never trained) while critic_only.
             train_opp = use_opp and not critic_only and bool((opp_label[flat] >= 0).any())
             if count and has_hold:
-                direct_total += float((actions[flat][mask][:, 2] == 0).sum())
+                a_m = actions[flat][mask]
+                direct_total += float((a_m[:, 2] == 0).sum())
+                hold_total += float(((a_m[:, 2] == 0) & (a_m[:, 3] < 4)).sum())
             elif count:
                 direct_total += count
             with torch.set_grad_enabled(train_policy or train_opp):
@@ -388,12 +398,15 @@ def update(
                 feat = net.policy_features(enc_flat, h_flat)
                 pa_flat = prev_action[flat] if prev_action is not None else None
                 act_flat = actions[flat]
-                raw_base = net.actor_heads(feat, pa_flat)
-                if is_v8:
+                if is_v12:
+                    # Autoregressive heads, teacher-forced on the stored action: their log-prob / KL / entropy
+                    # are the per-step conditionals along the sampled path (see policy.act).
+                    raw_heads = net.ar_heads(feat, act_flat[:, 2], act_flat[:, 0], act_flat[:, 1])
+                elif is_v8:
                     h_log = net.hold_logits(feat, act_flat[:, 0], act_flat[:, 1])
-                    raw_heads = (*raw_base, h_log)
+                    raw_heads = (*net.actor_heads(feat, pa_flat), h_log)
                 else:
-                    raw_heads = raw_base
+                    raw_heads = net.actor_heads(feat, pa_flat)
                 heads = human_policy_logits(raw_heads, weights)
                 pg, kl, kl_w, ent, cf, ak = _policy_terms(
                     heads,
@@ -444,7 +457,8 @@ def update(
     # whenever skill/dash intents get more common and trip HOLD_COLLAPSE / gate thresholds.
     if has_hold and direct_total > 0 and decisions > 0:
         scale = decisions / direct_total
-        kh, eh = kh * scale, eh * scale
+        h_scale = decisions / hold_total if hold_total > 0 else scale
+        kh, eh = kh * h_scale, eh * h_scale
         if is_v8:  # v8 also masks the direction head; legacy v6/v7 masks hold only
             kd, ed = kd * scale, ed * scale
     vf, an, cn, norm = torch.stack(stats).mean(0).tolist()

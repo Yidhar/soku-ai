@@ -966,12 +966,13 @@ class IntentLabels(list):
 # Frames between a macro decision and its last beat (trigger press / second dash tap): the macro
 # sends its three beats on the next three frames (env.Macro).
 MACRO_LEAD = 3
-_SKILL_PATTERNS = {1: ((2, 3, 5),), 2: ((5, 2, 3), (5, 3, 2, 3), (5, 0, 2, 3)), 3: ((2, 1, 4),), 4: ((2, 0, 2),)}
+_SKILL_PATTERNS = {1: ((2, 3, 5),), 2: ((5, 2, 3), (5, 3, 2, 3), (5, 0, 2, 3)), 3: ((2, 1, 4),), 4: ((2, 0, 2),),
+                   8: ((4, 2, 1),)}   # 8 = 421, v12 only (label_intents_engine(with_421=True))
 _DASH_PATTERNS = {6: (5, 0, 5), 7: (4, 0, 4)}
 _DASH_ACTIONS = {6: (200, 202, 206), 7: (201, 203, 207)}
 
 
-def label_intents_engine(act, kx, ky, face, btns, char, ok):
+def label_intents_engine(act, kx, ky, face, btns, char, ok, with_421=False):
     """Engine-outcome macro labels for v8+ (lists of length T; `ok[t-1]`: transition t-1 -> t is playable).
 
     Skills: every skill action onset (action enters 500..599 or changes skill slot) IS the engine's
@@ -1031,7 +1032,7 @@ def label_intents_engine(act, kx, ky, face, btns, char, ok):
             continue
         prev = act[i - 1]
         if 500 <= a < 600 and not (500 <= prev < 600 and (a - 500) // 20 == (prev - 500) // 20):
-            intent = skill_intent(char, a)
+            intent = skill_intent(char, a, with_421)
             if intent is None:
                 continue
             w_lo = max(seg_lo + 1, i - MACRO_MAX_TRIGGER_GAP)
@@ -1071,23 +1072,26 @@ def label_intents_engine(act, kx, ky, face, btns, char, ok):
 
 
 def label_intents_from_cache(
-    cache: RawWireCache, f_start: int, f_end: int, side: int, *, retire_spell_intent: bool = True
+    cache: RawWireCache, f_start: int, f_end: int, side: int, *, retire_spell_intent: bool = True,
+    with_421: bool = False,
 ) -> list[tuple[int, int]]:
     """Fast raw-array equivalent of `train_bc.label_intents` (only touches event frames).
     Memoized per cache: labels are deterministic, so every epoch after the first reuses them.
-    Callers must treat the returned labels as read-only."""
+    Callers must treat the returned labels as read-only. `with_421` (v12): 421 skills get intent 8."""
     memo = _derived_memo(cache)
-    key = ("labels", int(f_start), int(f_end), int(side), bool(retire_spell_intent))
+    key = ("labels", int(f_start), int(f_end), int(side), bool(retire_spell_intent)) + ((True,) if with_421 else ())
     hit = memo.get(key)
     if hit is not None:
         return hit
-    res = _label_intents_from_cache(cache, f_start, f_end, side, retire_spell_intent=retire_spell_intent)
+    res = _label_intents_from_cache(cache, f_start, f_end, side, retire_spell_intent=retire_spell_intent,
+                                    with_421=with_421)
     memo[key] = res
     return res
 
 
 def _label_intents_from_cache(
-    cache: RawWireCache, f_start: int, f_end: int, side: int, *, retire_spell_intent: bool = True
+    cache: RawWireCache, f_start: int, f_end: int, side: int, *, retire_spell_intent: bool = True,
+    with_421: bool = False,
 ) -> list[tuple[int, int]]:
     if retire_spell_intent:
         T = f_end - f_start
@@ -1112,7 +1116,7 @@ def _label_intents_from_cache(
         return label_intents_engine(
             np.asarray(cache.p_u16[f_start:f_end, side, 0]).tolist(),
             p8[:, 2].tolist(), p8[:, 3].tolist(), p8[:, 0].tolist(),
-            p8[:, 4].astype(np.uint8).tolist(), int(p8[0, 1]), np.asarray(ok).tolist(),
+            p8[:, 4].astype(np.uint8).tolist(), int(p8[0, 1]), np.asarray(ok).tolist(), with_421,
         )
     from collections import deque
     from .env import DIR, MOTIONS
@@ -1383,6 +1387,7 @@ def extract_v8_batch(
     v9: bool = False,
     skill: np.ndarray | None = None,
     habit: np.ndarray | None = None,
+    return_obj_idx: bool = False,
 ):
     """`skill` (uint8 [N, 10]: my 5 slot variants then the opponent's) switches on the v10 dims.
     `habit` (int [N, 15]: the opponent's habit counters, `model.HABIT_COUNTERS`) adds the v11 dims.
@@ -1459,6 +1464,7 @@ def extract_v8_batch(
     max_eta_urgency = np.zeros(N, dtype=np.float32)
     enemy_threat_cnt = np.zeros(N, dtype=np.int32)
 
+    kept_obj_idx = np.empty(0, dtype=np.int64)
     if parts_i:
         row_idx = np.concatenate(parts_r)
         obj_idx = np.concatenate(parts_i)
@@ -1468,7 +1474,8 @@ def extract_v8_batch(
         sentinel = (of[:, 4] == 0.0) & (of[:, 5] == 0.0) & ((np.abs(of[:, 0]) > 3000.0) | (np.abs(of[:, 1]) > 3000.0))
         if sentinel.any():
             keep = ~sentinel
-            row_idx = row_idx[keep]; of = of[keep]; ou = ou[keep]; ogc = ogc[keep]
+            row_idx = row_idx[keep]; of = of[keep]; ou = ou[keep]; ogc = ogc[keep]; obj_idx = obj_idx[keep]
+        kept_obj_idx = obj_idx
         E = len(row_idx)
         if E > 0:
             ox, oy, ovx, ovy, ow, oh = of[:, 0], of[:, 1], of[:, 2], of[:, 3], of[:, 4], of[:, 5]
@@ -1689,7 +1696,7 @@ def extract_v8_batch(
     )
     weather = meta[:, :2].astype(np.int64)
 
-    return (
+    out = (
         torch.from_numpy(numeric),
         torch.from_numpy(actions),
         torch.from_numpy(card_ids),
@@ -1698,6 +1705,7 @@ def extract_v8_batch(
         torch.from_numpy(row_idx),
         torch.from_numpy(state_w),
     )
+    return (out, kept_obj_idx) if return_obj_idx else out
 
 
 def main(argv=None):

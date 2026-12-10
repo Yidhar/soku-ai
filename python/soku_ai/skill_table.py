@@ -41,9 +41,15 @@ def skill_slot(action: int):
     return (action - 500) // 20 if 500 <= action < 600 else None
 
 
-def skill_intent(character: int, action: int):
-    """Macro intent (1..4) the engine needs for this skill action, or None (not a skill / 421 / unknown)."""
+# v12 adds the 421 macro as intent 8 (env.MOTIONS[8]).
+MOTION_INTENT_V12 = {**MOTION_INTENT, "421": 8}
+
+
+def skill_intent(character: int, action: int, with_421: bool = False):
+    """Macro intent (1..4, and 8 for 421 when `with_421`) the engine needs for this skill action, or None
+    (not a skill / 421 below v12 / unknown)."""
     slot = skill_slot(action)
     if slot is None:
         return None
-    return MOTION_INTENT.get(SKILL_SLOT_MOTION.get(int(character), {}).get(slot))
+    table = MOTION_INTENT_V12 if with_421 else MOTION_INTENT
+    return table.get(SKILL_SLOT_MOTION.get(int(character), {}).get(slot))

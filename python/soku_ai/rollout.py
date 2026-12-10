@@ -20,7 +20,7 @@ import threading
 import time
 
 import torch
-from .env import HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck
+from .env import HOLD_DURATIONS_V8, HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck
 
 _REAL_HEADLESS_ENV = HeadlessBattleEnv
 LAUNCH_STAGGER_SECONDS = 0.35
@@ -40,6 +40,7 @@ from .model import (
     checkpoint_feature_version,
     checkpoint_hold_durations,
     checkpoint_infer_elo,
+    checkpoint_v12,
     features,
     human_policy_logits,
 )
@@ -202,6 +203,8 @@ class Sampler:
         p2_input_delay = 0
         p1_holds = checkpoint_hold_durations(learner_ck) if learner_ck else (1, 2, 3, 6)
         p1_v8 = (learner_fv >= 8)
+        p1_v12 = checkpoint_v12(learner_ck) if learner_ck else {}
+        p2_v12 = {}
 
         opp_path = None
         opp_loaded = None
@@ -226,6 +229,7 @@ class Sampler:
             p2_v8 = (opp_fv >= 8)
             p2_expose = p2_v8
             p2_holds = checkpoint_hold_durations(ock)
+            p2_v12 = checkpoint_v12(ock)
             opp_temp = opponent_temperature(ock)
             prod_parity = bool(plan.get("prod_opponent_parity", p1_v8))
             if prod_parity or p2_v8:
@@ -269,6 +273,13 @@ class Sampler:
             p1_input_delay=p1_input_delay,
             p2_input_delay=p2_input_delay,
         )
+        for k, v12 in (("p1", p1_v12), ("p2", p2_v12)):
+            # v12: decide every frame in combos and at close range; the game sends its extension packets.
+            if v12 and v12.get("hold_lock", True):
+                env_kwargs.update({f"{k}_combo_frame_control": True, f"{k}_hold_lock_px": v12["hold_lock_px"]})
+            if v12:
+                if v12.get("ext"):
+                    env_kwargs["ext"] = True
         if plan.get("random_decks"):
             # Both sides draw one of their character's four tournament decks per match; with a fixed deck the
             # learner only ever practises (and only ever faces) the cards of slot 1.
@@ -291,6 +302,7 @@ class Sampler:
             env_kwargs.update(
                 mode="selfplay", p2_delay=0, p2_delay_min=0, p2_expose_opp_cards=True, p2_hold_durations=(1,),
                 p2_interruptible=False, p2_v8_macro=True, p2_input_delay=0,
+                p2_combo_frame_control=False, p2_hold_lock_px=None,
             )
             deck = script_ai.SCRIPT_DECKS.get(char)
             if deck is not None:
@@ -513,6 +525,11 @@ class Sampler:
         net, weights, ck = load_policy(path)
         net_fv = net.feature_version
         is_v8 = (net_fv >= 8)
+        is_v12 = (net_fv >= 12)
+        in_delay = int(getattr(net, "input_delay", 0) or 0)
+        self.tracker.v12 = self.critic_tracker.v12 = is_v12
+        if self.anchor_fv is not None:
+            self.atracker.v12 = self.anchor_fv >= 12
         uses_pa = net.uses_prev_action
         has_hold = net.has_hold
         eff_elo = (
@@ -586,11 +603,15 @@ class Sampler:
                 )
             )
 
+            ext_now = self.info.get("ext") if is_v12 else None
+            pend = self.env.pending_keys(0) if (in_delay and hasattr(self.env, "pending_keys")) else None
             if is_v8:
                 self.tracker.update(view, 0)
                 self.critic_tracker.update(critic_f_raw, 0)
-                actor_ft = features(view, 0, "cpu", net_fv, tracker=self.tracker)
-                critic_ft = features(critic_f_raw, 0, "cpu", net_fv, tracker=self.critic_tracker)
+                actor_ft = features(view, 0, "cpu", net_fv, tracker=self.tracker, ext=ext_now, pending=pend,
+                                    input_delay=in_delay)
+                critic_ft = features(critic_f_raw, 0, "cpu", net_fv, tracker=self.critic_tracker, ext=ext_now,
+                                     pending=pend, input_delay=in_delay)
             else:
                 actor_ft = features(view, 0, "cpu", net_fv)
                 critic_ft = features(critic_f_raw, 0, "cpu", net_fv)
@@ -601,7 +622,20 @@ class Sampler:
             pa_vec = self.hist.vector()
             prev_actions.append(pa_vec)
 
-            if is_v8:
+            if is_v12:
+                enc_a = net.encode_actor(actor_ft)
+                self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
+                ego, cmd, heads4 = act(
+                    None, weights, view.players[0].face, macro=use_macro, net=net, policy_feat=feat,
+                    v8_mode=True, return_heads=True,
+                )
+                behaviour.append(torch.cat(human_policy_logits(heads4, weights), 1))
+                if self.hoist_critic_anchor:
+                    hidden_next.append(self.h)
+                else:
+                    v = net.critic_value(self.h, net.encode_critic(critic_ft))
+                    values.append(v.item())
+            elif is_v8:
                 enc_a = net.encode_actor(actor_ft)
                 self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
                 raw_base = net.actor_heads(feat)
@@ -643,7 +677,8 @@ class Sampler:
                 if anchor_actor is not None:
                     if self.anchor_fv >= 8:
                         self.atracker.update(view, 0)
-                        anchor_actor.append(features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker))
+                        anchor_actor.append(features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker,
+                                                     ext=self.info.get("ext"), pending=pend, input_delay=in_delay))
                     else:
                         anchor_actor.append(features(view, 0, "cpu", self.anchor_fv))
             else:
@@ -651,10 +686,17 @@ class Sampler:
                     base = actor_ft
                 elif self.anchor_fv >= 8:
                     self.atracker.update(view, 0)
-                    base = features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker)
+                    base = features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker,
+                                    ext=self.info.get("ext"), pending=pend, input_delay=in_delay)
                 else:
                     base = features(view, 0, "cpu", self.anchor_fv)
-                if self.anchor_fv >= 8:
+                if self.anchor_fv >= 12:
+                    if not is_v12:
+                        raise ValueError("a v12 KL anchor needs a v12 learner")
+                    a_enc = self.anchor.encode_actor(base)
+                    self.ah, a_feat = self.anchor.actor_step(a_enc, anchor_elo_t, self.style, self.ah, self.ep_aggr)
+                    ref = self.anchor.ar_heads(a_feat, ego[2], ego[0], ego[1])
+                elif self.anchor_fv >= 8:
                     a_enc = self.anchor.encode_actor(base)
                     self.ah, a_feat = self.anchor.actor_step(a_enc, anchor_elo_t, self.style, self.ah, self.ep_aggr)
                     ref_base = self.anchor.actor_heads(a_feat)
@@ -682,8 +724,14 @@ class Sampler:
                     [self.opp_spec.elo if self.opp_spec is not None else 2200.0], dtype=torch.float32
                 )
                 if opp_fv >= 8:
+                    self.otracker.v12 = opp_fv >= 12
                     self.otracker.update(opp, 1)
-                    o_enc = self.opponent.encode_actor(features(opp, 1, "cpu", opp_fv, tracker=self.otracker))
+                    o_delay = int(getattr(self.opponent, "input_delay", 0) or 0)
+                    o_pend = self.env.pending_keys(1) if (o_delay and hasattr(self.env, "pending_keys")) else None
+                    o_enc = self.opponent.encode_actor(features(
+                        opp, 1, "cpu", opp_fv, tracker=self.otracker, ext=self.info.get("ext"), pending=o_pend,
+                        input_delay=o_delay,
+                    ))
                     self.oh, o_feat = self.opponent.actor_step(o_enc, opp_elo_t, self.style, self.oh, 1.0)
                     oh = self.opponent.actor_heads(o_feat)
                     ospec = self.opp_spec
@@ -740,6 +788,10 @@ class Sampler:
 
             # Causal defensive threat flag on actor's fair delayed view (excludes opp_is_crushed)
             is_threat = bool(is_defense_threat_frame(view, 0))
+            if is_v12 and ego[2] == 0 and getattr(self.env, "macros", None) and self.env.macros[0].frame_control:
+                # Hold lock: this decision's key is held for one frame whatever hold was sampled, so the hold is
+                # stored as 'none' (one past the last bucket) and gets no log-prob, KL or entropy in the update.
+                ego = (*ego[:3], len(HOLD_DURATIONS_V8))
             prev = critic_f_raw
             self.view, r, term, trunc, self.info = self.env.step(cmd)
             sent_keys = self.info.get("sent")
@@ -768,7 +820,7 @@ class Sampler:
             active_dec = bool(e.active_decision and is_alive)
             alives.append(is_alive)
             decisions.append(active_dec)
-            if has_hold and active_dec and ego[2] == 0:
+            if has_hold and active_dec and ego[2] == 0 and ego[3] < len(hold_hist):   # locked holds: not a choice
                 hold_hist[ego[3]] += 1
 
             round_start = bool(self.info.get("true_round_start", self.info.get("round_change", False)))
@@ -802,8 +854,12 @@ class Sampler:
             f_T = self.view[0] if two else self.view
             c_T = self.info["critic"]
             if is_v8:
-                fa_T = features(f_T, 0, "cpu", net_fv, tracker=self.tracker.peek(f_T, 0))
-                fc_T = features(c_T, 0, "cpu", net_fv, tracker=self.critic_tracker.peek(c_T, 0))
+                ext_T = self.info.get("ext") if is_v12 else None
+                pend_T = self.env.pending_keys(0) if (in_delay and hasattr(self.env, "pending_keys")) else None
+                fa_T = features(f_T, 0, "cpu", net_fv, tracker=self.tracker.peek(f_T, 0), ext=ext_T, pending=pend_T,
+                                input_delay=in_delay)
+                fc_T = features(c_T, 0, "cpu", net_fv, tracker=self.critic_tracker.peek(c_T, 0), ext=ext_T,
+                                pending=pend_T, input_delay=in_delay)
             else:
                 fa_T = features(f_T, 0, "cpu", net_fv)
                 fc_T = features(c_T, 0, "cpu", net_fv)
@@ -826,7 +882,7 @@ class Sampler:
                 )
 
         actions_t = torch.tensor(actions, dtype=torch.long)
-        splits = (9, 6, 8, 4) if has_hold else (9, 6, 8)
+        splits = (9, 6, 9, 4) if is_v12 else ((9, 6, 8, 4) if has_hold else (9, 6, 8))
         old = log_prob(torch.cat(behaviour).split(splits, 1), actions_t, v8_mode=is_v8)
 
         out = dict(
