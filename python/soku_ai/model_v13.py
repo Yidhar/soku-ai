@@ -116,8 +116,12 @@ class MHA(nn.Module):
     def forward(self, q, kv, mask):
         B, L, _ = kv.shape
         Lq = q.shape[1]
-        qh = self.q(q).view(B, Lq, self.h, self.dh).transpose(1, 2)
+        # q / k / v made contiguous ([B, h, L, dh] each): k and v come out of one interleaved projection, and under
+        # torch.compile the memory-efficient attention backward's meta kernel predicts gradient strides that the CUDA
+        # kernel does not produce for such views (assert_size_stride failed at batch 1024, H200 2026-12-11). Same values.
+        qh = self.q(q).view(B, Lq, self.h, self.dh).transpose(1, 2).contiguous()
         k, v = self.kv(kv).view(B, L, 2, self.h, self.dh).permute(2, 0, 3, 1, 4)
+        k, v = k.contiguous(), v.contiguous()
         any_ = mask.any(1)
         m = mask | ~any_[:, None]          # a row without tokens attends to its (zero) padding, output masked below
         att = F.scaled_dot_product_attention(qh, k, v, attn_mask=m[:, None, None, :])
@@ -125,14 +129,24 @@ class MHA(nn.Module):
         return out * any_[:, None, None].to(out.dtype)
 
 
-def gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None):
+def _onehot(idx, n, dtype):
+    """F.one_hot without its index-range check (a device -> host sync on CUDA); same values for indices in range."""
+    return (idx[..., None] == torch.arange(n, device=idx.device)).to(dtype)
+
+
+def gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None, cuts=None):
     """The same recurrence through the fused (cuDNN on CUDA) GRU kernel: the chunk is cut at every step where some
     row resets, and each piece runs as one fused call with the reset rows' state zeroed before it. Weights are fp32
-    parameters; under CUDA autocast the kernel runs in the autocast dtype, the returned state is fp32."""
+    parameters; under CUDA autocast the kernel runs in the autocast dtype, the returned state is fp32.
+    cuts: the reset steps as host ints (a superset is fine: a cut where no row resets changes nothing) - given, no
+    device -> host sync is needed to find them (bc_v13 samples them on the host)."""
     Tn = x.shape[0]
-    cuts = [0]
-    if resets is not None:
-        cuts += [int(t) for t in torch.nonzero(resets.any(1)).flatten().tolist() if t > 0]
+    if cuts is not None:
+        cuts = [0] + [int(t) for t in cuts if 0 < int(t) < Tn]
+    else:
+        cuts = [0]
+        if resets is not None:
+            cuts += [int(t) for t in torch.nonzero(resets.any(1)).flatten().tolist() if t > 0]
     cuts = sorted(set(cuts)) + [Tn]
     h = h0.float()
     outs = []
@@ -151,12 +165,12 @@ def gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=Non
     return torch.cat(outs), h
 
 
-def gru_sequence(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None):
+def gru_sequence(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None, cuts=None):
     """GRU over a chunk with the input projection hoisted: x [T, B, in] -> outputs [T, B, H], hT [B, H].
     Same numerics as stepping nn.GRUCell (gate order r, z, n). resets: bool [T, B] -> h is zeroed before step t.
     CUDA: the fused kernel (gru_fused_segments); CPU: fast_gru (one big input GEMM, bf16 recurrence under autocast)."""
     if x.is_cuda:
-        return gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets)
+        return gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets, cuts)
     try:
         from .fast_gru import gru_sequence as fast
         return fast(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets)
@@ -353,9 +367,10 @@ class PolicyV13(nn.Module):
     def bullet_logits(self, enemy):
         return self.h_bullet(enemy)
 
-    def forward_chunk(self, x, h0, resets=None, h_drop=None):
+    def forward_chunk(self, x, h0, resets=None, h_drop=None, cuts=None):
         """x: tensors [T, B, ...]; returns (feat [T, B, 2d], hT, trunk [T, B, d], stems). h_drop: bool [B] ->
-        that row's recurrent input to the fusion is zeroed (h_dropout regularisation)."""
+        that row's recurrent input to the fusion is zeroed (h_dropout regularisation). cuts: host ints of the reset
+        steps (see gru_fused_segments)."""
         Tn, B = x["self"].shape[:2]
         flat = {k: v.reshape(Tn * B, *v.shape[2:]) for k, v in x.items()}
         trunk, st = self.encode(flat)
@@ -363,7 +378,7 @@ class PolicyV13(nn.Module):
         gin = torch.cat((trunk, x["extra"]), -1)
         # weights go in as the fp32 parameters: fast_gru / the fused kernel handle autocast themselves
         hs, hT = gru_sequence(gin, h0.float(), self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih,
-                              self.gru.bias_hh, resets)
+                              self.gru.bias_hh, resets, cuts)
         hh = hs
         if h_drop is not None:
             hh = hs * (~h_drop).to(hs.dtype)[None, :, None]
@@ -380,11 +395,11 @@ class PolicyV13(nn.Module):
 
     def btn_logits(self, f, intent, d):
         h = self.head_in(f, "btn")
-        return self.h_btn(torch.cat((h, F.one_hot(intent, N_INTENT).to(h.dtype), F.one_hot(d, N_DIR).to(h.dtype)), -1))
+        return self.h_btn(torch.cat((h, _onehot(intent, N_INTENT, h.dtype), _onehot(d, N_DIR, h.dtype)), -1))
 
     def hold_logits(self, f, d, b):
         f = f[..., :self.f_dim]
-        return self.h_hold(torch.cat((f, F.one_hot(d, N_DIR).to(f.dtype), b.to(f.dtype)), -1))
+        return self.h_hold(torch.cat((f, _onehot(d, N_DIR, f.dtype), b.to(f.dtype)), -1))
 
     def aux_logits(self, f):
         f = f[..., :self.f_dim]

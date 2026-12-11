@@ -60,6 +60,23 @@ WEATHER_HI, WEATHER_OTHER = 3.0, 1.75
 # COPYCAT_COVER) inside which the GRU extra's previous executed key and, at K > 0, every pending key slot are zero
 COPYCAT_COVER, COPYCAT_SPAN = 0.275, 12.0
 H_ZERO = 0.20
+# h_zero reset positions (data stream v2, 2026-12-11): "shared" = all reset windows of a step reset at one cut
+# c ~ U[chunk/8, chunk - chunk/8] drawn per step on the host (the GRU then runs as 2 fused segments instead of ~50,
+# with no device -> host sync to find them); "grid" = c from {chunk/4, chunk/2, 3 chunk/4} (3 shapes: CUDA graphs);
+# "independent" = the v13.0-v13.2 stream (each window its own position ~ U[1, chunk)).
+RESET_CUTS = ("shared", "grid", "independent")
+RESET_CUT = "shared"
+
+
+def step_reset_cut(mode, chunk, seed, step):
+    """The shared reset step of a training step (host int), or None for mode "independent"."""
+    if mode == "independent":
+        return None
+    r = np.random.default_rng([int(seed), int(step), 0x5E7])
+    if mode == "grid":
+        return int((chunk // 4) * (1 + r.integers(0, 3)))
+    lo = max(1, chunk // 8)
+    return int(r.integers(lo, chunk - lo + 1))
 ONSET_W = 1.0                 # optional: weight of direction-change frames in the direction loss only
 POS_WEIGHT = 2.75             # change-card / spell positives on legal frames
 BULLET_OVERSAMPLE = 2.5       # windows with a true enemy-object contact within 12 f, opponent body not attacking
@@ -101,7 +118,7 @@ class Index:
 
     def __init__(self, bs: BlockSet, chunk, val_frac=0.05, seed=0, player_cap=300, min_len=None,
                  weather_w=(WEATHER_HI, WEATHER_OTHER), copycat=(COPYCAT_COVER, COPYCAT_SPAN), h_zero=H_ZERO,
-                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP):
+                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP, reset_cut=RESET_CUT):
         """Training-window knobs (validation windows ignore them): weather_w = (hi, other) oversampling of the
         window's middle-frame weather (None: off), bullet_w = oversampling of windows with a true enemy-object
         contact within 12 frames while the opponent's body is not attacking (None / 1: off), the product capped at
@@ -116,6 +133,9 @@ class Index:
         self.cap = float(cap)
         self.copycat = tuple(copycat) if copycat else None
         self.h_zero, self.ext_drop = float(h_zero), float(ext_drop)
+        if reset_cut not in RESET_CUTS:
+            raise ValueError(f"reset_cut {reset_cut!r}: one of {RESET_CUTS}")
+        self.reset_cut = reset_cut
         need = (min_len or chunk + A.K_MAX + 2)
         rows = []
         pid_count = {}
@@ -212,6 +232,7 @@ class Index:
         else:
             pick = rng.choice(len(pool), B, p=self.p_train)
         out = []
+        cut = step_reset_cut(self.reset_cut, chunk, seed, step) if not val else None
         for j in range(B):
             ri = pool[pick[j]]
             k, stem, f0, f1, s, ss, se, w, v = self.rows[ri]
@@ -219,6 +240,8 @@ class Index:
             K = int(rng.choice(K_CHOICES, p=K_PROBS))
             drop = bool(rng.random() < self.ext_drop) and not val
             hz = int(rng.integers(1, chunk)) if (rng.random() < self.h_zero and not val) else -1
+            if hz >= 0 and cut is not None:
+                hz = cut                    # every reset window of the step shares the step's cut (other draws unchanged)
             cs = int(rng.integers(0, 1 << 31)) if (self.copycat and not val) else -1
             out.append((ri, start, K, drop, hz, cs))
         return out
@@ -564,12 +587,12 @@ def _wmean(v, w):
     return (v * w).sum() / w.sum().clamp_min(1e-6)
 
 
-def compute_loss(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, onset_w=1.0):
-    """onset_w: weight of direction-change frames (target direction differs from the previous decision's) in the
-    direction loss only (weighted mean); intent, buttons, trigger and hold are never onset-weighted."""
+def compute_loss_dynamic(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, onset_w=1.0, cuts=None):
+    """The v13.0-v13.2 loss with boolean indexing (heads on the selected rows; a head with no rows is skipped) and
+    the evaluation statistics. Reference of compute_loss (equal losses) and the path evaluate / calibrate use."""
     Tn, B = tg["sup"].shape
     h0 = torch.zeros(B, net.cfg["d"], device=x["self"].device)
-    feat, hT, trunk, st = net.forward_chunk(x, h0, resets=tg["reset"], h_drop=h_drop)
+    feat, hT, trunk, st = net.forward_chunk(x, h0, resets=tg["reset"], h_drop=h_drop, cuts=cuts)
     f = feat.reshape(Tn * B, -1)
     t = {k: v.reshape(Tn * B, *v.shape[2:]) for k, v in tg.items()}
     sup = t["sup"]
@@ -635,6 +658,77 @@ def compute_loss(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, ons
                 stats.setdefault("bullet_p", []).append(F.softmax(bul, -1).cpu())
                 stats.setdefault("bullet_y", []).append(t["bullet"][bm].cpu())
     return total, {k: float(v.detach()) for k, v in out.items()}
+
+
+def _msum(v, m):
+    """Masked mean: sum(v * m) / max(sum(m), 1) (0 for an empty mask; no device -> host sync)."""
+    return (v * m).sum() / m.sum().clamp_min(1.0)
+
+
+def hold_nll_static(hl, hy, cmin):
+    log_p = F.log_softmax(hl, -1)
+    nll = -log_p.gather(1, hy[:, None])[:, 0]
+    for c_val in (2, 3):
+        ge = [j for j, d in enumerate(HOLD_DURATIONS) if d >= c_val]
+        nll = torch.where(cmin == c_val, -torch.logsumexp(log_p[:, ge], -1), nll)
+    return nll
+
+
+def compute_loss(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, onset_w=1.0, cuts=None, as_float=True):
+    """Training loss with static shapes and no device -> host syncs: every head runs on all T * B rows and each loss
+    is a float-mask weighted mean (equal to compute_loss_dynamic to float rounding; a head without rows gives 0).
+    onset_w: weight of direction-change frames in the direction loss only. cuts: host ints of the GRU reset steps
+    (forward_chunk). stats != None (evaluation): the dynamic reference path, which also collects the statistics.
+    as_float=False: the parts stay detached device tensors (read them back when logging)."""
+    if stats is not None:
+        return compute_loss_dynamic(net, x, tg, h_drop, pos_weight, stats, onset_w, cuts)
+    Tn, B = tg["sup"].shape
+    h0 = torch.zeros(B, net.cfg["d"], device=x["self"].device)
+    feat, hT, trunk, st = net.forward_chunk(x, h0, resets=tg["reset"], h_drop=h_drop, cuts=cuts)
+    f = feat.reshape(Tn * B, -1)
+    t = {k: v.reshape(Tn * B, *v.shape[2:]) for k, v in tg.items()}
+    sup = t["sup"]
+    iy = t["iy"]
+    iyc = iy.clamp(0, M.N_INTENT - 1)
+    dirc = t["dir"].clamp(0, M.N_DIR - 1)
+    out = {}
+    supf = sup.float()
+    out["intent"] = _msum(F.cross_entropy(net.intent_logits(f).float(), iyc, reduction="none"), supf)
+    direct = sup & (iy == 0)
+    df = direct.float()
+    ow = df * (1.0 + (float(onset_w) - 1.0) * t["dchange"].float()) if ("dchange" in t and onset_w != 1.0) else df
+    dl = net.dir_logits(f).float()
+    out["dir"] = (F.cross_entropy(dl, dirc, reduction="none") * ow).sum() / ow.sum().clamp_min(1e-6)
+    bl = net.btn_logits(f, iyc, dirc).float()
+    y = t["bits"]
+    pw = torch.ones_like(bl)
+    pw[:, BTN_CHANGE] = torch.where(t["legal_change"], pos_weight, 1.0)
+    pw[:, BTN_SPELL] = torch.where(t["legal_spell"], pos_weight, 1.0)
+    bce = F.binary_cross_entropy_with_logits(bl, y, reduction="none") * torch.where(y > 0.5, pw, 1.0)
+    out["btn"] = (bce * df[:, None]).sum() / (df.sum() * bl.shape[1]).clamp_min(1.0)
+    skill = sup & torch.isin(iy, torch.tensor(M.SKILL_INTENTS, device=sup.device))
+    sb = net.btn_logits(f, iyc, torch.zeros_like(iyc)).float()
+    out["trig"] = _msum(F.cross_entropy(sb[:, 1:3], ((t["trig"] & 4) != 0).long(), reduction="none"), skill.float())
+    hs = (t["h_sup"] & direct).float()
+    hl = net.hold_logits(f, dirc, y).float()
+    out["hold"] = _msum(hold_nll_static(hl, t["hold_y"].clamp(0, len(HOLD_DURATIONS) - 1), t["cmin"]), hs)
+    aux = net.aux_logits(f)
+    if aux:
+        for k in ("opp8", "opp15"):
+            m = (t[k] >= 0).float()
+            out[k] = _msum(F.cross_entropy(aux[k].float(), t[k], ignore_index=-1, reduction="none"), m)
+        r = t["risk_ok"].float()
+        out["risk20"] = (F.binary_cross_entropy_with_logits(aux["risk20"].float(), t["risk"], reduction="none")
+                         * r[:, None]).sum() / (r.sum() * 3).clamp_min(1.0)
+        hp = t["hp60_ok"].float()
+        out["hp60"] = _msum(F.smooth_l1_loss(aux["hp60"][:, 0].float() * 0.25, t["hp60"], reduction="none"), hp)
+    if getattr(net, "h_bullet", None) is not None and "bullet" in t:
+        bm = (t["bullet"] >= 0).float()
+        out["bullet"] = _msum(F.cross_entropy(net.bullet_logits(st["enemy"]).float(), t["bullet"], ignore_index=-1,
+                                              reduction="none"), bm)
+    total = sum(v for k, v in out.items() if k not in AUX_W) + sum(AUX_W[k] * out[k] for k in AUX_W if k in out)
+    parts = {k: v.detach() for k, v in out.items()}
+    return total, ({k: float(v) for k, v in parts.items()} if as_float else parts)
 
 
 def to_torch(d, device):
@@ -822,9 +916,10 @@ def sdpa_context(choice, device):
     return sdpa_kernel(backs.get(choice, [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]))
 
 
-def maybe_compile(net, choice, device):
-    """--compile (default: on for CUDA): torch.compile of the encoder (dynamic shapes). Inductor builds C
-    extensions, so the Python headers must be installed; fail with a clear message instead of a compiler error."""
+def maybe_compile(net, choice, device, scope="encoder", mode="default"):
+    """--compile (default: on for CUDA): torch.compile of the encoder (dynamic shapes; scope "encoder"), or nothing
+    here for scope "loss" (make_loss_fn compiles the whole forward + loss). Inductor builds C extensions, so the
+    Python headers must be installed; fail with a clear message instead of a compiler error."""
     on = (torch.device(device).type == "cuda") if choice is None else bool(choice)
     if not on:
         return False
@@ -834,8 +929,26 @@ def maybe_compile(net, choice, device):
         raise RuntimeError(f"--compile needs the Python development headers ({inc}/Python.h is missing): install them "
                            f"(Ubuntu: sudo apt-get install -y python3-dev, or python3.X-dev for this interpreter) "
                            f"or run with --no-compile")
-    net.encode = torch.compile(net.encode, dynamic=True)
+    if scope == "encoder":
+        net.encode = torch.compile(net.encode, dynamic=True, mode=None if mode == "default" else mode)
     return True
+
+
+def make_loss_fn(net, a, device):
+    """(x, tg, h_drop, cuts) -> (loss, parts as device tensors) under autocast; --compile-scope loss compiles the
+    whole forward + loss (mode --compile-mode; "reduce-overhead" = CUDA graphs, one per reset-cut shape)."""
+    from .fast_gru import resolve_bf16
+    amp_dtype = torch.bfloat16 if resolve_bf16(a.bf16, feature_version=13, device=a.device) else None
+
+    def fn(x, tg, h_drop, cuts):
+        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+            return compute_loss(net, x, tg, h_drop=h_drop, pos_weight=a.pos_weight, onset_w=a.onset_weight,
+                                cuts=cuts, as_float=False)
+    if getattr(a, "compile_scope", "encoder") == "loss" and getattr(a, "_compiled_scope", None) == "loss":
+        import torch._dynamo.config as dcfg
+        dcfg.cache_size_limit = max(dcfg.cache_size_limit, 64)     # one graph per reset-cut shape (grid: 3 + none)
+        return torch.compile(fn, mode=None if a.compile_mode == "default" else a.compile_mode, dynamic=False)
+    return fn
 
 
 def train(a):
@@ -870,12 +983,17 @@ def _train(a):
         torch.set_rng_state(ck["torch_rng"].cpu())   # loaded with map_location=device; the CPU generator needs a CPU tensor
         print(json.dumps(dict(resumed=step)), flush=True)
     AUX_W["bullet"] = a.bullet_w
-    compiled = maybe_compile(net, a.compile, a.device)
-    print(json.dumps(dict(compile=compiled, sdpa=a.sdpa if device.type == "cuda" else "cpu")), flush=True)
+    compiled = maybe_compile(net, a.compile, a.device, a.compile_scope, a.compile_mode)
+    a._compiled_scope = a.compile_scope if compiled else None
+    if compiled and a.compile_mode == "reduce-overhead" and a.compile_scope == "loss" and a.reset_cut == "shared":
+        print(json.dumps(dict(note="reduce-overhead captures one CUDA graph per reset cut: use --reset-cut grid "
+                                   "(3 cuts) instead of shared (49)")), flush=True)
+    print(json.dumps(dict(compile=compiled, compile_scope=a.compile_scope, compile_mode=a.compile_mode,
+                          reset_cut=a.reset_cut, sdpa=a.sdpa if device.type == "cuda" else "cpu")), flush=True)
     sampling = dict(weather_w=(a.weather_hi, a.weather_other) if a.weather_hi > 0 else None,
                     bullet_w=a.bullet_oversample, cap=a.oversample_cap,
                     copycat=(a.copycat_cover, a.copycat_span) if a.copycat_cover > 0 else None,
-                    h_zero=a.h_zero, ext_drop=a.ext_drop)
+                    h_zero=a.h_zero, ext_drop=a.ext_drop, reset_cut=a.reset_cut)
     vdata = StepData(roots, a.chunk, a.val_batch, a.seed, val=True, sampling=NATURAL)   # no training-weight scan
     if a.pipeline == "gpu":
         # device-resident columns + batched on-device assembly (gpu_pipe_v13); validation / calibration stay on the
@@ -889,7 +1007,8 @@ def _train(a):
         print(json.dumps(dict(pipeline="gpu", resident_blocks=len(gdata.slot_of_block), blocks=len(gdata.bs.blocks),
                               rotate_every=gdata.rotate_every, rotation=gdata.r, load_seconds=gdata.load_seconds,
                               slot_gib=round(gdata.slot_gib, 1), setup=gdata.setup, stage=gdata.stage_log)), flush=True)
-        loader = (gdata.batch_at(s) for s in range(step, a.steps))
+        from .gpu_pipe_v13 import StreamPrefetch
+        loader = iter(StreamPrefetch(gdata, step, a.steps))       # batch s + 1 builds on a side stream during step s
     else:
         data = StepData(roots, a.chunk, a.batch, a.seed, cluster=a.cluster_blocks, sampling=sampling)
         sampler = range(step, a.steps)
@@ -899,33 +1018,51 @@ def _train(a):
     t_save = time.time()
     t0 = time.time()
     log = (out / "metrics.jsonl").open("a", encoding="utf8")
+    loss_fn = make_loss_fn(net, a, device)
+    acc = []                                  # (loss, grad norm, parts) device tensors of the steps since the last log
+    hpin = torch.empty(a.batch, dtype=torch.bool, pin_memory=device.type == "cuda")
     for item in loader:
-        x, tg = item if a.pipeline == "gpu" else as_batch(item)
+        if a.pipeline == "gpu":
+            x, tg, cuts = item
+        else:
+            x, tg = as_batch(item)
+            cuts = np.nonzero(np.asarray(tg["reset"]).any(1))[0].tolist()       # host side: no device sync later
+            x, tg = to_torch(x, device), to_torch(tg, device)
         for gp in opt.param_groups:
             gp["lr"] = lr_at(step, a.steps, a.lr, a.lr_final, a.warmup)
-        if a.pipeline != "gpu":
-            x, tg = to_torch(x, device), to_torch(tg, device)
         B = tg["sup"].shape[1]
         g = torch.Generator().manual_seed(_h(a.seed, "hdrop", step))
-        h_drop = (torch.rand(B, generator=g) < a.h_dropout).to(device)
-        with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
-            loss, parts = compute_loss(net, x, tg, h_drop=h_drop, pos_weight=a.pos_weight, onset_w=a.onset_weight)
+        hm = torch.rand(B, generator=g) < a.h_dropout                     # same draws as before, copied without a sync
+        if hpin.shape[0] != B:
+            hpin = torch.empty(B, dtype=torch.bool, pin_memory=device.type == "cuda")
+        hpin.copy_(hm)
+        h_drop = hpin.to(device, non_blocking=True)
+        loss, parts = loss_fn(x, tg, h_drop, cuts)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        gn = float(torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0))
+        gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step()
         step += 1
-        row = dict(step=step, loss=float(loss.detach()), gn=round(gn, 3), lr=opt.param_groups[0]["lr"],
-                   sec=round(time.time() - t0, 2), **{k: round(v, 4) for k, v in parts.items()})
-        if a.pipeline == "gpu":
-            row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1))   # cumulative prefetch waits
-        t0 = time.time()
-        if step % a.log_every == 0 or step == a.steps:
+        acc.append((loss.detach(), gn.detach(), parts))
+        if step % a.log_every == 0 or step == a.steps or (a.val_every and step % a.val_every == 0):
+            # one device -> host read per log window: means over the window (gn: mean and max)
+            keys = sorted(set().union(*[p.keys() for _, _, p in acc]))
+            vals = torch.stack([torch.stack([l, g_] + [p[k] if k in p else torch.zeros_like(l) for k in keys])
+                                for l, g_, p in acc]).float().cpu().numpy()
+            dt = time.time() - t0
+            row = dict(step=step, steps=len(acc), loss=float(vals[:, 0].mean()), gn=round(float(vals[:, 1].mean()), 3),
+                       gn_max=round(float(vals[:, 1].max()), 3), lr=opt.param_groups[0]["lr"],
+                       sec=round(dt / len(acc), 4), **{k: round(float(vals[:, 2 + i].mean()), 4) for i, k in enumerate(keys)})
+            if a.pipeline == "gpu":
+                row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1))   # cumulative prefetch waits
+            acc = []
+            t0 = time.time()
             print(json.dumps(row), flush=True)
-        if a.val_every and (step % a.val_every == 0 or step == a.steps):
-            row["val"] = evaluate(net, vdata, range(a.val_steps), device, amp_dtype)
-            print(json.dumps(dict(step=step, val=row["val"])), flush=True)
-        log.write(json.dumps(row) + "\n"); log.flush()
+            if a.val_every and (step % a.val_every == 0 or step == a.steps):
+                row["val"] = evaluate(net, vdata, range(a.val_steps), device, amp_dtype)
+                print(json.dumps(dict(step=step, val=row["val"])), flush=True)
+                t0 = time.time()
+            log.write(json.dumps(row) + "\n"); log.flush()
         if time.time() - t_save > a.save_minutes * 60 or step == a.steps:
             save(latest, net, opt, step, a)
             t_save = time.time()
@@ -982,7 +1119,8 @@ def parser():
     p.add_argument("--save-minutes", type=float, default=10.0)
     p.add_argument("--val-every", type=int, default=500)
     p.add_argument("--val-steps", type=int, default=8)
-    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--log-every", type=int, default=20,
+                   help="steps per metrics row (means over the window; the only per-window device -> host read)")
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--calibrate-steps", type=int, default=50)
     p.add_argument("--cluster-blocks", type=int, default=0, help="blocks per batch (0: any)")
@@ -996,6 +1134,12 @@ def parser():
     p.add_argument("--stage-threads", type=int, default=0, help="--pipeline gpu: parallel block reads (0: 2 x cores, max 32)")
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
                    help="torch.compile the encoder (default: on for CUDA; needs the Python headers)")
+    p.add_argument("--compile-scope", choices=("encoder", "loss"), default="encoder",
+                   help="what --compile compiles: the encoder (default) or the whole forward + loss")
+    p.add_argument("--compile-mode", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"),
+                   default="default", help="torch.compile mode (reduce-overhead = CUDA graphs)")
+    p.add_argument("--reset-cut", choices=RESET_CUTS, default=RESET_CUT,
+                   help="h_zero reset positions: shared (one per step, stream v2), grid (from 3), independent (v13.2)")
     p.add_argument("--sdpa", choices=SDPA_CHOICES, default="no-cudnn",
                    help="attention backends on CUDA (default: everything but cuDNN attention)")
     p.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=True, help="fused AdamW on CUDA")

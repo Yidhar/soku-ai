@@ -14,7 +14,7 @@ from soku_ai import bc_v13 as BC
 from soku_ai import model_v13 as M
 
 ROOT = Path("D:/tmp/v13/blocks24")
-LEGACY = dict(weather_w=None, bullet_w=None, copycat=None, h_zero=0.10, ext_drop=0.05)
+LEGACY = dict(weather_w=None, bullet_w=None, copycat=None, h_zero=0.10, ext_drop=0.05, reset_cut="independent")
 
 
 def old_build_batch(bs, idx, labels, wins, chunk):

@@ -37,6 +37,10 @@ def main():
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
                    help="torch.compile the encoder (default: on for CUDA, like bc_v13)")
     p.add_argument("--sdpa", choices=("no-cudnn", "all", "math", "efficient"), default="no-cudnn")
+    p.add_argument("--compile-scope", choices=("encoder", "loss"), default="encoder")
+    p.add_argument("--compile-mode", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"), default="default")
+    p.add_argument("--reset-cut", choices=("shared", "grid", "independent"), default="shared")
+    p.add_argument("--sync-debug", action="store_true", help="torch.cuda.set_sync_debug_mode('warn') in the step loop")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--stage-threads", type=int, default=0)
     a = p.parse_args()
@@ -92,7 +96,7 @@ def run(a):
     args = BC.parser().parse_args(["--blocks", a.blocks, "--out", "-"])
     sampling = dict(weather_w=(args.weather_hi, args.weather_other), bullet_w=args.bullet_oversample,
                     cap=args.oversample_cap, copycat=(args.copycat_cover, args.copycat_span), h_zero=args.h_zero,
-                    ext_drop=args.ext_drop)
+                    ext_drop=args.ext_drop, reset_cut=a.reset_cut)
     t0 = time.time()
     # timing runs never rotate (rotation / staging is measured separately below): no prefetch thread competing
     # for the CPU / GIL with the launch-bound pipeline, no block swap inside a timed loop
@@ -108,34 +112,46 @@ def run(a):
         sync(dev)
         t0 = time.perf_counter()
         for s in range(1, a.steps + 1):
-            x, tg = gd.batch_at(s)
+            gd.batch_at(s)
         sync(dev)
         dt = (time.perf_counter() - t0) / a.steps
         print(json.dumps(dict(stage="device_pipeline", batch=B, s_per_batch=round(dt, 4),
                               frames_per_s=round(B * a.chunk / dt))), flush=True)
         net = M.PolicyV13().to(dev)
-        compiled = BC.maybe_compile(net, a.compile, a.device)
+        targs = BC.parser().parse_args(["--blocks", "-", "--out", "-", "--batch", str(B), "--device", a.device,
+                                        "--compile-scope", a.compile_scope, "--compile-mode", a.compile_mode,
+                                        "--reset-cut", a.reset_cut] + (["--compile"] if a.compile else
+                                                                       ["--no-compile"] if a.compile is False else []))
+        compiled = BC.maybe_compile(net, targs.compile, a.device, targs.compile_scope, targs.compile_mode)
+        targs._compiled_scope = targs.compile_scope if compiled else None
+        loss_fn = BC.make_loss_fn(net, targs, dev)          # exactly the training loop's step function
         opt = torch.optim.AdamW(net.parameters(), lr=1e-4, **(dict(fused=True) if dev.type == "cuda" else {}))
-        amp = torch.bfloat16 if resolve_bf16("auto", feature_version=13, device=a.device) else None
+        hd = torch.zeros(B, dtype=torch.bool, device=dev)
 
-        def step(x, tg):
-            with torch.autocast(dev.type, dtype=amp, enabled=amp is not None):
-                loss, _ = BC.compute_loss(net, x, tg)
+        def step(x, tg, cuts):
+            loss, parts = loss_fn(x, tg, hd, cuts)
             opt.zero_grad(set_to_none=True)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             opt.step()
+        cuts0 = gd.cuts_for(0)
         for _ in range(3):
-            step(x, tg)
+            step(x, tg, cuts0)
         sync(dev)
+        if a.sync_debug and dev.type == "cuda":
+            torch.cuda.set_sync_debug_mode("warn")          # prints a warning for every sync inside the step
         t0 = time.perf_counter()
         for _ in range(a.steps):
-            step(x, tg)
+            step(x, tg, cuts0)
         sync(dev)
+        if a.sync_debug and dev.type == "cuda":
+            torch.cuda.set_sync_debug_mode(0)
         ts = (time.perf_counter() - t0) / a.steps
+        from soku_ai.gpu_pipe_v13 import StreamPrefetch
         us = UtilSampler(dev)
         t0 = time.perf_counter()
-        for s in range(a.steps):
-            step(*gd.batch_at(100 + s))
+        for xx, tt, cc in StreamPrefetch(gd, 100, 100 + a.steps):     # the training loop's overlapped pipeline
+            step(xx, tt, cc)
         sync(dev)
         tb = (time.perf_counter() - t0) / a.steps
         util = us.result()
@@ -145,6 +161,7 @@ def run(a):
         print(json.dumps(dict(stage="train_step", batch=B, step_only_s=round(ts, 4), step_frames_per_s=round(B * a.chunk / ts),
                               pipeline_plus_step_s=round(tb, 4), end_to_end_frames_per_s=round(B * a.chunk / tb),
                               peak_gib=round(peak, 2) if peak else None, compile=compiled, sdpa=a.sdpa,
+                              compile_scope=a.compile_scope, compile_mode=a.compile_mode, reset_cut=a.reset_cut,
                               gpu=util)), flush=True)
         del net, opt
         if dev.type == "cuda":

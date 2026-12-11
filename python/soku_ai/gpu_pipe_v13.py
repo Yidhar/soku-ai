@@ -1110,10 +1110,16 @@ class DeviceSampler:
         K = self.kv[torch.searchsorted(self.kc, torch.rand(B, generator=g, device=dev, dtype=F64), right=True)
                     .clamp(max=len(self.kv) - 1)]
         drop = torch.rand(B, generator=g, device=dev) < self.idx.ext_drop
-        hz = torch.where(torch.rand(B, generator=g, device=dev) < self.idx.h_zero,
-                         torch.randint(1, self.chunk, (B,), generator=g, device=dev), -1)
+        reset = torch.rand(B, generator=g, device=dev) < self.idx.h_zero
+        hz = torch.randint(1, self.chunk, (B,), generator=g, device=dev)       # drawn in every mode (same stream)
+        cut = self.cut(step)
+        hz = torch.where(reset, hz if cut is None else torch.full_like(hz, cut), -1)
         spans = copycat_spans_t(self.chunk, B, self.idx.copycat, g, dev) if self.idx.copycat else None
         return r, start_local, K, drop, hz, spans
+
+    def cut(self, step):
+        """The step's shared h_zero reset position (host int; bc_v13.step_reset_cut), None for "independent"."""
+        return BC.step_reset_cut(getattr(self.idx, "reset_cut", "independent"), self.chunk, self.seed, step)
 
 
 def copycat_spans_t(Tn, B, cfg, gen, dev, n_pairs=24):
@@ -1366,8 +1372,50 @@ class GpuData:
         if self.prefetch:
             self._start_prefetch()
 
+    def cuts_for(self, step):
+        """Host ints of the GRU reset steps of `step`'s batch (forward_chunk(cuts=...): no device sync), or None."""
+        c = self.sampler.cut(step)
+        return None if c is None else [c]
+
     def batch_at(self, step):
         while self.rotate_every and step // self.rotate_every > self.r:
             self.rotate()
         r, st, K, drop, hz, spans = self.sampler.windows(step, self.batch)
         return build_batch_t(self.S, self.sampler.rows, r, st, K, drop, hz, spans, self.chunk)
+
+
+class StreamPrefetch:
+    """Iterate (x, tg, cuts) for steps [start, end): batch s + 1 is built on a side CUDA stream right after the
+    caller has launched step s, so the pipeline's kernels (and its stream-local syncs: nonzero / counts wait for the
+    side stream only) overlap the training step running on the current stream. The current stream waits for the
+    side stream before a batch is used and every batch tensor is recorded on it (no allocator reuse races). Same
+    batches as GpuData.batch_at(s); on CPU it is just that."""
+
+    def __init__(self, gdata, start, end):
+        self.gd, self.start, self.end = gdata, start, end
+        self.cuda = gdata.S.device.type == "cuda"
+        self.side = torch.cuda.Stream(device=gdata.S.device) if self.cuda else None
+
+    def _build(self, s):
+        if self.cuda:
+            with torch.cuda.stream(self.side):
+                x, tg = self.gd.batch_at(s)
+        else:
+            x, tg = self.gd.batch_at(s)
+        return x, tg, self.gd.cuts_for(s)
+
+    def __iter__(self):
+        if self.start >= self.end:
+            return
+        nxt = self._build(self.start)
+        for s in range(self.start, self.end):
+            cur = nxt
+            if self.cuda:
+                main = torch.cuda.current_stream(self.gd.S.device)
+                main.wait_stream(self.side)
+                for d in cur[:2]:
+                    for v in d.values():
+                        v.record_stream(main)
+            yield cur
+            if s + 1 < self.end:
+                nxt = self._build(s + 1)
