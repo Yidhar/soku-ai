@@ -884,10 +884,11 @@ def _train(a):
         if a.keyhold:
             raise ValueError("--pipeline gpu does not load p_keys: keyhold models train with --pipeline cpu")
         gdata = GpuData(roots, a.chunk, a.batch, a.seed, device, sampling, slots=a.gpu_slots or None,
-                        rotate_every=a.rotate_every, start_step=step)
+                        rotate_every=a.rotate_every, start_step=step, stage_threads=a.stage_threads or None,
+                        verbose=True)
         print(json.dumps(dict(pipeline="gpu", resident_blocks=len(gdata.slot_of_block), blocks=len(gdata.bs.blocks),
                               rotate_every=gdata.rotate_every, rotation=gdata.r, load_seconds=gdata.load_seconds,
-                              slot_gib=round(gdata.slot_gib, 1))), flush=True)
+                              slot_gib=round(gdata.slot_gib, 1), setup=gdata.setup, stage=gdata.stage_log)), flush=True)
         loader = (gdata.batch_at(s) for s in range(step, a.steps))
     else:
         data = StepData(roots, a.chunk, a.batch, a.seed, cluster=a.cluster_blocks, sampling=sampling)
@@ -992,6 +993,7 @@ def parser():
     p.add_argument("--rotate-every", type=int, default=125,
                    help="--pipeline gpu with fewer slots than blocks: swap one resident block every N steps")
     p.add_argument("--milestone-every", type=int, default=30000, help="keep ckpt_<step>.pt every N steps (0: off)")
+    p.add_argument("--stage-threads", type=int, default=0, help="--pipeline gpu: parallel block reads (0: 2 x cores, max 32)")
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
                    help="torch.compile the encoder (default: on for CUDA; needs the Python headers)")
     p.add_argument("--sdpa", choices=SDPA_CHOICES, default="no-cudnn",

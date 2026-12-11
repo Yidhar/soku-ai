@@ -38,6 +38,7 @@ def main():
                    help="torch.compile the encoder (default: on for CUDA, like bc_v13)")
     p.add_argument("--sdpa", choices=("no-cudnn", "all", "math", "efficient"), default="no-cudnn")
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--stage-threads", type=int, default=0)
     a = p.parse_args()
     with BC_sdpa(a):
         run(a)
@@ -93,10 +94,14 @@ def run(a):
                     cap=args.oversample_cap, copycat=(args.copycat_cover, args.copycat_span), h_zero=args.h_zero,
                     ext_drop=args.ext_drop)
     t0 = time.time()
-    gd = GpuData(roots, a.chunk, a.batch, 13, dev, sampling, slots=a.slots or None)
+    # timing runs never rotate (rotation / staging is measured separately below): no prefetch thread competing
+    # for the CPU / GIL with the launch-bound pipeline, no block swap inside a timed loop
+    gd = GpuData(roots, a.chunk, a.batch, 13, dev, sampling, slots=a.slots or None, rotate_every=10 ** 9,
+                 prefetch=False, stage_threads=a.stage_threads or None)
     mem = torch.cuda.memory_allocated(dev) / 2 ** 30 if dev.type == "cuda" else None
-    print(json.dumps(dict(setup_s=round(time.time() - t0, 1), resident_blocks=len(gd.slot_of_block),
-                          store_gib=round(mem, 2) if mem else None)), flush=True)
+    print(json.dumps(dict(setup_s=round(time.time() - t0, 1), setup=gd.setup, stage=gd.stage_log,
+                          resident_blocks=len(gd.slot_of_block), store_gib=round(mem, 2) if mem else None)), flush=True)
+    step_s = None
     for B in [a.batch] + [int(v) for v in a.batches.split(",") if v]:
         gd.batch = B
         x, tg = gd.batch_at(0)
@@ -135,6 +140,8 @@ def run(a):
         tb = (time.perf_counter() - t0) / a.steps
         util = us.result()
         peak = torch.cuda.max_memory_allocated(dev) / 2 ** 30 if dev.type == "cuda" else None
+        if B == a.batch:
+            step_s = tb
         print(json.dumps(dict(stage="train_step", batch=B, step_only_s=round(ts, 4), step_frames_per_s=round(B * a.chunk / ts),
                               pipeline_plus_step_s=round(tb, 4), end_to_end_frames_per_s=round(B * a.chunk / tb),
                               peak_gib=round(peak, 2) if peak else None, compile=compiled, sdpa=a.sdpa,
@@ -142,6 +149,17 @@ def run(a):
         del net, opt
         if dev.type == "cuda":
             torch.cuda.empty_cache()
+    # block staging (what a rotation costs): a block that is not resident, read with the parallel reader
+    rest = [k for k in range(len(gd.bs.blocks)) if k not in gd.slot_of_block]
+    if rest:
+        import math
+        gd.stage_log.clear()
+        st = gd._stage(rest[0])
+        t = st.timing
+        rec = math.ceil(1.3 * t["total_s"] / step_s) if step_s else None
+        print(json.dumps(dict(stage="block_staging", **t, step_s=round(step_s, 4) if step_s else None,
+                              recommended_rotate_every=rec,
+                              corpus_cycle_steps=rec * len(gd.bs.blocks) if rec else None)), flush=True)
     # launch count of one pipeline batch
     from torch.profiler import ProfilerActivity, profile
     acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if dev.type == "cuda" else [])

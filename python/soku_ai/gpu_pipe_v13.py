@@ -18,6 +18,7 @@ tests/test_v13_gpu_pipe.py proves build_batch_t == bc_v13.build_batch for the sa
 exactly, floats to float32 rounding)."""
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -181,6 +182,16 @@ def column_bytes_per_frame(block, plan=None):
     return tot
 
 
+def _file_of(a):
+    """(path, byte offset) of a C-contiguous memory-mapped .npy array, else None."""
+    if isinstance(a, np.memmap) and a.flags.c_contiguous and getattr(a, "filename", None):
+        return a.filename, int(a.offset)
+    base = getattr(a, "base", None)
+    if isinstance(base, np.memmap) and a.flags.c_contiguous and base.flags.c_contiguous and a.size == base.size:
+        return base.filename, int(base.offset)
+    return None
+
+
 class Staged:
     """One block's store-ready host arrays (pinned on CUDA): what DeviceStore.commit copies into a slot."""
 
@@ -208,9 +219,15 @@ class DeviceStore:
             self.t[key] = torch.zeros(shape, dtype=dtype, device=self.device)
         return self.t[key]
 
-    def stage(self, block, start_weights=None):
-        """Host side of a load: every column converted to its store dtype (checked: never narrowed)."""
+    def stage(self, block, start_weights=None, threads=None):
+        """Host side of a load: every column read and converted to its store dtype (checked: never narrowed) into
+        host buffers (reusable pinned buffers on CUDA). Reads are large sequential chunks of the .npy files issued
+        from `threads` threads (network disks need queue depth; memmap page faults read ~128 KB at a time), straight
+        into the destination buffer when the dtype already matches. Staged.timing has the phase seconds."""
+        import time as _t
+        from concurrent.futures import ThreadPoolExecutor
         from .bc_v13 import label_store
+        t0 = _t.time()
         st = label_store(block, self.seed)
         hb = A.habit_store(block)
         of = objfeat_store(block)
@@ -220,44 +237,88 @@ class DeviceStore:
         F, E, Bx = block.n_frames, len(block.x.o_action), len(block.x.box)
         if F > self.cap_f or E > self.cap_o or Bx > self.cap_b:
             raise ValueError(f"{block.root}: block larger than the slot capacity")
-        arrs = {}
-        cols = _col_arrays(block)
-        for k, a in cols.items():
+        jobs = []                                         # (key, kind, source array, torch dtype, column slice)
+        for k, a in _col_arrays(block).items():
             dt = self.plan[k]
             _check_cast(k, a.dtype, dt, block.root)
-            v = np.asarray(a[:, 0:3]) if k == "frame_meta" else a
-            arrs[k] = ("o" if k in OBJ_COLS else "b" if k == "box" else "f", self._host(k, v, dt))
+            jobs.append((k, self._kind(k), a, dt, slice(0, 3) if k == "frame_meta" else None))
         ph, code = of
-        fr, sd = object_owner_frames(block)
-        arrs["o_phase"] = ("o", self._host("o_phase", ph, torch.int16))
-        arrs["o_kncode"] = ("o", self._host("o_kncode", code, torch.int16))
-        arrs["o_side"] = ("o", self._host("o_side", sd.astype(np.int8), torch.int8))
-        arrs["o_char"] = ("o", self._host("o_char", np.asarray(block.cache.p_i8[fr, sd, 1]), torch.int8))
+        jobs += [("o_phase", "o", ph, torch.int16, None), ("o_kncode", "o", code, torch.int16, None)]
         for name in LABEL_COLS:
-            dt = _SAFE[np.dtype(st[name].dtype)]
-            arrs["lab_" + name] = ("f", self._host("lab_" + name, st[name], dt))
+            jobs.append(("lab_" + name, "f", st[name], _SAFE[np.dtype(st[name].dtype)], None))
         _check_cast("habit", hb.dtype, torch.int32, block.root)
-        arrs["habit"] = ("f", self._host("habit", hb, torch.int32))
+        jobs.append(("habit", "f", hb, torch.int32, None))
+        # phase 1: chunked reads (into the final buffer when no conversion is needed, else into a temp array)
+        bufs, temps, reads = {}, {}, []
+        CH = 32 << 20
+        for k, kind, a, dt, sl in jobs:
+            shape = (a.shape[0],) + ((sl.stop - sl.start,) if sl is not None else tuple(a.shape[1:]))
+            out = self._buffer(k, kind, shape, dt)
+            bufs[k] = out
+            direct = sl is None and np.dtype(a.dtype) == np.dtype(_TORCH_NP[dt]) and _file_of(a) is not None
+            dst = out.numpy() if direct else np.empty(a.shape, dtype=a.dtype)
+            if not direct:
+                temps[k] = dst
+            fn = _file_of(a)
+            if fn is None:                               # in-memory array (tests): plain copy
+                reads.append((None, a, dst, 0, 0))
+                continue
+            nbytes = dst.nbytes
+            flat = dst.reshape(-1).view(np.uint8)
+            for o in range(0, nbytes, CH):
+                reads.append((fn, a, flat, o, min(CH, nbytes - o)))
+        nthreads = threads or min(32, (os.cpu_count() or 8) * 2)
+
+        def do_read(job):
+            fn, a, dst, o, n = job
+            if fn is None:
+                np.copyto(dst, np.asarray(a))
+                return
+            with open(fn[0], "rb", buffering=0) as f:
+                f.seek(fn[1] + o)
+                mv = memoryview(dst)[o:o + n]
+                got = 0
+                while got < n:
+                    r = f.readinto(mv[got:])
+                    if not r:
+                        raise IOError(f"short read {fn[0]}")
+                    got += r
+        with ThreadPoolExecutor(nthreads) as ex:
+            list(ex.map(do_read, reads))
+        t1 = _t.time()
+        # phase 2: conversions (numpy casts release the GIL)
+        def do_conv(k):
+            src = temps[k]
+            sl = [j for j in jobs if j[0] == k][0][4]
+            if sl is not None:
+                src = src[:, sl]
+            np.copyto(bufs[k].numpy(), src, casting="unsafe" if src.dtype == np.bool_ else "same_kind")
+        with ThreadPoolExecutor(nthreads) as ex:
+            list(ex.map(do_conv, list(temps)))
         mt = np.zeros(F, np.int32)
         for m in block.matches:
             mt[m["frame_start"]:m["frame_end"]] = np.arange(m["frame_end"] - m["frame_start"])
-        arrs["mt"] = ("f", self._host("mt", mt, torch.int32))
-        return Staged(block, arrs, start_weights)
+        bufs["mt"] = self._buffer("mt", "f", (F,), torch.int32)
+        bufs["mt"].numpy()[:] = mt
+        t2 = _t.time()
+        arrs = {k: (self._kind(k), v) for k, v in bufs.items()}
+        nb = sum(v.numel() * v.element_size() for v in bufs.values())
+        staged = Staged(block, arrs, start_weights)
+        staged.timing = dict(read_s=round(t1 - t0, 2), convert_s=round(t2 - t1, 2), gib=round(nb / 2 ** 30, 2),
+                             read_gib_s=round(sum(j[4] for j in reads if j[0] is not None) / 2 ** 30 / max(t1 - t0, 1e-9), 2))
+        return staged
 
-    def _host(self, key, arr, dtype):
-        a = np.ascontiguousarray(np.asarray(arr))
+    def _buffer(self, key, kind, shape, dtype):
+        """Host buffer for a column: a reusable pinned buffer per column on CUDA (one staged block at a time)."""
+        n = shape[0]
         if self.device.type != "cuda":
-            return torch.from_numpy(a.astype(_TORCH_NP[dtype], copy=True))
-        # a reusable pinned buffer per column (one staged block at a time), filled without an extra copy
-        n = a.shape[0]
+            return torch.empty(shape, dtype=dtype)
         buf = self._pinned.get(key)
-        if buf is None or buf.shape[0] < n or tuple(buf.shape[1:]) != a.shape[1:]:
-            cap = {"o": self.cap_o, "b": self.cap_b}.get(self._kind(key), self.cap_f)
-            buf = torch.empty((cap,) + a.shape[1:], dtype=dtype, pin_memory=True)
+        if buf is None or buf.shape[0] < n or tuple(buf.shape[1:]) != tuple(shape[1:]) or buf.dtype != dtype:
+            cap = {"o": self.cap_o, "b": self.cap_b}.get(kind, self.cap_f)
+            buf = torch.empty((cap,) + tuple(shape[1:]), dtype=dtype, pin_memory=True)
             self._pinned[key] = buf
-        out = buf[:n]
-        np.copyto(out.numpy(), a, casting="safe" if a.dtype != np.bool_ else "unsafe")
-        return out
+        return buf[:n]
 
     @staticmethod
     def _kind(key):
@@ -1021,6 +1082,8 @@ class DeviceRows:
         self.ss = torch.tensor(ss, dtype=I64, device=dev)
         self.local_of = {ri: i for i, ri in enumerate(self.ri)}
         if train:
+            if not w:
+                raise ValueError("no training rows in the resident blocks (all held out?)")
             n = np.asarray([len(x) for x in w])
             self.start_off = torch.tensor(np.r_[0, np.cumsum(n)], dtype=I64, device=dev)
             self.cdf = torch.tensor(np.cumsum(np.concatenate(w)), dtype=F64, device=dev)
@@ -1191,10 +1254,14 @@ class GpuData:
     itself is the device copy. Validation stays on the CPU StepData (unchanged metrics)."""
 
     def __init__(self, roots, chunk, batch, seed, device, sampling, val_frac=0.05, player_cap=300, slots=None,
-                 rotate_every=0, reserve_gib=24.0, start_step=0, prefetch=True):
+                 rotate_every=0, reserve_gib=24.0, start_step=0, prefetch=True, stage_threads=None, verbose=False):
         import threading
         from .blocks_v13 import BlockSet
+        self.stage_threads, self.stage_log, self.verbose = stage_threads, [], verbose
+        t_open = time.time()
         self.bs = BlockSet(roots)
+        self.setup = dict(open_s=round(time.time() - t_open, 1))
+        t_idx = time.time()
         # the Index enumerates rows only (no corpus-wide weight scan); start weights are computed per block when it
         # is staged, with the same knobs
         knobs = dict(sampling)
@@ -1203,6 +1270,7 @@ class GpuData:
         self.idx.weather_w = tuple(ww) if ww else None
         self.idx.bullet_w = float(bw) if bw and bw != 1 else None
         self.idx.cap = float(cap)
+        self.setup["index_s"] = round(time.time() - t_idx, 1)
         self.chunk, self.batch, self.seed = chunk, batch, seed
         blocks = self.bs.blocks
         self.plan = plan_dtypes(blocks)
@@ -1236,12 +1304,16 @@ class GpuData:
             self._start_prefetch()
 
     def _stage(self, k):
+        t0 = time.time()
         w = {}
         for ri in self.idx.train:
             if self.idx.rows[ri][0] == k:
                 w[ri] = self.idx._start_weights(ri) * self.idx.rows[ri][7] if (self.idx.weather_w or self.idx.bullet_w) \
                     else np.ones(self.idx.rows[ri][6] - self.idx.rows[ri][5] - self.idx.need + 1) * self.idx.rows[ri][7]
-        st = self.S.stage(self.bs.blocks[k], w)
+        tw = time.time() - t0
+        st = self.S.stage(self.bs.blocks[k], w, threads=self.stage_threads)
+        st.timing.update(weights_s=round(tw, 2), total_s=round(time.time() - t0, 2), block=k)
+        self.stage_log.append(st.timing)
         return st
 
     def _incoming(self, r):
@@ -1281,10 +1353,14 @@ class GpuData:
             del self.slot_of_block[b]
             for ri in [ri for ri in self.weights if self.idx.rows[ri][0] == b]:
                 del self.weights[ri]
+        tc = time.time()
         self.S.commit(slot, staged)
         self.weights.update(staged.start_weights)
         self.slot_of_block[k] = slot
         self.r = r
+        if self.verbose:
+            print(json.dumps(dict(rotation=r, block=k, slot=slot, stage=staged.timing, commit_s=round(time.time() - tc, 2),
+                                  wait_total_s=round(self.wait_seconds, 1))), flush=True)
         assert self.slot_of_block == resident_at(r, self.S.n_slots, self.order)
         self.sampler = DeviceSampler(self.S, self.idx, self.slot_of_block, self.chunk, self.seed, self.weights)
         if self.prefetch:
