@@ -360,14 +360,120 @@ def build_probes(
     return summary
 
 
+EXT_SIDECAR_SCHEMA = 1
+# (rows key, match-index column) of every clip table of the bundle; swap rows hold two clips (cols 0/1 and 2/3)
+_CLIP_TABLES = (("threat_rows", 5), ("safe_rows", 5), ("crush_cf_rows", 5), ("crush_real_rows", 6),
+                ("dir_chg_rows", 5), ("cal_rows", 5))
+
+
+def ext_sidecar_path(bundle_path) -> Path:
+    """`data/probes/raw_val_probes.npz` -> `data/probes/raw_val_probes_ext.npz` (what v12 probes read)."""
+    p = Path(bundle_path)
+    return p.with_name(p.stem + "_ext.npz")
+
+
+def _bundle_frame_keys(z) -> set:
+    """{(match_idx, seq)} of every frame the clips of an opened probe bundle refer to."""
+    raw = z["wire_bytes"].tobytes()
+    offs = z["frame_offsets"].astype(np.int64)
+
+    def seq_of(i):
+        return wire.HEADER.unpack_from(raw, int(offs[i]))[4]
+
+    keys = set()
+    for name, mcol in _CLIP_TABLES:
+        for row in z[name]:
+            fs, fl, m = int(row[0]), int(row[1]), int(row[mcol])
+            keys.update((m, seq_of(i)) for i in range(fs, fs + fl))
+    for row in z["swap_rows"]:
+        for fs, fl in ((int(row[0]), int(row[1])), (int(row[2]), int(row[3]))):
+            keys.update((int(row[6]), seq_of(i)) for i in range(fs, fs + fl))
+    return keys
+
+
+def build_ext_sidecar(bundle_path=DEFAULT_OUT, ext_dir=Path("data/ext_corpus_v1"), out_path=None) -> dict:
+    """The extension packets (bridge kind 6, SOKU_BRIDGE_EXT=1) of every frame of a probe bundle, for v12 probes.
+
+    v12 features need the packet of each frame; the bundle stores frames only (so v4..v11 probes are unchanged).
+    Packets come from the verified ext corpus (`ext_corpus_v1/<match_id>.npz`, byte-checked against the same
+    shards the bundle was cut from) and are keyed by (bundle match index, frame seq); a match without a corpus
+    file contributes nothing, and v12 probes then skip the clips of that match.
+
+      ext_match_idx int32 / ext_seq uint32   sorted keys
+      ext_offsets   uint64                   packet k = ext_bytes[ext_offsets[k]:ext_offsets[k+1]] (16 B header +
+                                             body, like the corpus; protocol.decode_ext(seq, packet[16:]))
+      bundle_sha256                          sha256 of the bundle file it belongs to
+    """
+    import hashlib
+    bundle_path = Path(bundle_path)
+    out_path = Path(out_path) if out_path else ext_sidecar_path(bundle_path)
+    t0 = time.perf_counter()
+    with bundle_path.open("rb") as fh:
+        bundle_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+    with np.load(bundle_path, allow_pickle=False) as z:
+        keys = _bundle_frame_keys(z)
+        match_ids = [str(x) for x in z["probe_match_ids"].tolist()]
+    by_match: dict[int, set] = defaultdict(set)
+    for m, seq in keys:
+        by_match[m].add(seq)
+    rows = []          # (m, seq, packet bytes)
+    missing_matches, missing_frames = [], 0
+    for m in sorted(by_match):
+        f = Path(ext_dir) / f"{match_ids[m]}.npz"
+        if not f.is_file():
+            missing_matches.append(match_ids[m])
+            missing_frames += len(by_match[m])
+            continue
+        with np.load(f, allow_pickle=False) as e:
+            ext = e["ext"].tobytes()
+            offs = e["offsets"].astype(np.int64)
+        want = by_match[m]
+        found = 0
+        for i in range(len(offs) - 1):
+            pkt = ext[offs[i]:offs[i + 1]]
+            seq = wire.HEADER.unpack_from(pkt)[4]
+            if seq in want:
+                rows.append((m, seq, pkt))
+                found += 1
+        missing_frames += len(want) - found
+    rows.sort(key=lambda r: (r[0], r[1]))
+    lens = np.array([len(r[2]) for r in rows], dtype=np.uint64)
+    offsets = np.zeros(len(rows) + 1, dtype=np.uint64)
+    np.cumsum(lens, out=offsets[1:])
+    tmp = out_path.with_suffix(".tmp.npz")
+    try:
+        np.savez_compressed(
+            tmp,
+            schema_version=np.int32(EXT_SIDECAR_SCHEMA),
+            bundle_sha256=np.array(bundle_sha),
+            ext_kind=np.int32(wire.EXT_KIND),
+            ext_match_idx=np.array([r[0] for r in rows], dtype=np.int32),
+            ext_seq=np.array([r[1] for r in rows], dtype=np.uint32),
+            ext_offsets=offsets,
+            ext_bytes=np.frombuffer(b"".join(r[2] for r in rows), dtype=np.uint8),
+        )
+        tmp.replace(out_path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return dict(out=str(out_path), size_mb=round(out_path.stat().st_size / 1e6, 2), frames=len(rows),
+                wanted_frames=len(keys), missing_frames=missing_frames, missing_matches=missing_matches,
+                seconds=round(time.perf_counter() - t0, 1))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--attach-ext", action="store_true",
+                   help="do not rebuild the bundle: write the v12 ext sidecar (<out>_ext.npz) for the existing --out")
+    p.add_argument("--ext-dir", type=Path, default=Path("data/ext_corpus_v1"))
     p.add_argument("--shards-dir", type=Path, default=Path("data/shards_v3"))
     p.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     p.add_argument("--out", type=Path, default=DEFAULT_OUT)
     p.add_argument("--val-fraction", type=float, default=0.10)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args(argv)
+    if a.attach_ext:
+        print(json.dumps(build_ext_sidecar(a.out, a.ext_dir), indent=2), flush=True)
+        return
     summary = build_probes(a.shards_dir, a.cache_dir, a.out, val_fraction=a.val_fraction, seed=a.seed)
     print(json.dumps(summary, indent=2), flush=True)
 

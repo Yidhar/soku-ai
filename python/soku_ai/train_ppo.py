@@ -48,7 +48,7 @@ from .opp_pred import HORIZON, N_CLASSES
 from .policy import load_policy, positive_aggression
 from .ppo import compute_hoisted_critic_and_anchor, parameter_groups, update
 from .rewards import RLReward
-from .rollout import close_slot, collect, initialize, pause_standby, pfsp_weights, resume_standby
+from .rollout import close_slot, collect, feature_layout, initialize, pause_standby, pfsp_weights, resume_standby
 from .telemetry import (
     Metrics,
     check_rollout_alarms,
@@ -201,6 +201,13 @@ def training_state(ck, opt, fresh=False):
 def initialize_critic(net, ck, reinit=False):
     if "training" in ck and not reinit:
         return False
+    if getattr(net, "feature_version", 0) >= 13:
+        # v13: the light critic reads the actor's (detached) stems, there is no critic encoder to copy; a BC
+        # checkpoint's critic MLP was never trained, so it starts fresh (workers load these weights).
+        for layer in net.critic.modules():
+            if isinstance(layer, torch.nn.Linear):
+                layer.reset_parameters()
+        return True
     net.critic.load_state_dict(net.actor.state_dict())
     if reinit:
         for layer in net.value:
@@ -317,7 +324,11 @@ def parser():
     p.add_argument("--chunk", type=int, default=None, help="BPTT chunk (default 32; 64 for v12 models)")
     p.add_argument("--batch-chunks", type=int, default=8)
     p.add_argument("--epochs", type=int, default=2)
-    p.add_argument("--train-threads", type=int, default=8)
+    p.add_argument("--train-threads", type=int, default=8,
+                   help="learner intra-op threads (0: the physical cores of the affinity mask; see fast_gru.configure_cpu_threads)")
+    p.add_argument("--bf16", choices=("auto", "on", "off"), default="auto",
+                   help="CPU bfloat16 autocast for the PPO update forward/backward (fp32 loss math and AdamW); "
+                        "auto = on only with AMX tiles (Sapphire Rapids+, e.g. GCP C3/C4)")
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--critic-lr", type=float, help="critic encoder and value head Adam LR (default 5e-4)")
     p.add_argument("--vf-coef", type=float)
@@ -425,9 +436,16 @@ def train(a):
 
 
 def _train(a):
-    net, weights, ck = load_policy(a.init_from)
+    net, weights, ck = load_policy(a.init_from)          # (a v12 rev 1 file comes back converted to the current rev)
     upgraded = False
     had_training = "training" in ck
+    if ck["config"].get("feature_version") == 12:
+        from .model_v12 import V12_REV
+        raw = torch.load(a.init_from, map_location="cpu", weights_only=True)["config"]
+        if int((raw.get("v12") or {}).get("rev", 1)) != V12_REV:
+            # Converted on load (model_v12.ensure_v12_rev): the saved Adam moments belong to the old parameter
+            # shapes, and the workers must load the converted weights (written to initial.pt): a new run.
+            upgraded = True
     if getattr(a, "upgrade_v6", False) and ck["config"].get("feature_version") == 4:
         ck = upgrade_v4_to_v6(ck)
         net = SokuActorCritic(ck["config"]["d"], 6, checkpoint_opp_pred(ck)).eval()
@@ -493,10 +511,14 @@ def _train(a):
             a.eval_com_opponents = ()
     else:
         a.eval_com_opponents = tuple(int(c) for c in a.eval_com_opponents)
-    if net.feature_version >= 12 and a.probe_bundle not in (None, "none", "off", ""):
-        raise ValueError("the Tier C offline probes (scripts/audit_bc.py) do not support v12; pass --probe-bundle none")
+    # v12 probes also read the bundle's extension-packet sidecar (<bundle>_ext.npz, scripts/build_probes.py
+    # --attach-ext): by default they run only when it is there; an explicit --probe-bundle without it is an error.
+    def _probe_ext(bundle):
+        b = Path(bundle)
+        return b.with_name(b.stem + "_ext.npz")
     if a.probe_bundle is None:
-        if is_v8 and net.feature_version < 12 and DEFAULT_PROBE_BUNDLE.is_file():
+        if (is_v8 and DEFAULT_PROBE_BUNDLE.is_file()
+                and (net.feature_version < 12 or _probe_ext(DEFAULT_PROBE_BUNDLE).is_file())):
             a.probe_bundle = str(DEFAULT_PROBE_BUNDLE.resolve())
         else:
             a.probe_bundle = None
@@ -504,6 +526,9 @@ def _train(a):
         a.probe_bundle = None
     else:
         a.probe_bundle = str(Path(a.probe_bundle).resolve())
+        if net.feature_version >= 12 and not _probe_ext(a.probe_bundle).is_file():
+            raise ValueError(f"v12 probes need {_probe_ext(a.probe_bundle)} (scripts/build_probes.py --attach-ext "
+                             f"--out {a.probe_bundle}), or pass --probe-bundle none")
 
     # `opponents` (which characters the COM and character-agnostic pool models play) may widen on resume: it only
     # changes who the learner meets from here on, validation has its own --eval-com-opponents, and the per-character
@@ -512,7 +537,7 @@ def _train(a):
         raise ValueError("changed curriculum/validation task: initialize a new --out-dir with --fresh")
     if (
         min(
-            a.updates, a.rollout_steps, a.chunk, a.epochs, a.batch_chunks, a.train_threads,
+            a.updates, a.rollout_steps, a.chunk, a.epochs, a.batch_chunks, a.train_threads or 1,
             a.anneal_steps, a.snapshot_every, a.eval_matches, a.promote_streak,
         ) < 1
         or not 1 <= a.workers <= 64
@@ -549,12 +574,21 @@ def _train(a):
     if a.schedule == "exploiter" and not a.target:
         raise ValueError("--target required")
 
-    torch.set_num_threads(a.train_threads)
+    from .fast_gru import configure_cpu_threads, cpu_bf16_support, resolve_bf16
+    learner_threads, thread_notes = configure_cpu_threads(a.train_threads or None)
+    use_bf16 = resolve_bf16(getattr(a, "bf16", "auto"), feature_version=net.feature_version)
+    print(json.dumps({"learner_threads": learner_threads, "cpu_bf16": cpu_bf16_support(), "bf16_autocast": use_bf16,
+                      **({"thread_notes": thread_notes} if thread_notes else {})}), flush=True)
     torch.manual_seed(a.seed)
+    input_layers_changed = False
     if net.feature_version >= 12 and a.netplay_input_delay is not None:
         # v12 observes its pending inputs: the input layers grow by 15 zero columns per delayed frame.
         from .model_v12 import set_v12_input_delay
-        ck = set_v12_input_delay(ck, int(a.netplay_input_delay))
+        widened = set_v12_input_delay(ck, int(a.netplay_input_delay))
+        if widened is not ck:
+            # The workers must load these weights (written to initial.pt below), not the narrower checkpoint.
+            input_layers_changed = True
+        ck = widened
         net = net_from_checkpoint(ck).eval()
         net.load_state_dict(ck["model_state_dict"])
     cfg = {**ck["config"], "character": a.p1_char}
@@ -566,6 +600,8 @@ def _train(a):
         cfg["infer_elo"] = float(a.infer_elo)
     # Auxiliary opponent-prediction head: a checkpoint that has one keeps it (load_policy built it from the
     # config); --opp-pred-coef > 0 on a checkpoint without one attaches a freshly initialised head.
+    if net.feature_version >= 13 and a.opp_pred_coef > 0:
+        raise ValueError("v13 trains its opponent-prediction heads in BC; run PPO with --opp-pred-coef 0")
     new_opp_head = a.opp_pred_coef > 0 and net.opp_pred is None
     if new_opp_head:
         net.add_opp_pred(N_CLASSES)
@@ -585,7 +621,8 @@ def _train(a):
         lrs.append(a.opp_pred_lr)
         if not new_opp_head:
             groups.append({"params": opp_head})
-    opt = torch.optim.Adam(groups, lr=a.lr, eps=1e-5)
+    # AMX learners (bf16 autocast on): the fused CPU Adam kernel; fp32 runs keep the default implementation.
+    opt = torch.optim.Adam(groups, lr=a.lr, eps=1e-5, **(dict(fused=True) if use_bf16 else {}))
     state = training_state(ck, opt, a.fresh or upgraded)
     if new_opp_head:
         # Its own last group, added after the saved optimizer state (which has no such group) is restored,
@@ -606,6 +643,13 @@ def _train(a):
         for p in critic:
             opt.state.pop(p, None)
         state["warmup_start"] = state["updates"]
+    if input_layers_changed:
+        # New input columns: the saved Adam moments of the widened query layers no longer fit them.
+        for p in net.parameters():
+            st = opt.state.get(p)
+            if st and "exp_avg" in st and st["exp_avg"].shape != p.shape:
+                opt.state.pop(p, None)
+        changed = True
     for group, lr in zip(opt.param_groups, lrs):
         group["lr"] = lr
 
@@ -670,6 +714,7 @@ def _train(a):
     # Learner-side hoisted anchor setup (when enabled)
     anchor_net = anchor_w = anchor_h = None
     anchor_fv = None
+    anchor_layout = None
     anchor_elo = 2200.0
     if a.hoist_critic_anchor:
         anchor_net, anchor_w, anchor_ck = load_policy(paths[0])
@@ -681,6 +726,11 @@ def _train(a):
             raise ValueError("a v12 learner needs a v12 --kl-anchor (e.g. an upgraded imitation model) and vice versa")
         anchor_elo = checkpoint_infer_elo(anchor_ck)
         anchor_h = torch.zeros((a.workers, anchor_net.gru.hidden_size), dtype=torch.float32)
+        anchor_layout = feature_layout(anchor_ck)
+        learner_delay = int(getattr(net, "input_delay", 0) or 0)
+        if anchor_fv >= 12 and anchor_layout[1] and anchor_layout[1] != learner_delay:
+            raise ValueError(f"the KL anchor observes {anchor_layout[1]} pending inputs, the learner {learner_delay}: "
+                             "use an anchor without input delay or with the learner's")
 
     use_suite = bool(is_v8 or a.eval_com_opponents or a.strict_best_gate or a.probe_bundle)
 
@@ -711,7 +761,8 @@ def _train(a):
         for i in range(a.workers):
             standby_i = (a.workers + i) if a.standby_workers else None
             if a.hoist_critic_anchor or a.standby_workers:
-                init_args = (i, paths[0], a.seed + start_steps, a.hoist_critic_anchor, standby_i, anchor_fv)
+                init_args = (i, paths[0], a.seed + start_steps, a.hoist_critic_anchor, standby_i, anchor_fv,
+                             anchor_layout)
             else:
                 init_args = (i, paths[0], a.seed + start_steps)
             pools.append(stack.enter_context(ProcessPoolExecutor(1, initializer=initialize, initargs=init_args)))
@@ -829,6 +880,8 @@ def _train(a):
                 update_kw["infer_elo"] = a.infer_elo
             if a.opp_pred_coef > 0:
                 update_kw["opp_pred_coef"] = a.opp_pred_coef
+            if use_bf16:
+                update_kw["bf16"] = True
             losses = update(net, weights, opt, rolls, **update_kw)
             learned = time.perf_counter()
 
@@ -975,7 +1028,7 @@ def _train(a):
                             allow_bc_eval=a.allow_bc_eval,
                             infer_elo=a.infer_elo,
                             probe_bundle=a.probe_bundle,
-                            probe_threads=a.train_threads,
+                            probe_threads=learner_threads,
                             **(dict(script_com=True) if a.script_com else {}),
                         )
                         gate = evaluate_ppo_best_gate(

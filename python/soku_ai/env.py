@@ -79,12 +79,47 @@ def is_true_round_start(prev_f, cur_f) -> bool:
     return False
 
 
+_UNKNOWN_EXT_FIGHTER = w.ExtFighter()
+
+
+def delayed_ext(now, old, side, ready):
+    """The extension packet that matches a `Delay` view: the own fighter, the own object list and the global
+    fields from `now` (the packet of the newest frame), the opponent fighter and the enemy object list from `old`
+    (the packet of the frame the opponent in the view comes from). Before the delay is filled (`ready` False)
+    the opponent is unknown, like in the view: a default ExtFighter and no enemy objects. None without `now`."""
+    if now is None:
+        return None
+    i = side
+    if ready and old is now:
+        return now
+    players, objects, totals = list(now.players), list(now.objects), list(now.object_totals)
+    if ready and old is not None:
+        players[1 - i], objects[1 - i], totals[1 - i] = old.players[1 - i], old.objects[1 - i], old.object_totals[1 - i]
+    else:
+        players[1 - i], objects[1 - i], totals[1 - i] = _UNKNOWN_EXT_FIGHTER, (), 0
+    return replace(now, players=tuple(players), objects=tuple(objects), object_totals=tuple(totals))
+
+
+def side_ext(info, side):
+    """The extension packet that goes with `side`'s (delayed) view in a reset/step info dict (None: no packet,
+    or that side has no view of its own)."""
+    views = info.get("ext_views")
+    if views is not None:
+        return views[side] if side < len(views) else None
+    return info.get("ext") if side == 0 else None
+
+
 class Delay:
     def __init__(self, n=14, side=0, min_delay=None, seed=None, *, expose_opp_cards=False):
         validate_delay(n, min_delay)
         if side not in (0, 1):
             raise ValueError("side")
         self.history = deque(maxlen=n + 1)
+        # Extension packets (protocol.Ext) of the same frames, when the game sends them: the opponent's part of
+        # the packet must be as old as the opponent in the view (an exact-position match of enemy objects and
+        # the opponent's pose / frame tables otherwise pair a lagged frame with a current packet).
+        self.ext_history = deque(maxlen=n + 1)
+        self.view_ext = None
         self.side = side
         self.min_delay = min_delay
         self.expose_opp_cards = bool(expose_opp_cards)
@@ -92,7 +127,9 @@ class Delay:
         self.lag = self.target = self.rng.randint(min_delay, n) if self.rng else n
         self.remaining = self.rng.randint(15, 30) if self.rng else 0
 
-    def push(self, f):
+    def push(self, f, ext=None):
+        """The delayed view of frame `f`. With `ext` (the extension packet of `f`), `self.view_ext` becomes the
+        packet that goes with that view (see `delayed_ext`); without, it is None."""
         h = self.history
         if h and f.seq != h[-1].seq + 1:
             raise ValueError("non-contiguous frames; reset history")
@@ -104,8 +141,10 @@ class Delay:
             # Source time advances by 0, 1 or 2 ticks, never backwards.
             self.lag += (self.target > self.lag) - (self.target < self.lag)
         h.append(f)
+        self.ext_history.append(ext)
         ready = len(h) > self.lag
         old = h[-1 - self.lag] if ready else None
+        self.view_ext = delayed_ext(ext, self.ext_history[-1 - self.lag] if ready else None, self.side, ready)
         i = self.side
         p = list(f.players)
         # Warm-up uses a constant unknown opponent, not a future frame.
@@ -421,7 +460,7 @@ class SokuEnv:
         self.steps = 0
         self.done = False
         self.current = self._frame()
-        view = self.buffer.push(self.current)
+        view = self.buffer.push(self.current, self.current_ext)
         self._last_view = view
         return view, self._info({"critic": self.current})
 
@@ -433,7 +472,10 @@ class SokuEnv:
 
     def _info(self, info):
         if self.ext:
-            info["ext"] = self.current_ext
+            # "ext": the packet that goes with the (delayed) view, for the actor's features; "ext_now": the
+            # packet of the newest frame, for whatever reads the undelayed frame (info["critic"]).
+            info["ext"] = self.buffer.view_ext
+            info["ext_now"] = self.current_ext
         return info
 
     def step(self, action):
@@ -460,7 +502,7 @@ class SokuEnv:
             self.detector = Detector(self.side)
             self.reward = Reward()
             self._last_view = None
-        view = self.buffer.push(self.current)
+        view = self.buffer.push(self.current, self.current_ext)
         if not round_start:
             self.macro.maybe_interrupt(self._last_view, view, self.side)
         self._last_view = view
@@ -493,9 +535,11 @@ class HeadlessBattleEnv:
     reset/close reap only this env's job; context management is recommended.
 
     ext=True starts the game with SOKU_BRIDGE_EXT=1: the bridge then sends an extension packet after every frame
-    (what the th123_ai tool reads from game memory and the frame does not carry, see protocol.Ext) and reset/step
-    put it in info["ext"] next to info["critic"]. It is for script_ai (ScriptAI.step(frame, ext)); it is not part
-    of the observations and is never written to a shard. Off (the default): nothing changes, byte for byte.
+    (what the th123_ai tool reads from game memory and the frame does not carry, see protocol.Ext). reset/step
+    put the packet of the newest frame in info["ext_now"] (next to info["critic"]; what script_ai reads), and per
+    controlled side the packet composed like that side's delayed view in info["ext_views"] (info["ext"]: side 0's;
+    see `delayed_ext` / `side_ext`), which v12 models observe. Packets are never written to a shard.
+    Off (the default): nothing changes, byte for byte.
     """
 
     def __init__(self, mode="vscom", *, worker=0, port=None, p1_char=0, p2_char=0,
@@ -647,7 +691,7 @@ class HeadlessBattleEnv:
             self._round()
             self.steps = 0
             self.done = False
-            views = [d.push(self.current) for d in self.buffers]
+            views = [d.push(self.current, self.current_ext) for d in self.buffers]
             self._apply_frame_control(views, at_reset=True)
             self._last_views = views
             return self._perspectives(views), self._info({"critic": self.current})
@@ -663,7 +707,12 @@ class HeadlessBattleEnv:
 
     def _info(self, info):
         if self.ext:
-            info["ext"] = self.current_ext
+            # "ext_views": per controlled side, the packet that goes with that side's (delayed) view; "ext" is
+            # side 0's; "ext_now": the packet of the newest frame (for info["critic"] and the scripted AI).
+            views = tuple(b.view_ext for b in self.buffers)
+            info["ext"] = views[0]
+            info["ext_views"] = views
+            info["ext_now"] = self.current_ext
         return info
 
     def _apply_frame_control(self, views, at_reset=False):
@@ -721,7 +770,7 @@ class HeadlessBattleEnv:
             round_start = is_true_round_start(prev, f)
             if round_start:
                 self._round()
-            views = [d.push(f) for d in self.buffers]
+            views = [d.push(f, self.current_ext) for d in self.buffers]
             if not round_start:
                 for i in self.sides:
                     self.macros[i].maybe_interrupt(self._last_views[i], views[i], i)

@@ -18,7 +18,7 @@ import sys
 from time import perf_counter, sleep
 
 import torch
-from .env import HeadlessBattleEnv
+from .env import HeadlessBattleEnv, side_ext
 
 _REAL_HEADLESS_ENV = HeadlessBattleEnv
 LAUNCH_STAGGER_SECONDS = 0.35
@@ -203,7 +203,8 @@ def eval_worker_jobs(
     delay, delay_min = checkpoint_delay(ck)
     p1_input_delay = checkpoint_input_delay(ck)
     p1_holds = checkpoint_hold_durations(ck)
-    p1_v12 = checkpoint_v12(ck)
+    p1_v13 = p1_fv >= 13
+    p1_v12 = checkpoint_v12(ck) if not p1_v13 else {}       # v13: no hold lock, its own ext handling below
     p1_elo = float(infer_elo) if infer_elo is not None else checkpoint_infer_elo(ck)
     eff_parity = p1_v8 if prod_opponent_parity is None else bool(prod_opponent_parity)
     use_p1_gates = (btn_floor > 0.0 or guard_gate > 0.0 or far_a_floor > 0.0)
@@ -282,7 +283,9 @@ def eval_worker_jobs(
             if v12:
                 if v12.get("ext"):
                     script_kw["ext"] = True
-        p1_in_delay = int(p1_v12.get("input_delay", 0)) if p1_v12 else 0
+        if p1_v13:
+            script_kw["ext"] = True
+        p1_in_delay = int(p1_v12.get("input_delay", 0)) if p1_v12 else (int(getattr(net, "input_delay", 0)) if p1_v13 else 0)
         p2_in_delay = int(p2_v12.get("input_delay", 0)) if p2_v12 else 0
         two = bool(rival) or script is not None
         for attempt in range(1, max_attempts + 1):
@@ -331,18 +334,39 @@ def eval_worker_jobs(
 
         with env:
             proc = env.proc
+            lv13, lv_seq = None, None
             while True:
                 me = view[0] if two else view
                 face0 = me.players[0].face
-                if p1_v8:
+                if p1_v13:
+                    # v13 applies the observation delay itself on the true frames (as in rollout.py)
+                    from .live_v13 import LiveV13
+                    from .ppo_v13 import gru_extra, pack
+                    buf = env.buffers[0]
+                    true_f = info["critic"]
+                    if lv13 is None:
+                        lv13 = LiveV13(getattr(net, "knowledge", None))
+                    if true_f.seq != lv_seq:
+                        if len(buf.history) == 1:
+                            lv13.new_segment()
+                        lv13.push(true_f, info.get("ext_now"))
+                        lv_seq = true_f.seq
+                    pend13 = tuple(env.pending_keys(0))[:p1_in_delay] if p1_in_delay else ()
+                    xa = lv13.features(0, buf.lag, p1_in_delay, pend13)
+                    fa = pack(xa, gru_extra(true_f, 0, xa["ext_ok"][0], p1_in_delay))
+                    enc_me = net.encode_actor([torch.from_numpy(fa)])
+                    h, feat_me = net.actor_step(enc_me, h=h)
+                    ego, command, _ = net.act(feat_me, face0, temperature=temperature, greedy=greedy)
+                elif p1_v8:
                     tracker.update(me, 0)
                     enc_me = net.encode_actor(features(
                         me, 0, "cpu", p1_fv, tracker=tracker, ext=info.get("ext") if p1_v12 else None,
                         pending=env.pending_keys(0) if p1_in_delay and hasattr(env, "pending_keys") else None,
-                        input_delay=p1_in_delay,
+                        input_delay=p1_in_delay, knowledge_version=getattr(net, "knowledge", None),
                     ))
                     h, feat_me = net.actor_step(enc_me, elo_p1, style, h, aggression)
-                    heads_me = net.actor_heads(feat_me)
+                    # v12 act() samples from the autoregressive heads itself; the v8 heads only below v12.
+                    heads_me = net.actor_heads(feat_me) if p1_fv < 12 else None
                     ego, command = act(
                         heads_me,
                         weights,
@@ -400,12 +424,13 @@ def eval_worker_jobs(
                     if p2_v8:
                         otracker.update(them, 1)
                         enc_opp = opponent.encode_actor(features(
-                            them, 1, "cpu", opp_fv, tracker=otracker, ext=info.get("ext") if p2_v12 else None,
+                            them, 1, "cpu", opp_fv, tracker=otracker,
+                            ext=side_ext(info, 1) if p2_v12 else None,
                             pending=env.pending_keys(1) if p2_in_delay and hasattr(env, "pending_keys") else None,
-                            input_delay=p2_in_delay,
+                            input_delay=p2_in_delay, knowledge_version=getattr(opponent, "knowledge", None),
                         ))
                         oh, o_feat = opponent.actor_step(enc_opp, opp_elo_t, style, oh, 1.0)
-                        heads_opp = opponent.actor_heads(o_feat)
+                        heads_opp = opponent.actor_heads(o_feat) if opp_fv < 12 else None
                         oego, reply = act(
                             heads_opp,
                             ow,
@@ -456,7 +481,9 @@ def eval_worker_jobs(
                             )
                     command = (command, reply)
                 elif script is not None:
-                    ext_packet = info.get("ext")    # only a game started with script_ext sends one
+                    # Only when asked for (script_ext): a v12 candidate's game sends packets too, and the scripted AI
+                    # must get true values in no match where it would not get them for a v10 candidate.
+                    ext_packet = info.get("ext_now") if script_ext else None
                     if ext_packet is None:
                         reply, script_state = script(info["critic"], 1, script_state)
                     else:

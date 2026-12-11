@@ -25,8 +25,8 @@ SOKU_BRIDGE_EXT=1 (HeadlessBattleEnv(ext=True)) sends exactly that memory in an 
 (section "the tool's view of the extension packet" below):
 
     views, info = env.reset()                                # HeadlessBattleEnv("selfplay", ..., ext=True)
-    kx, ky, buttons = ai.step(info["critic"], info["ext"])
-    action, state = predict(info["critic"], 1, state, info["ext"])
+    kx, ky, buttons = ai.step(info["critic"], info["ext_now"])   # the undelayed packet (info["ext"] is the
+    action, state = predict(info["critic"], 1, state, info["ext_now"])   # delayed one for a learner's view)
 
 Without it (ext=None, the default) everything is as before.
 

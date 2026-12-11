@@ -38,6 +38,9 @@ from soku_ai.model_v12 import (
     H12_START,
     EXT_START,
     NUM_NUMERIC_V12,
+    NUM_TAIL_V12,
+    OBJ_DIM_V12,
+    V12_REV,
     habit12_features,
     habit12_step,
     hold_lock_on,
@@ -58,7 +61,11 @@ needs_data = pytest.mark.skipif(not (RAW_CACHE_DIR / "manifest.json").is_file() 
 needs_old_code = pytest.mark.skipif(not (DATA_ROOT / "python" / "soku_ai" / "model.py").is_file(),
                                     reason="the unmodified project code is not found")
 D, DE = 32, 16
-V12CFG = dict(d_ext=DE, input_delay=0, hold_lock_px=220.0, ext=True, obj_dim=34, knowledge=KNOWLEDGE_VERSION)
+V12CFG = dict(d_ext=DE, input_delay=0, hold_lock_px=220.0, ext=True, obj_dim=OBJ_DIM_V12, knowledge=KNOWLEDGE_VERSION,
+              rev=V12_REV)
+# the game-knowledge block sits before the rev 3 tail (threat summary + weather) at the end of the numeric block
+KB = slice(-(KN_NUMERIC_DIM + NUM_TAIL_V12), -NUM_TAIL_V12)
+TAIL = slice(-NUM_TAIL_V12, None)
 
 
 def _config(**extra):
@@ -514,7 +521,7 @@ def test_v12_cache_path_equals_live_path_with_ext(tmp_path):
     rep = build_ext_sidecar(RAW_CACHE_DIR, tmp_path / "corpus", tmp_path / "side", workers=1)
     assert rep[sh["stem"]]["ext_frames"] == len(frames) and rep[sh["stem"]]["matched"] > 0
     side_car = ExtSidecar(tmp_path / "side", cache)
-    seen = dict(kn=0, obj_res=0, dormant=0, trig=0)
+    seen = dict(kn=0, obj_res=0, dormant=0, trig=0, geo=0, live=0, kind=0, tail=0)
     for side in (0, 1):
         sk = [skill_state_from_cache(cache, g0, f1, s) for s in (0, 1)]
         last = None
@@ -538,13 +545,18 @@ def test_v12_cache_path_equals_live_path_with_ext(tmp_path):
                     assert torch.equal(s[1], a[k:k + 1]) and torch.equal(s[2], c[k:k + 1])
                     assert float((s[0] - num[k:k + 1]).abs().max()) < 1e-5, (side, r, k)
                     # the game-knowledge tail and the object dims past the v8 ones: bit for bit
-                    assert torch.equal(s[0][:, -KN_NUMERIC_DIM:], num[k:k + 1, -KN_NUMERIC_DIM:]), (side, r, k)
+                    assert torch.equal(s[0][:, KB], num[k:k + 1, KB]), (side, r, k)
+                    assert float((s[0][:, TAIL] - num[k:k + 1, TAIL]).abs().max()) < 1e-5, (side, r, k)   # reads v8 dims
                     o_live = s[4][0]
                     o_cache = obj[ob == k]
-                    assert o_live.shape == o_cache.shape and o_live.shape[-1] == 34
+                    assert o_live.shape == o_cache.shape and o_live.shape[-1] == OBJ_DIM_V12
                     assert float((o_live - o_cache).abs().max() if len(o_live) else 0) < 1e-5
                     assert torch.equal(o_live[:, 18:], o_cache[:, 18:]), (side, r, k)
-                    seen["kn"] += int((s[0][0, -KN_NUMERIC_DIM + 64 + 28 + 1] > 0).item())   # opp pos_exact
+                    seen["kn"] += int((s[0][0, -(KN_NUMERIC_DIM + NUM_TAIL_V12) + 64 + 28 + 1] > 0).item())
+                    seen["geo"] += int((o_live[:, 34] > 0).sum())
+                    seen["live"] += int((o_live[:, 43] > 0).sum())
+                    seen["kind"] += int((o_live[:, 48:54] > 0).sum())
+                    seen["tail"] += int((s[0][0, TAIL] != 0).any())
                     seen["obj_res"] += int((o_live[:, 27] > 0).sum())
                     seen["dormant"] += int((o_live[:, 25] > 0).sum())
                     seen["trig"] += int((o_live[:, 33] > 0).sum())
@@ -556,6 +568,7 @@ def test_v12_cache_path_equals_live_path_with_ext(tmp_path):
         assert float(num[:, EXT_START]) == 0.0 if num.shape[0] == 1 else not num[:, EXT_START].any()
         assert num[-1, H12_START:H12_START + 20].abs().max() > 0   # habits have accumulated
     assert seen["kn"] > 0 and seen["obj_res"] > 0 and seen["trig"] > 0, seen   # covered resolved lookups and rules
+    assert seen["geo"] > 0 and seen["live"] > 0 and seen["kind"] > 0 and seen["tail"] > 0, seen   # rev 3 inputs
     # Without a sidecar entry the block is the "missing" flag and zeros.
     empty = ExtSidecar(tmp_path / "none", cache)
     num2 = extract_v12_batch(cache, seg["g_me"][:5], np.full(5, 0), seg["tracker"][:5], skill[:5], h12[:5], empty)[0]
@@ -631,9 +644,10 @@ def test_v12_cache_path_equals_live_path_on_real_ext_packets(tmp_path):
                 if k % 3 == 0:
                     s = features(v, side, "cpu", 12, tracker=tr, ext=exts[t])
                     o_live, o_cache = s[4][0], obj[ob == k]
-                    assert o_live.shape == o_cache.shape and o_live.shape[-1] == 34
+                    assert o_live.shape == o_cache.shape and o_live.shape[-1] == OBJ_DIM_V12
                     assert torch.equal(o_live[:, 18:], o_cache[:, 18:]), (side, r, k)
-                    assert torch.equal(s[0][:, -KN_NUMERIC_DIM:], num[k:k + 1, -KN_NUMERIC_DIM:]), (side, r, k)
+                    assert torch.equal(s[0][:, KB], num[k:k + 1, KB]), (side, r, k)
+                    assert float((s[0][:, TAIL] - num[k:k + 1, TAIL]).abs().max()) < 1e-5, (side, r, k)   # reads v8 dims
                     trig = o_live[:, 31:]
                     seen["rows"] += len(trig)
                     seen["armed"] += int((trig[:, 0] > 0).sum())
@@ -685,8 +699,10 @@ def test_input_delay_adds_pending_columns_without_changing_the_policy():
     tr2.update(f, 0)
     s0 = features(f, 0, "cpu", 12, tracker=tr0)
     s2 = features(f, 0, "cpu", 12, tracker=tr2, pending=((1, 0, 1), (0, 1, 0)), input_delay=2)
-    assert s2[0].shape[1] == NUM_NUMERIC_V12 + 30 + KN_NUMERIC_DIM and s2[0][0, NUM_NUMERIC_V12 + 5] == 1.0  # ego 6
-    assert torch.equal(s2[0][:, -KN_NUMERIC_DIM:], s0[0][:, -KN_NUMERIC_DIM:])   # knowledge after the pending
+    assert s2[0].shape[1] == NUM_NUMERIC_V12 + 30 + KN_NUMERIC_DIM + NUM_TAIL_V12
+    assert s2[0][0, NUM_NUMERIC_V12 + 5] == 1.0  # ego 6
+    assert torch.equal(s2[0][:, KB], s0[0][:, KB])   # knowledge after the pending
+    assert torch.equal(s2[0][:, TAIL], s0[0][:, TAIL])
     assert torch.allclose(net0.encode_actor(s0), net2.encode_actor(s2), atol=1e-6)
 
 
@@ -808,13 +824,13 @@ def test_imitation_step_on_a_synthetic_batch_learns():
     opt = torch.optim.AdamW(net.parameters(), lr=3e-3)
     B, L = 4, 16
     N = B * L
-    num = torch.randn(N, NUM_NUMERIC_V12 + KN_NUMERIC_DIM).clamp(-2, 2)
+    num = torch.randn(N, NUM_NUMERIC_V12 + KN_NUMERIC_DIM + NUM_TAIL_V12).clamp(-2, 2)
     num[:, 0] = 1.0
     act_t = torch.randint(0, 500, (N, 4))
     act_t[:, 2:] = torch.randint(0, 20, (N, 2))
     cards = torch.randint(0, 50, (N, 10))
     wth = torch.randint(0, 20, (N, 2))
-    obj = torch.randn(N // 2, 34)
+    obj = torch.randn(N // 2, OBJ_DIM_V12)
     obj[:, 18:20] = torch.randint(0, 4096, (N // 2, 2)).float()
     obj_b = torch.randint(0, N, (N // 2,)).sort().values
     iy = torch.tensor(np.random.default_rng(0).choice([0, 0, 0, 0, 1, 2, 3, 4, 6, 7, 8], N))
@@ -858,7 +874,7 @@ def test_v12_bc_epoch_on_the_real_cache_with_421_labels():
         rows, _ = tb.split(DATA_ROOT / "data" / "shards_v3", 0, 42, val_fraction=0.10, global_val_split=True,
                            cache_dir=rc)    # Reimu: slot 2 is a 421 skill
         torch.manual_seed(0)
-        net = SokuActorCritic(64, 12, v12=dict(d_ext=16, obj_dim=34, knowledge=KNOWLEDGE_VERSION))
+        net = SokuActorCritic(64, 12, v12=dict(d_ext=16, obj_dim=OBJ_DIM_V12, knowledge=KNOWLEDGE_VERSION))
         opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
         m = tb._run_epoch_v8_cached(rows[:6], net, torch.device("cpu"), 64, opt, 4, None, 7, rc, False,
                                     torch.tensor([1.0] + [16.0] * 8), 0, 0, 6, 0.3, 0.15, False)

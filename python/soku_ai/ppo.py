@@ -11,6 +11,7 @@ Phase 9 (v8) upgrades:
 import torch
 from torch.nn import functional as F
 from .model import INFER_ELO_DEFAULT, SokuActorCritic, human_policy_logits
+from .fast_gru import cpu_autocast
 from .opp_pred import opp_pred_terms
 from .policy import log_prob, policy_stats
 
@@ -29,6 +30,8 @@ def gae(reward, value, done, bootstrap, gamma=.995, lam=.95):
 
 def join_features(parts):
     # Worker-side features already collated once. Include the always-visible null object.
+    if len(parts[0]) < 6:             # v13: one flat column per frame
+        return [torch.cat([torch.as_tensor(p[0]) for p in parts])]
     max_obj = max(p[4].shape[1] for p in parts)
     columns = []
     for j, col in enumerate(zip(*parts)):
@@ -43,6 +46,8 @@ def join_features(parts):
 
 def _slice_cols(cols, idx):
     x = [c[idx] for c in cols]
+    if len(x) < 6:                    # v13: one flat feature column (ppo_v13.FLAT_LAYOUT), nothing ragged
+        return x
     length = max(0, int((~x[5]).sum(1).max()) - 1)
     x[4] = x[4][:, :length]
     x[5] = x[5][:, :length + 1]
@@ -129,12 +134,15 @@ def compute_hoisted_critic_and_anchor(
     # 2. Batched Persistent-Hidden Anchor Prior (handles both same-fv and cross-fv anchors)
     use_sep = "anchor_actor" in rolls[0] and rolls[0]["anchor_actor"] is not None
     anc_cols = join_features([r["anchor_actor"] for r in rolls] if use_sep else [r["actor"] for r in rolls])
-    a_enc_flat = torch.empty((N_tot, d_anchor), dtype=torch.float32, device=adev)
+    a_enc_flat = None          # encoder width = hidden size for v8..v12; v13's encoder output is wider (+ extra)
     for s0 in range(0, N_tot, batch_size):
         s1 = min(N_tot, s0 + batch_size)
         x_a = [c.to(adev) for c in _slice_cols(anc_cols, slice(s0, s1))]
-        a_enc_flat[s0:s1] = anchor.encode_actor(x_a)
-    a_enc = a_enc_flat.reshape(W, T, d_anchor)
+        e = anchor.encode_actor(x_a)
+        if a_enc_flat is None:
+            a_enc_flat = torch.empty((N_tot, e.shape[-1]), dtype=torch.float32, device=adev)
+        a_enc_flat[s0:s1] = e
+    a_enc = a_enc_flat.reshape(W, T, -1)
 
     done_t = torch.stack([torch.as_tensor(r["done"], dtype=torch.bool) for r in rolls]).to(adev)  # [W, T]
     aggr_t = torch.stack([
@@ -181,6 +189,17 @@ def compute_hoisted_critic_and_anchor(
         r["prior"] = prior_all[w_idx].numpy()
 
     return next_anchor_h.cpu()
+
+
+def _as_fp32(x):
+    """Cast a tensor or a (named) tuple / list of tensors to float32 (bf16 autocast outputs before the loss math)."""
+    if isinstance(x, torch.Tensor):
+        return x.float()
+    if isinstance(x, tuple) and hasattr(x, "_fields"):
+        return type(x)(*(_as_fp32(t) for t in x))
+    if isinstance(x, (tuple, list)):
+        return type(x)(_as_fp32(t) for t in x)
+    return x
 
 
 def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=False, threat=None, kl_threat_scale=1.0):
@@ -256,8 +275,14 @@ def update(
     critic_only=False,
     infer_elo=None,
     opp_pred_coef=0.,
+    bf16=False,
 ):
     """Encode K*L states via ragged Encoder; unroll via fused C++ nn.GRU (splitting <2% done rows).
+
+    `bf16`: run the networks' forward (and so their backward) under CPU bfloat16 autocast - the big GEMMs drop to
+    bf16 (AMX tiles on Sapphire Rapids and later), the GRU unroll goes through fast_gru (one bf16 GEMM for the
+    chunk's input projections, fp32 hidden state); every logit / value / prediction is cast back to fp32 before
+    log-softmax, ratios, KL, entropy, value loss and advantages, and master weights / AdamW stay fp32.
 
     `opp_pred_coef` > 0 adds that many times the opponent-prediction cross-entropy (`net.opp_pred` on the
     policy features, labels from the rollout) to the actor-side loss; 0 leaves the update exactly as it was.
@@ -350,7 +375,8 @@ def update(
     ref_splits = (9, 6, 9, 4) if is_v12 else ((9, 6, 8, 4) if has_hold else (9, 6, 8))
     eff_elo = float(infer_elo) if infer_elo is not None else (INFER_ELO_DEFAULT if is_v8 else 2200.0)
     # Respect monkeypatched `net.policy_encoded` in legacy tests; otherwise use fused nn.GRU.
-    patched_pe = ("policy_encoded" in net.__dict__) or (type(net).policy_encoded is not SokuActorCritic.policy_encoded)
+    patched_pe = ("policy_encoded" in net.__dict__) or (
+        getattr(type(net), "policy_encoded", SokuActorCritic.policy_encoded) is not SokuActorCritic.policy_encoded)
 
     for _ in range(epochs):
         for starts in torch.randperm(n * t // chunk).split(batch_chunks):
@@ -368,7 +394,7 @@ def update(
                 hold_total += float(((a_m[:, 2] == 0) & (a_m[:, 3] < 4)).sum())
             elif count:
                 direct_total += count
-            with torch.set_grad_enabled(train_policy or train_opp):
+            with torch.set_grad_enabled(train_policy or train_opp), cpu_autocast(bf16):
                 enc_flat = net.encode_actor(_slice_cols(actor, flat))
                 enc = enc_flat.reshape(k, chunk, -1)
                 h0 = hidden[ix[:, 0]]
@@ -407,6 +433,11 @@ def update(
                     raw_heads = (*net.actor_heads(feat, pa_flat), h_log)
                 else:
                     raw_heads = net.actor_heads(feat, pa_flat)
+                opp_logits = net.opp_pred(feat) if use_opp else None
+            # Loss math in fp32 (logits cast back before log-softmax / ratios / KL / entropy).
+            with torch.set_grad_enabled(train_policy or train_opp):
+                if bf16:
+                    raw_heads = _as_fp32(raw_heads)
                 heads = human_policy_logits(raw_heads, weights)
                 pg, kl, kl_w, ent, cf, ak = _policy_terms(
                     heads,
@@ -422,14 +453,16 @@ def update(
                 )
                 if use_opp:
                     # Same features as the policy heads, not detached: the task shapes the actor backbone.
-                    opp_loss, *opp_counts = opp_pred_terms(net.opp_pred(feat), opp_label[flat], opp_cur[flat])
+                    opp_loss, *opp_counts = opp_pred_terms(_as_fp32(opp_logits), opp_label[flat], opp_cur[flat])
                     opp_sums[0] += opp_loss.item() * opp_counts[0]
                     for j, c in enumerate(opp_counts, 1):
                         opp_sums[j] += c
 
             # The value uses recurrent context but must never train the policy GRU.
-            c_enc = net.encode_critic(_slice_cols(critic, flat))
-            v = net.critic_value(h_flat.detach(), c_enc).flatten()
+            with cpu_autocast(bf16):
+                c_enc = net.encode_critic(_slice_cols(critic, flat))
+                v = net.critic_value(h_flat.detach(), c_enc).flatten()
+            v = v.float()
             v_mask = alive_flat[flat]
             if v_mask.any():
                 vf = .5 * (v[v_mask] - returns_flat[flat][v_mask]).square().mean()

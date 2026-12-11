@@ -358,7 +358,7 @@ def _visual_state_flags(a: int, v9: bool = False) -> tuple[float, ...]:
 
 def checkpoint_feature_version(ck) -> int:
     version = ck["config"].get("feature_version")
-    if type(version) is not int or version not in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+    if type(version) is not int or version not in (3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
         raise ValueError("incompatible checkpoint feature_version")
     return version
 
@@ -407,6 +407,7 @@ def checkpoint_v12(ck):
     cfg.setdefault("hold_lock", True)   # False: no per-frame decisions, the macro holds as in v8..v11
     cfg.setdefault("obj_dim", 24)       # object token width; 34 with the activation / knowledge / trigger dims
     cfg.setdefault("knowledge", None)   # game_knowledge.KNOWLEDGE_VERSION of the fixed game-knowledge inputs
+    cfg.setdefault("rev", 1)            # structure revision (model_v12.V12_REV); 1 = before 2026-12-11
     return cfg
 
 
@@ -1129,12 +1130,15 @@ def _features_v8(frame, side, dev, tracker=None, v9=False, v10=False, v11=False)
     )
 
 
-def features(frame, side, dev, version=FEATURE_VERSION, tracker=None, ext=None, pending=None, input_delay=0):
+def features(frame, side, dev, version=FEATURE_VERSION, tracker=None, ext=None, pending=None, input_delay=0,
+             knowledge_version=None):
     """Ego-centric, left/right-equivariant features with ZERO previous-key leakage.
-    v12 only: `ext` (protocol.Ext of the same frame or None), `pending` / `input_delay` (model_v12)."""
+    v12 only: `ext` (protocol.Ext of the same frame or None), `pending` / `input_delay`, `knowledge_version` (the
+    game-knowledge tables of the model, net.knowledge; None = current) (model_v12)."""
     if version == 12:
         from .model_v12 import features_v12
-        return features_v12(frame, side, dev, tracker=tracker, ext=ext, pending=pending, input_delay=input_delay)
+        return features_v12(frame, side, dev, tracker=tracker, ext=ext, pending=pending, input_delay=input_delay,
+                            knowledge_version=knowledge_version)
     if version in V8_FAMILY:
         return _features_v8(
             frame, side, dev, tracker=tracker, v9=(version >= 9), v10=(version >= 10), v11=(version >= 11)
@@ -1504,6 +1508,17 @@ class SokuActorCritic(nn.Module):
         B, L, _ = x_seq.shape
         if h0 is None:
             h0 = x_seq.new_zeros((B, self.d))
+        if x_seq.device.type == "cpu" and torch.is_grad_enabled():
+            from .fast_gru import autocast_cpu_active, gru_sequence
+            if autocast_cpu_active():
+                # The fused kernel stays fp32 under CPU autocast; this unroll puts the whole chunk's input
+                # projection into one bf16 GEMM (AMX) and keeps h / gate math fp32 (fast_gru module docstring).
+                resets = None
+                if done is not None and L > 1 and bool(done[:, :-1].any()):
+                    resets = torch.zeros((B, L), dtype=torch.bool, device=x_seq.device)
+                    resets[:, 1:] = done[:, :-1]
+                return gru_sequence(x_seq, h0, self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih,
+                                    self.gru.bias_hh, resets, batch_first=True)
         params = (self.gru.weight_ih, self.gru.weight_hh, self.gru.bias_ih, self.gru.bias_hh)
         # GPU RNN backends (cuDNN / MIOpen) refuse backward unless the call is in "training" mode.
         # Dropout is 0, so the flag changes nothing numerically; CPU keeps the original call.

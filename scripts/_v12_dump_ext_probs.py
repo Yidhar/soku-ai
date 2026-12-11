@@ -27,6 +27,11 @@ def main(ck_path, items_path, n_frames, out, *flags):
 
     torch.set_num_threads(1)
     ck = torch.load(ck_path, map_location="cpu", weights_only=True)
+    try:                                       # this tree builds rev 2 only: older checkpoints are converted
+        from soku_ai.model_v12 import ensure_v12_rev
+        ck = ensure_v12_rev(ck)
+    except ImportError:                        # an old tree (--old-code) runs the checkpoint as it is
+        pass
     if "--upgrade" in flags:
         from soku_ai.model_v12 import upgrade_v12_knowledge
         ck = upgrade_v12_knowledge(ck)

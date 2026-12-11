@@ -1,4 +1,4 @@
-"""Build the static "game knowledge" table of the v12 model (python/soku_ai/game_knowledge_v1.npz) from the game's
+"""Build the static "game knowledge" table of the v12 model (python/soku_ai/game_knowledge_v2.npz) from the game's
 own character pattern files (data/character/<name>/<name>.pat in the .dat archives; read only, the game is not
 started). Runtime side and the meaning of every column: python/soku_ai/game_knowledge.py.
 
@@ -8,7 +8,9 @@ Per character c (0..19):
   c{c}_pkey  int64 [P]      action << 32 | sequence << 16 | pose, sorted
   c{c}_pose  int32 [P, 13]  per pose: offset in its sequence, duration, sequence length (frames), loops,
                             attack box now, next attack start (sequence frame, cyclic for looping sequences,
-                            -1 none), end of the current attack run (sequence frame; NO_END: a loop that is
+                            -1 none; since game_knowledge_v2, for the startup sequences of a fighter action whose
+                            first attack box is in a later sequence it is past this sequence's end, counted
+                            through the sequences in between), end of the current attack run (sequence frame; NO_END: a loop that is
                             active on every frame), image (as the extension packet reports it: pat image + 85),
                             fflags, aflags (int32 bit patterns), sequence has an attack box, number of
                             sequences of the action, the action's first non-looping sequence (-1: all loop)
@@ -40,8 +42,38 @@ def _i32(v):
     return v - (1 << 32) if v & 0x80000000 else v
 
 
-def sequence_rows(seq, n_seq, rep):
-    """Per pose of one sequence: the c{c}_pose columns."""
+FIGHTER_ACTION_END = 800   # actions below are the fighter's own; 800+ are objects (their sequences are variants)
+
+
+def _first_attack(seq):
+    """Sequence frame of the first attack box of `seq` (None: none)."""
+    o = 0
+    for f in seq["frames"]:
+        if f["attack"] and f["duration"] > 0:
+            return o
+        o += f["duration"]
+    return None
+
+
+def chain_next_attack(seqs, s):
+    """Next attack start after the end of non-looping sequence `s`, counted from the start of `s` in its sequence
+    frames, following the order the game plays an action's sequences (s + 1, s + 2, ...; a looping sequence plays
+    once); None when no later sequence has an attack box or a looping sequence without one comes first (it repeats
+    until something in the game's code ends it, so the wait is unknown)."""
+    base = sum(f["duration"] for f in seqs[s]["frames"])
+    for k in range(s + 1, len(seqs)):
+        fa = _first_attack(seqs[k])
+        if fa is not None:
+            return base + fa
+        if seqs[k]["loop"]:
+            return None
+        base += sum(f["duration"] for f in seqs[k]["frames"])
+    return None
+
+
+def sequence_rows(seq, n_seq, rep, chain_next=None):
+    """Per pose of one sequence: the c{c}_pose columns. `chain_next`: the next attack start in a later sequence
+    (chain_next_attack; fighter actions only), used for poses with no attack box later in this sequence."""
     frames = seq["frames"]
     offs, o = [], 0
     for f in frames:
@@ -63,6 +95,8 @@ def sequence_rows(seq, n_seq, rep):
             if nxt < 0 and loop and any_atk:
                 j = atk.index(True)
                 nxt = offs[j] + total
+            if nxt < 0 and not loop and chain_next is not None:
+                nxt = chain_next          # past the end of this sequence (the attack is in a later one)
         run_end = -1
         if atk[i]:
             if loop and all(atk):
@@ -86,10 +120,16 @@ def sequence_rows(seq, n_seq, rep):
 
 
 def action_descriptor(seqs):
-    """The per-action descriptor (GK.ACTION_DESC_NAMES) from the action's first non-looping sequence (the first
-    sequence when all loop)."""
+    """The per-action descriptor (GK.ACTION_DESC_NAMES). Actions with an attack box in any sequence: over the whole
+    sequence chain in the order the game plays it (0, 1, 2, ...; a looping sequence counted once), so startup is
+    measured from the action's start and an attack box in a later sequence (startup in sequence 0, the hit in 1+)
+    is seen. Actions without any attack box: the first non-looping sequence (the first one when all loop), as in
+    game_knowledge_v1."""
     rep = next((s for s in seqs if not s["loop"]), seqs[0])
-    frames = [f for f in rep["frames"]]
+    if any(f["attack"] and f["duration"] > 0 for s in seqs for f in s["frames"]):
+        frames = [f for s in seqs for f in s["frames"]]
+    else:
+        frames = [f for f in rep["frames"]]
     total = sum(f["duration"] for f in frames)
     offs, o = [], 0
     for f in frames:
@@ -142,8 +182,14 @@ def character_arrays(actions):
         if not 0 <= action < 65536 or not seqs:
             continue
         rep = next((s for s, q in enumerate(seqs) if not q["loop"]), -1)
+        # Startup of a fighter attack whose first attack box is in a later sequence: the lookahead crosses into
+        # the following sequences. Only before the action's first attack box: sequences after it are often
+        # alternatives (landing, variants), not a guaranteed continuation.
+        first_atk_seq = next((s for s, q in enumerate(seqs) if _first_attack(q) is not None), len(seqs))
         for s, seq in enumerate(seqs):
-            for p, row in enumerate(sequence_rows(seq, len(seqs), rep)):
+            cn = chain_next_attack(seqs, s) if (action < FIGHTER_ACTION_END and not seq["loop"]
+                                                and s < first_atk_seq) else None
+            for p, row in enumerate(sequence_rows(seq, len(seqs), rep, cn)):
                 pkey.append(action << 32 | s << 16 | p)
                 prow.append(row)
         akey.append(action)

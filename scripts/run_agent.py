@@ -409,14 +409,20 @@ class Agent:
                 actions.add(player.action)
                 max_hp_loss = max(max_hp_loss, *(10000 - p.hp for p in f.players))
 
-            view = delay.push(f)
+            # The packet that goes with the delayed view (opponent part as old as the opponent in it).
+            view = delay.push(f, self.cur_ext)
             macro.maybe_interrupt(prev_view, view, cur_side)
             if hold_lock:
                 # v12 hold lock, as in training: decide every frame in combos and at close range.
                 macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
             use_defer = predict is not None and getattr(predict, "feature_version", 0) in (5, 7)
-            if predict and getattr(predict, "feature_version", 0) >= 12:
-                act, h = predict(view, cur_side, h, ext=self.cur_ext,
+            if predict and getattr(predict, "feature_version", 0) >= 13:
+                # v13 applies the observation delay itself: true frame + packet, the delay's lag and fill state
+                act, h = predict(f, cur_side, h, ext=self.cur_ext,
+                                 pending=tuple(decided) if decided is not None else None,
+                                 lag=delay.lag, ready=len(delay.history) > delay.lag)
+            elif predict and getattr(predict, "feature_version", 0) >= 12:
+                act, h = predict(view, cur_side, h, ext=delay.view_ext,
                                  pending=tuple(decided) if decided is not None else None)
             elif predict:
                 act, h = predict(view, cur_side, h, defer_hist=True) if use_defer else predict(view, cur_side, h)

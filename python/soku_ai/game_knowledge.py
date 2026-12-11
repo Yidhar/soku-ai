@@ -1,6 +1,6 @@
 """Static game knowledge for the v12 model: fixed (not learned) descriptors read from the game's own pattern files.
 
-Table: game_knowledge_v1.npz next to this module (package data), built by tools/build_game_knowledge.py from
+Table: game_knowledge_v2.npz next to this module (package data; v1 kept, KNOWLEDGE_FILES), built by tools/build_game_knowledge.py from
 data/character/<name>/<name>.pat. Per (character, action, sequence, pose): duration, offset in the sequence,
 attack box yes/no, image, frame flags (fflags) and attack flags (aflags); per (character, action) a descriptor.
 
@@ -45,8 +45,12 @@ from pathlib import Path
 
 import numpy as np
 
-KNOWLEDGE_VERSION = "game_knowledge_v1"
-KNOWLEDGE_FILE = "game_knowledge_v1.npz"
+# v2 (2026-12-11): same columns and widths as v1; action descriptors of attacks cover the whole sequence chain
+# (v1 read only the first non-looping sequence: 265 of 712 fighter attacks 300..799 had has_attack = 0), and the
+# next-attack lookahead of a fighter's startup sequences crosses into the later sequence that holds the hit.
+KNOWLEDGE_VERSION = "game_knowledge_v2"
+KNOWLEDGE_FILES = {"game_knowledge_v1": "game_knowledge_v1.npz", "game_knowledge_v2": "game_knowledge_v2.npz"}
+KNOWLEDGE_FILE = KNOWLEDGE_FILES[KNOWLEDGE_VERSION]
 IMAGE_OFFSET = 85                  # extension packet image id = pat image index + 85 (all characters)
 NO_END = 1 << 20                   # run end of a looping sequence that has an attack box on every frame
 N_CHARS = 20
@@ -92,8 +96,15 @@ def _gkey(char, action, seq, pose):
 
 
 class GameKnowledge:
-    def __init__(self, path=None):
-        p = Path(path) if path is not None else Path(__file__).with_name(KNOWLEDGE_FILE)
+    def __init__(self, path=None, version=None):
+        """`path`: an explicit table file; else the shipped file of `version` (KNOWLEDGE_FILES; default the
+        current KNOWLEDGE_VERSION)."""
+        if path is None:
+            v = version or KNOWLEDGE_VERSION
+            if v not in KNOWLEDGE_FILES:
+                raise ValueError(f"unknown game knowledge version {v!r}; known: {sorted(KNOWLEDGE_FILES)}")
+            path = Path(__file__).with_name(KNOWLEDGE_FILES[v])
+        p = Path(path)
         with np.load(p, allow_pickle=False) as z:
             self.version = str(z["version"])
             keys, rows = [], []
@@ -370,12 +381,12 @@ class GameKnowledge:
         return len(cands), len(hit), len(same)
 
 
-_SHARED = None
+_SHARED = {}
 
 
-def knowledge() -> GameKnowledge:
-    """The shipped table, loaded once per process."""
-    global _SHARED
-    if _SHARED is None:
-        _SHARED = GameKnowledge()
-    return _SHARED
+def knowledge(version=None) -> GameKnowledge:
+    """The shipped table of `version` (default: the current KNOWLEDGE_VERSION), loaded once per process."""
+    v = version or KNOWLEDGE_VERSION
+    if v not in _SHARED:
+        _SHARED[v] = GameKnowledge(version=v)
+    return _SHARED[v]

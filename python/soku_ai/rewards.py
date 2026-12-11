@@ -81,16 +81,23 @@ def is_true_round_start(prev, cur) -> bool:
     return False
 
 
+WEATHER_TYPHOON = 13   # SokuLib Weather.hpp; Frame.weather is the active weather
+
+
 def is_defense_threat_frame(view, side: int) -> bool:
     """Strictly causal defensive threat predicate on actor's fair delayed view.
 
     True when the agent is blocking (150..166), facing a close opponent attack (<350px),
     or facing a live imminent enemy projectile hitbox. Intentionally excludes
     opp_is_crushed so PPO kl_threat_scale=2.0 protects defense without chaining punishes.
+    Never under an active typhoon (weather 13): guarding is impossible there, so there is no defence to
+    protect (on replays blocking stops when `weather` == 13, not while typhoon is only forecast).
     """
     me = view.players[side]
     if is_blockstun(me.action):
         return True
+    if getattr(view, "weather", None) == WEATHER_TYPHOON:
+        return False
     opp = view.players[1 - side]
     if opp.face == 0:
         return False

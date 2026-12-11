@@ -1015,7 +1015,8 @@ def _run_epoch_v8_cached(
     hold_lock_px=HOLD_LOCK_PX_DEFAULT,
 ):
     """High-throughput vectorized Phase 9 (v8) BC epoch over lossless RawWireCache (zero .npz I/O).
-    v12 (net.feature_version 12): delay 0, autoregressive heads teacher-forced on the true intent / direction /
+    v12 (net.feature_version 12): observation delay as env.Delay (delay_frames / delay_min, per-segment lag trace;
+    opponent parts read at the lagged frame), autoregressive heads teacher-forced on the true intent / direction /
     buttons, 421 labels, v12 habit + extension features (`ext_sidecar`: wire_cache_v12.ExtSidecar or None),
     and the hold lock as forced decision frames (every locked frame and the frame after it decide anew).
     With `prefetch`, batch assembly runs one/two batches ahead in a background thread; the produced
@@ -1026,14 +1027,17 @@ def _run_epoch_v8_cached(
 
     is_v12 = net.feature_version >= 12
     if is_v12:
-        from .wire_cache_v12 import extract_v12_batch, habit12_segment_from_cache, hold_lock_from_cache
-        if delay_frames != 0 or delay_min not in (None, 0):
-            raise ValueError("v12 imitation runs at observation delay 0 (--delay 0)")
+        from .wire_cache_v12 import (
+            extract_v12_batch, habit12_delayed_segment, habit12_segment_from_cache, hold_lock_from_cache,
+        )
+        v12_delayed = bool(delay_frames)   # each segment is a fresh env.Delay (prepare_v8_segment's lag trace)
     acc = _new_v8_acc(9 if is_v12 else 8)
     v8_idx_t = torch.tensor(V12_INTENT_INDICES if is_v12 else V8_INTENT_INDICES, device=dev, dtype=torch.long)
     v8_map_t = torch.tensor(V12_INTENT_TO_COMPACT if is_v12 else _V8_INTENT_TO_COMPACT, device=dev, dtype=torch.long)
     hold_durs_t = torch.tensor(HOLD_DURATIONS_V8, device=dev, dtype=torch.float32)
-    mirror_modes = (False, True) if use_mirror else (False,)
+    # v12 features are ego-centric and this loop never flips a stream: a "mirror" copy would be the same stream
+    # again (2x the work for nothing), so v12 trains each stream once.
+    mirror_modes = (False, True) if (use_mirror and not is_v12) else (False,)
     use_skill = net.feature_version >= 10
     use_habit = net.feature_version == 11
     habit_lag = habit_nominal_lag(delay_frames, delay_min)
@@ -1102,9 +1106,12 @@ def _run_epoch_v8_cached(
         )
         intr = np.asarray(seg_data["intr"])
         if is_v12:
-            habit_seg = habit12_segment_from_cache(raw_cache, f_start, f_end, s, seg_data["g_me"])
-            # Hold lock: the policy decides on every locked frame and on the frame after one (env.Macro).
-            lock = hold_lock_from_cache(raw_cache, seg_data["g_me"], s, hold_lock_px)
+            habit_seg = (habit12_delayed_segment(raw_cache, f_start, s, seg_data) if v12_delayed
+                         else habit12_segment_from_cache(raw_cache, f_start, f_end, s, seg_data["g_me"]))
+            # Hold lock: the policy decides on every locked frame and on the frame after one (env.Macro); the
+            # lock reads the (delayed) view, as live.
+            lock = hold_lock_from_cache(raw_cache, seg_data["g_me"], s, hold_lock_px,
+                                        g_opp=seg_data["g_opp"], ready=seg_data["ready"])
             forced = lock.copy()
             forced[1:] |= lock[:-1]
             intr = intr | forced
@@ -1266,7 +1273,8 @@ def _run_epoch_v8_cached(
 
             if is_v12:
                 feats = extract_v12_batch(raw_cache, g_me_b, sides_b, tracker_b, skill_b, habit_b, ext_sidecar,
-                                          net.input_delay)
+                                          net.input_delay, knowledge_version=net.knowledge,
+                                          g_opp=g_opp_b, ready=ready_b)
             else:
                 feats = extract_v8_batch(
                     raw_cache, g_me_b, g_opp_b, ready_b, sides_b, tracker_b,
@@ -2049,9 +2057,10 @@ def train(
     if is_v12:
         if raw_cache is None:
             raise ValueError("v12 BC requires the raw wire cache (--cache-dir)")
-        if delay != 0 or delay_min not in (None, 0):
-            raise ValueError("v12 BC runs at observation delay 0: pass --delay 0")
-        delay_min = 0
+        # Observation delay as in training / netplay (env.Delay): the opponent part of every view (fighter, enemy
+        # objects, its packet part, its knowledge rows, the habits it shows) is that of its lagged source frame.
+        if delay_min is None:
+            delay_min = delay
         from .wire_cache_v12 import ExtSidecar
         ext_root = Path(ext_cache) if ext_cache else raw_cache.root.parent / "ext_v12"
         ext_sidecar = ExtSidecar(ext_root, raw_cache)
@@ -2086,7 +2095,8 @@ def train(
     ck = None
     overlap = set()
     if init_from:
-        ck = torch.load(init_from, map_location=dev, weights_only=True)
+        from .model_v12 import ensure_v12_rev
+        ck = ensure_v12_rev(torch.load(init_from, map_location=dev, weights_only=True))
         overlap = set(ck.get("stats", {}).get("train_ids", [])) & {str(m["match_id"]) for _, m, _ in val_rows}
         if overlap and not allow_transfer_overlap:
             raise ValueError(f"init checkpoint saw held-out matches: {sorted(overlap)}")
@@ -2203,10 +2213,12 @@ def train(
         )
     config["intent_loss_weights"] = weights
     if is_v12:
-        config["delay_min"] = 0
+        config["delay"] = int(delay)
+        config["delay_min"] = int(delay_min)
         config["input_delay"] = 0
         config["v12"] = dict(d_ext=int(net.d_ext), input_delay=0, hold_lock_px=hold_lock_px, ext=True,
-                             obj_dim=int(net.obj_dim), knowledge=net.knowledge)
+                             obj_dim=int(net.obj_dim), knowledge=net.knowledge, rev=int(net.v12_rev),
+                             hold_lock=bool(net.v12_cfg.get("hold_lock", True)))
         config["labels_421"] = True
         if init_from and ck is not None:
             for k in ("upgraded_to_v12", "upgraded_from_feature_version", "upgraded_from_d", "opp_pred",

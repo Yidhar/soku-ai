@@ -13,3 +13,5 @@ __pycache__/
 # tables extracted from the game files (regenerate with tools/)
 python/soku_ai/object_activation_*.json
 python/soku_ai/object_triggers_*.json
+python/soku_ai/obj_action_index_*.json
+python/soku_ai/tables_v13_cards.json

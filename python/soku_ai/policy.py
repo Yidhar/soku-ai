@@ -194,7 +194,11 @@ class InferenceSpec:
 
 def read_inference_checkpoint(path):
     torch.set_num_threads(1)
+    from .model_v12 import ensure_v12_rev
     ck = torch.load(path, map_location="cpu", weights_only=True)
+    if (ck.get("config") or {}).get("feature_version") == 13:     # v13: its own loader (predict_v13)
+        return ck
+    ck = ensure_v12_rev(ck)
     _validate_checkpoint(ck)
     return ck
 
@@ -224,6 +228,9 @@ def _apply_button_gates(bp, d_probs, ego_d, *, btn_floor=0.0, guard_gate=0.0, fa
 def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None, greedy=False,
                    use_macro=None, aggression=1.0, *, btn_floor=None, guard_gate=None, far_a_floor=None):
     """Build the live BC/PPO predictor from an already loaded CPU checkpoint."""
+    if (ck.get("config") or {}).get("feature_version") == 13:
+        from .predict_v13 import make_predictor_v13
+        return make_predictor_v13(ck, temperature=temperature, greedy=greedy)
     cfg = ck["config"]
     version = _validate_checkpoint(ck)
     spec = InferenceSpec.from_checkpoint(
@@ -286,7 +293,8 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
             last_tracker[side] = tracker
             tracker.update(f, side)
             enc = net.encode_actor(features(f, side, "cpu", version, tracker=tracker, ext=ext,
-                                            pending=pending, input_delay=input_delay))
+                                            pending=pending, input_delay=input_delay,
+                                            knowledge_version=getattr(net, "knowledge", None)))
             gru_h, feat = net.actor_step(enc, e, s, gru_h, condition)
             heads = net.actor_heads(feat)
             ego, world = act(
@@ -381,7 +389,17 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
 
 
 def load_policy(path):
-    ck = torch.load(path, map_location="cpu", weights_only=True)
+    """(net, intent weights, checkpoint); a v13 checkpoint comes back as ppo_v13.PPOAdapterV13."""
+    ck0 = torch.load(path, map_location="cpu", weights_only=True)
+    if (ck0.get("config") or {}).get("feature_version") == 13:
+        from .ppo_v13 import adapter_from_checkpoint
+        return adapter_from_checkpoint(ck0), torch.ones(9), ck0
+    return _load_policy_v12(path)
+
+
+def _load_policy_v12(path):
+    from .model_v12 import ensure_v12_rev
+    ck = ensure_v12_rev(torch.load(path, map_location="cpu", weights_only=True))
     cfg = ck["config"]
     version = _validate_checkpoint(ck)
     if cfg["ego_dir"] != True:
@@ -402,13 +420,13 @@ def direction_world(idx, face):
 
 
 def _act_v12(net, feat, weights, face, *, macro, greedy, temperature, btn_temperature, btn_floor, guard_gate,
-             far_a_floor, frame, side, ego_dir, return_hold_logits, return_heads):
+             far_a_floor, frame, side, ego_dir, return_hold_logits, return_heads, i_pre=None):
     """Autoregressive v12 sampling: intent -> direction | intent -> buttons | intent, direction -> hold |
     direction, buttons. The temperatures, gates and greedy rules are those of the v8 path, applied to the
     conditional distributions. `return_heads`: also the raw (d, b, i, hold) logits at the sampled prefix, which
     are what `log_prob` / PPO score (the same numbers `net.ar_heads` gives for this action)."""
-    from .model_v12 import NUM_INTENTS_V12 as NI
-    i_raw = net.intent(feat)
+    from .model_v12 import NUM_INTENTS_V12 as NI, button_logits
+    i_raw = net.intent(feat) if i_pre is None else i_pre
     i = i_raw - torch.as_tensor(weights, dtype=i_raw.dtype, device=i_raw.device).log()
     if not macro:
         intent_val = 0
@@ -418,14 +436,14 @@ def _act_v12(net, feat, weights, face, *, macro, greedy, temperature, btn_temper
         c_idx = int(i_valid.argmax(-1).item()) if greedy else int(torch.multinomial(i_valid.softmax(-1), 1).item())
         intent_val = V12_INTENT_INDICES[c_idx]
     io = F.one_hot(torch.tensor([intent_val], device=feat.device), NI).to(feat.dtype)
-    d = net.direction(torch.cat((feat, io), -1))
+    d = net.direction(feat)
     if intent_val == 0:
         if greedy:
             ego_d = int(d.argmax(-1).item())
         else:
             ego_d = int(torch.multinomial((d / temperature if temperature != 1. else d).softmax(-1), 1).item())
         do = F.one_hot(torch.tensor([ego_d], device=feat.device), 9).to(feat.dtype)
-        b = net.buttons(torch.cat((feat, io, do), -1))
+        b = button_logits(net, feat, io, do)
         if greedy:
             bits = (b[0] >= 0).tolist()
         else:
@@ -442,7 +460,7 @@ def _act_v12(net, feat, weights, face, *, macro, greedy, temperature, btn_temper
     else:
         ego_d = 0
         do = F.one_hot(torch.tensor([0], device=feat.device), 9).to(feat.dtype)
-        b = net.buttons(torch.cat((feat, io, do), -1))
+        b = button_logits(net, feat, io, do)
         if intent_val in SKILL_INTENTS_V12:
             trig_logits = b[0, 1:3] if (greedy or btn_temperature == 1.) else (b[0, 1:3] / btn_temperature)
             trig = int(trig_logits.argmax().item()) if greedy else int(torch.multinomial(trig_logits.softmax(0), 1).item())
@@ -471,6 +489,8 @@ def act(heads, weights, face, *, macro=True, greedy=False, temperature=1., btn_t
             btn_temperature=btn_temperature, btn_floor=btn_floor, guard_gate=guard_gate, far_a_floor=far_a_floor,
             frame=frame, side=side, ego_dir=ego_dir, return_hold_logits=return_hold_logits,
             return_heads=return_heads,
+            # the intent logits actor_heads already computed (ARHeads.i) are not computed again
+            i_pre=getattr(heads, "i", None) if getattr(heads, "x", None) is policy_feat else None,
         )
     is_v8 = bool(v8_mode or (net is not None and net.feature_version >= 8))
     if is_v8:

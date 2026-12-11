@@ -33,7 +33,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from soku_ai import protocol as w  # noqa: E402
-from soku_ai.env import HeadlessBattleEnv  # noqa: E402
+from soku_ai.env import HeadlessBattleEnv, side_ext  # noqa: E402
 from soku_ai.policy import (  # noqa: E402
     InferenceSpec, checkpoint_character, checkpoint_delay, checkpoint_input_delay, make_predictor,
     opponent_temperature, read_inference_checkpoint,
@@ -54,7 +54,8 @@ def _v12_env(ck, prefix):
 
 def _decide(predict, view, side, h, info, env):
     if getattr(predict, "feature_version", 0) >= 12:
-        return predict(view, side, h, ext=info.get("ext"),
+        # The packet that goes with this side's delayed view (soku_ai.env.side_ext), not the newest one.
+        return predict(view, side, h, ext=side_ext(info, side),
                        pending=env.pending_keys(side) if getattr(predict, "input_delay", 0) else None)
     return predict(view, side, h)
 
@@ -134,7 +135,7 @@ def play_script(ck, char, script, opp, worker, temperature, deck=None, opp_deck=
         frames.append(info["critic"])
         h = oh = None
         while True:
-            ext = info.get("ext")                                # None unless the game runs with --script-ext
+            ext = info.get("ext_now")                            # the newest packet (None without packets)
             if ext_out is not None:
                 ext_out.append(ext)
             act, h = _decide(predict, views[0], 0, h, info, env)
@@ -148,7 +149,7 @@ def play_script(ck, char, script, opp, worker, temperature, deck=None, opp_deck=
             if term or trunc:
                 break
         if ext_out is not None:
-            ext_out.append(info.get("ext"))
+            ext_out.append(info.get("ext_now"))
     if report is not None:
         report.update(script=str(script_predict.ai.script.name), script_errors=len(script_predict.errors),
                       script_finished=bool(script_predict.ai.finished))

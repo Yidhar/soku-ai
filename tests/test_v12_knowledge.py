@@ -23,6 +23,7 @@ from soku_ai.game_knowledge import (
 )
 from soku_ai.model import FrameTracker, SokuActorCritic, checkpoint_v12, features, net_from_checkpoint
 from soku_ai.model_v12 import (
+    NUM_TAIL_V12,
     NUM_NUMERIC_V12,
     OBJ_DIM_V12,
     activation_table,
@@ -202,23 +203,26 @@ def test_object_token_dims_on_a_frame():
     tr.update(f, 0)
     s = features(f, 0, "cpu", 12, tracker=tr, ext=ext)
     o = s[4][0]
-    assert o.shape == (3, OBJ_DIM_V12) == (3, 34)
+    assert o.shape == (3, OBJ_DIM_V12) == (3, 54)
     assert o[0, 20] == 1 and o[1, 20] == 1 and o[2, 20] == 0           # ext-present flag
     assert o[0, 27] == 1                                               # resolved pose
     assert o[1, 24] == pytest.approx(activation_table().global_p_hit) and o[1, 27] == 0
     assert not o[2, 18:].any()                                         # unmatched: all ext dims zero
     assert o[0, 31] == 1 and o[0, 32] == 0 and o[0, 33] == pytest.approx(0.2)   # 18|800: immediate, live sequence
-    assert not o[1:, 31:].any()                                        # unknown kind / unmatched: no rule
+    assert not o[1:, 31:34].any()                                      # unknown kind / unmatched: no rule
+    assert o[1, 48] == 1 and o[1, 48:54].sum() == 1                    # matched, no rule: kind "none"
+    assert not o[2, 34:].any()                                         # unmatched: no geometry, no kind
     # numeric tail: A me, A opp, B me, B opp
-    tail = s[0][0, -KN_NUMERIC_DIM:]
-    assert s[0].shape[1] == NUM_NUMERIC_V12 + KN_NUMERIC_DIM
+    tail = s[0][0, -(KN_NUMERIC_DIM + NUM_TAIL_V12):-NUM_TAIL_V12]
+    assert s[0].shape[1] == NUM_NUMERIC_V12 + KN_NUMERIC_DIM + NUM_TAIL_V12
+    assert o[0, 48 + 1] == 1 and o[0, 48:54].sum() == 1               # trigger kind 0.2 = "nothing", one-hot
     assert torch.equal(tail[:NA], torch.from_numpy(kn.action_rows([18], [300])[0]))
     b_me = tail[2 * NA:2 * NA + KB_PER_FIGHTER]
     assert b_me[0] == 1 and b_me[1] == 1 and b_me[4] == pytest.approx(4 / 60)   # pose 0, sub 2: 4 frames to go
     # without the extension packet: the object dims are zero, A and my B are not
     s2 = features(f, 0, "cpu", 12, tracker=tr, ext=None)
-    assert not s2[4][0, :, 18:].any() and torch.equal(s2[0][0, -KN_NUMERIC_DIM:-KB_PER_FIGHTER],
-                                                      s[0][0, -KN_NUMERIC_DIM:-KB_PER_FIGHTER])
+    k0, k1 = -(KN_NUMERIC_DIM + NUM_TAIL_V12), -(KB_PER_FIGHTER + NUM_TAIL_V12)
+    assert not s2[4][0, :, 18:].any() and torch.equal(s2[0][0, k0:k1], s[0][0, k0:k1])
 
 
 def test_merged_live_matching_equals_matching_then_rows():
@@ -516,11 +520,17 @@ def test_trigger_dims_on_a_frame_through_the_live_features():
 
 def test_new_v12_nets_take_the_trigger_dims_through_zero_weights():
     torch.manual_seed(0)
-    net = SokuActorCritic(D, 12, v12=dict(LEGACY, obj_dim=34, knowledge=KNOWLEDGE_VERSION)).eval()
+    net = SokuActorCritic(D, 12, v12=dict(LEGACY, obj_dim=34, knowledge=KNOWLEDGE_VERSION, rev=2)).eval()
     for enc in (net.actor, net.critic):
-        assert not enc.obj[0].weight[:, 45:].any() and not enc.tok_ext[0].weight[:, 45:].any()
-        assert enc.obj[0].weight[:, 44].abs().sum() > 0                   # the knowledge dims are not zeroed
-        assert enc.o_in_dim == 48
+        # token dims >= 20 enter after the 18 v8 dims and the 8-dim object-action embedding (rev 2)
+        assert not enc.obj[0].weight[:, 37:].any() and not enc.tok_ext[0].weight[:, 37:].any()
+        assert enc.obj[0].weight[:, 36].abs().sum() > 0                   # the knowledge dims are not zeroed
+        assert enc.o_in_dim == 40
+    # rev 3: the trigger dims, the geometry dims and the trigger-kind one-hot (token 33 is not read) enter at zero
+    net = SokuActorCritic(D, 12, v12=dict(LEGACY, obj_dim=OBJ_DIM_V12, knowledge=KNOWLEDGE_VERSION)).eval()
+    for enc in (net.actor, net.critic):
+        assert enc.rev == 3 and enc.o_in_dim == 18 + 8 + 13 + 14 + 6 and 33 not in enc.rest_cols.tolist()
+        assert not enc.obj[0].weight[:, 37:].any() and enc.obj[0].weight[:, 36].abs().sum() > 0
 
 
 @needs_data
@@ -565,9 +575,9 @@ def test_trigger_dims_cost_on_the_densest_real_frames():
 
 def _legacy_ck(seed=0, opp_pred=0):
     torch.manual_seed(seed)
-    net = SokuActorCritic(D, 12, opp_pred, v12=dict(LEGACY))
+    net = SokuActorCritic(D, 12, opp_pred, v12=dict(LEGACY, rev=2))
     cfg = dict(wire_version=w.VERSION, feature_version=12, d=D, delay=0, delay_min=0, input_delay=0,
-               intent_loss_weights=[1.0] + [16.0] * 8, v12=dict(LEGACY))
+               intent_loss_weights=[1.0] + [16.0] * 8, v12=dict(LEGACY, rev=2))
     return dict(config=cfg, model_state_dict=net.state_dict())
 
 
@@ -577,7 +587,7 @@ def test_legacy_v12_config_keeps_24_wide_tokens_and_no_knowledge():
     assert v12["obj_dim"] == 24 and v12["knowledge"] is None
     net = net_from_checkpoint(ck)
     net.load_state_dict(ck["model_state_dict"])
-    assert net.actor.obj_dim == 24 and net.actor.kb_dim == 0 and net.actor.o_in_dim == 38
+    assert net.actor.obj_dim == 24 and net.actor.kb_dim == 0 and net.actor.o_in_dim == 30
 
 
 def _run(net, frames_ext, side=0):
@@ -595,7 +605,7 @@ def _run(net, frames_ext, side=0):
 
 def test_upgrade_v12_knowledge_keeps_outputs_and_zero_inits_new_columns():
     ck = _legacy_ck(5)
-    up = upgrade_v12_knowledge(ck)
+    up = upgrade_v12_knowledge(ck, rev3=False)
     assert up["config"]["v12"]["obj_dim"] == 34 and up["config"]["v12"]["knowledge"] == KNOWLEDGE_VERSION
     assert up["config"]["upgraded_v12_inputs_from"] == dict(obj_dim=24, knowledge=None)
     sd0, sd1 = ck["model_state_dict"], up["model_state_dict"]
@@ -604,7 +614,7 @@ def test_upgrade_v12_knowledge_keeps_outputs_and_zero_inits_new_columns():
                              ("q_ext.0.weight", KN_NUMERIC_DIM)):
             a, b = sd0[f"{enc}.{layer}"], sd1[f"{enc}.{layer}"]
             assert b.shape[1] == a.shape[1] + n_new and torch.equal(b[:, :a.shape[1]], a) and not b[:, a.shape[1]:].any()
-    assert upgrade_v12_knowledge(up) is up                             # idempotent
+    assert upgrade_v12_knowledge(up, rev3=False) is up                 # idempotent
     rng = random.Random(4)
     kn = knowledge()
     frames_ext = []
@@ -629,6 +639,25 @@ def test_upgrade_v12_knowledge_keeps_outputs_and_zero_inits_new_columns():
         nets.append(n)
     a, b = _run(nets[0], frames_ext), _run(nets[1], frames_ext)
     assert float((a - b).abs().max()) < 1e-6
+    # rev 3 conversion: the only intended change is what the enemy max-pool reads (v8 collision == 0 -> the rev 3
+    # live column); with the max-pool block of ext_out zeroed in the source, rev 2 and rev 3 agree (the ordinal
+    # trigger kind folded into the one-hot, zero weights for the geometry dims, the tail and the threat attention)
+    from soku_ai.model_v12 import upgrade_v12_rev3
+    sd = {k: v.clone() for k, v in up["model_state_dict"].items()}
+    for enc in ("actor", "critic"):
+        wo = sd[f"{enc}.ext_out.0.weight"]
+        de = wo.shape[0]
+        wo[:, 2 * de:3 * de] = 0.0
+        sd[f"{enc}.obj.0.weight"][:, 39].normal_()                     # a live ordinal trigger-kind weight
+        sd[f"{enc}.tok_ext.0.weight"][:, 39].normal_()
+    src = {**up, "model_state_dict": sd}
+    r3 = upgrade_v12_rev3(src)
+    assert r3["config"]["v12"]["rev"] == 3 and r3["config"]["v12"]["obj_dim"] == OBJ_DIM_V12
+    n2, n3 = net_from_checkpoint(src).eval(), net_from_checkpoint(r3).eval()
+    n2.load_state_dict(src["model_state_dict"])
+    n3.load_state_dict(r3["model_state_dict"])
+    assert n3.actor.rev == 3 and n2.actor.rev == 2
+    assert float((_run(n2, frames_ext) - _run(n3, frames_ext)).abs().max()) < 1e-5
     # the new columns are live: a nonzero weight there changes the output
     with torch.no_grad():
         nets[1].actor.query[0].weight[:, -KN_NUMERIC_DIM:].normal_()
@@ -649,7 +678,7 @@ def test_upgrade_real_v12_checkpoints_on_frames_with_extension_packets(name):
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         dst = Path(tmp) / "up.pt"
-        torch.save(upgrade_v12_knowledge(torch.load(src, map_location="cpu", weights_only=True)), dst)
+        torch.save(upgrade_v12_knowledge(torch.load(src, map_location="cpu", weights_only=True), rev3=False), dst)
         rep = U.compare(src, dst, 600, n_matches=3)
     assert rep["frames"] == 600 and rep["ext_frames"] > 500
     for k in ("intent", "direction", "buttons", "hold", "value"):

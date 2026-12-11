@@ -87,17 +87,76 @@ NUM_NUMERIC_V12 = NUM_BASE_V12 + HABIT12_DIM + EXT_DIM   # 255 (+ 15 * input_del
 H12_START = NUM_BASE_V12
 EXT_START = NUM_BASE_V12 + HABIT12_DIM
 PENDING_START = NUM_NUMERIC_V12
-OBJ_DIM_V12 = 34                # object token width of new checkpoints (and of the features)
+OBJ_DIM_V12 = 54                # object token width of new checkpoints (and of the features); rev 2: 34
+OBJ_DIM_V12_REV2 = 34           # widest token a rev 2 encoder reads
 OBJ_DIM_V12_LEGACY = 24         # checkpoints whose config has no v12.obj_dim
 OBJ_EXT_DIM = 6                 # ext-derived dims of `ext_object_features`
 OBJ_ACT_DIM = 3                 # activation dims of `object_activation`            -> token dims [24, 27)
 OBJ_KN_START = 27               # game-knowledge dims (game_knowledge.OBJ_KN_NAMES)  -> token dims [27, 31)
 OBJ_TRIG_START = 31             # per-object trigger dims (object_triggers.TRIGGER_NAMES) -> token dims [31, 34)
-OBJ_HASH = 4096
+OBJ_GEO_START = 34              # rev 3: true attack-box geometry / velocity / threat dims -> token dims [34, 48)
+OBJ_GEO_DIM = 14
+OBJ_GEO_NAMES = ("boxed", "box_dx", "box_dy", "box_w", "box_h", "edge_dist", "vx_true", "closing_true",
+                 "eta_true", "live_threat", "contact_live", "rotated", "limit_known", "contacts_left")
+GEO_LIVE = OBJ_GEO_START + OBJ_GEO_NAMES.index("live_threat")          # 43: rev 3 threat column
+OBJ_KIND_START = 48             # rev 3: trigger_kind (token 33, an ordinal float) as a one-hot -> token dims [48, 54)
+OBJ_KIND_DIM = 6                # none / nothing / timer / owner / opponent / collision (object_triggers.TRIGGER_KIND)
+OBJ_KIND_COL = 33               # the ordinal trigger_kind column; rev 3 encoders do not read it
+BODY_DY = 60.0                  # point of the fighter the box distance / closing speed are measured from (px above y)
+# Structure revision of v12 checkpoints (config["v12"]["rev"]; missing = 1). Rev 2 (2026-12-11): padding row 0
+# for the action / card / object-action embeddings (action ids enter as id + 1, 0 = unknown opponent), a dense
+# object-action table instead of the hashed action / image tables (token dim 19 is reserved, always 0), the enemy
+# max-pool over live threats only with a learned empty value, direction without the intent columns and a
+# 2-layer button MLP next to the linear button head. Older checkpoints are converted by `upgrade_v12_rev2`.
+# Rev 3 (2026-12-11): object tokens 54 wide (true attack-box geometry from the extension packet: union of all
+# attack boxes incl. rotated ones, the bullet's own facing for its velocity, multi-hit-aware threat flag, contacts
+# left; [34, 48); trigger_kind as a one-hot [48, 54), the ordinal column 33 is no longer read),
+# a numeric tail after the game knowledge (enemy threat summary + weather mechanics, NUM_TAIL_V12 dims), a
+# dedicated threat attention over enemy threat tokens only (learned empty value) and the max-pool over the rev 3
+# threat column. Rev 2 checkpoints still load as rev 2 (they read the first 34 token dims and no tail);
+# `upgrade_v12_rev3` converts them (new inputs at zero weight).
+V12_REV = 3
+V12_REVS = (2, 3)
+OBJ_ACT_INDEX_FILE = "obj_action_index_v1.json"
+
+
+def _load_obj_action_index():
+    import json
+    from pathlib import Path
+    pairs = json.loads((Path(__file__).with_name(OBJ_ACT_INDEX_FILE)).read_text(encoding="utf8"))["pairs"]
+    keys = np.array([(int(c) << 16) | int(a) for c, a in pairs], dtype=np.int64)
+    order = np.argsort(keys)
+    return keys[order], (order + 1).astype(np.int64)
+
+
+OBJ_ACT_KEYS, OBJ_ACT_IDS = _load_obj_action_index()
+OBJ_ACT_VOCAB = len(OBJ_ACT_KEYS) + 1           # 890: row 0 = padding (no ext / unmatched / not in the .pat)
+
+
+def obj_action_ids(owner_char, action):
+    """Dense object-action index (1..889) of (character, action) pairs from the game's .pat files; 0 when the pair
+    is not an object action of that character (or the inputs are not matched objects). numpy int64 arrays."""
+    key = (np.asarray(owner_char, dtype=np.int64) << 16) | (np.asarray(action, dtype=np.int64) & 0xFFFF)
+    i = np.minimum(np.searchsorted(OBJ_ACT_KEYS, key), len(OBJ_ACT_KEYS) - 1)
+    return np.where(OBJ_ACT_KEYS[i] == key, OBJ_ACT_IDS[i], 0)
+
+
+def obj_action_id(owner_char, action):
+    return int(obj_action_ids(np.array([owner_char]), np.array([action]))[0])
 
 
 def num_numeric_v12(input_delay=0):
     return NUM_NUMERIC_V12 + PENDING_SLOT_DIM * int(input_delay)
+
+
+# Rev 3 numeric tail (after the KN_NUMERIC_DIM game-knowledge dims): enemy threat summary, then weather mechanics.
+THREAT_SLOTS = 2
+THREAT_SLOT_NAMES = ("present", "dx", "dy", "edge", "urgency", "closing", "grazeable", "low", "mid", "high")
+THREAT_SECTOR_NAMES = ("front_near", "behind_near", "above", "far_front", "graze_near", "solid_near",
+                       "max_urgency", "live_total")
+THREAT_SUM_DIM = THREAT_SLOTS * len(THREAT_SLOT_NAMES) + len(THREAT_SECTOR_NAMES)     # 28
+from .weather_table import WEATHER_DIM  # noqa: E402
+NUM_TAIL_V12 = THREAT_SUM_DIM + WEATHER_DIM                                           # 55
 
 
 # ------------------------------------------------------------------------------------------------
@@ -242,18 +301,13 @@ def ext_block(frame, side, ext, opp_known):
     return [0.0] + me + [v * opp_known for v in op]
 
 
-def obj_hash(kind, character, value):
-    mul = 1009 if kind == 0 else 2003
-    return 1 + (int(character) * mul + int(value)) % (OBJ_HASH - 1)
-
-
 def ext_object_features(eo, owner_char):
     """6 dims of an ExtObject matched to a frame object (zeros: not matched / no extension packet)."""
     if eo is None:
         return [0.0] * 6
     return [
-        float(obj_hash(0, owner_char, eo.action)),
-        float(obj_hash(1, owner_char, eo.image & 0xFFFF)),
+        float(obj_action_id(owner_char, eo.action)),
+        0.0,                                                    # reserved (rev 1: hashed image id)
         1.0,
         _c(eo.frame / 60.0, 0.0, 2.0),
         _c(eo.n_attack / 5.0, 0.0, 1.0),
@@ -358,16 +412,58 @@ def object_activation(matched, owner_char, action, frame, n_attack, table=None):
 
 # Raw per-object values every ext-derived token dim is computed from (`object_token_ext`); the cache sidecar
 # stores exactly these (uint32), so the live and the cache path run the same vectorized code on the same ints.
-OBJ_RAW_COLS = ("matched", "owner_char", "action", "image", "frame", "n_attack", "n_hurt", "fflags", "aflags")
-NO_OBJ_RAW = (0,) * len(OBJ_RAW_COLS)
-OBJ_TOKEN_EXT_DIM = OBJ_DIM_V12 - 18      # 16: token dims [18, 34)
+# Rev 3 adds OBJ_GEO_RAW_COLS (signed ints; the sidecar keeps them in `obj_geo`): the union of all attack boxes
+# (rotated ones by their four corners) in the game's box coordinates (x right, y DOWN: world y = -box y), whether
+# a rotated box is part of it, the object's own facing (ExtObject.direction: its x speed is in that frame) and,
+# when the extension packet carries them (protocol.EXT_OBJ_V2 packets), the object's collision state
+# (ExtObject.collision_type: 0 none, 1 hit, 2 blocked, 6 grazed, 8 clash, ...) and the contacts it may still make
+# (collision_limit) - both -1 for older packets.
+OBJ_BASE_RAW_COLS = ("matched", "owner_char", "action", "image", "frame", "n_attack", "n_hurt", "fflags", "aflags")
+OBJ_GEO_RAW_COLS = ("box_l", "box_t", "box_r", "box_b", "has_rot", "direction", "coll", "hits")
+OBJ_RAW_COLS = OBJ_BASE_RAW_COLS + OBJ_GEO_RAW_COLS
+NO_GEO_RAW = (0, 0, 0, 0, 0, 0, -1, -1)
+NO_OBJ_RAW = (0,) * len(OBJ_BASE_RAW_COLS) + NO_GEO_RAW
+OBJ_TOKEN_EXT_DIM = OBJ_GEO_START - 18      # 16: token dims [18, 34) (`object_token_ext`)
+def ext_geo_raw(eo, v2=False):
+    """OBJ_GEO_RAW_COLS of one matched ExtObject (`v2`: the packet carries collision_type / collision_limit)."""
+    coll = int(eo.collision_type) if v2 else -1
+    lim = int(eo.collision_limit) if v2 else -1
+    na = min(int(eo.n_attack), 5)
+    xs, ys = [], []
+    k = 0
+    rot = 0
+    rb = eo.attack_rot_box
+    for i in range(min(na, len(eo.attack))):
+        left, top, right, bottom = eo.attack[i]
+        if eo.attack_rot >> i & 1 and k < len(rb):
+            p1x, p1y, p2x, p2y = rb[k]
+            k += 1
+            rot = 1
+            xs += (left, left + p1x, left + p1x + p2x, left + p2x)
+            ys += (top, top + p1y, top + p1y + p2y, top + p2y)
+        else:
+            xs += (left, right)
+            ys += (top, bottom)
+    if not xs:
+        return (0, 0, 0, 0, 0, int(eo.direction), coll, lim)
+    return (int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)), rot, int(eo.direction), coll, lim)
 
 
-def object_raw_rows(objects, matched, chars, skip=None):
+def _raw_row(char, eo, v2=False):
+    return (1, char, eo.action, eo.image & 0xFFFF, eo.frame, eo.n_attack, eo.n_hurt, eo.frame_flags,
+            eo.attack_flags) + ext_geo_raw(eo, v2)
+
+
+def ext_v2(ext):
+    """Does the extension packet carry the objects' collision state (protocol.EXT_OBJ_V2)?"""
+    from .protocol import EXT_OBJ_V2
+    return ext is not None and bool(ext.flags & EXT_OBJ_V2)
+
+
+def object_raw_rows(objects, matched, chars, skip=None, v2=False):
     """OBJ_RAW_COLS rows of `objects` (protocol.Object) with their matched ExtObjects (None: no match);
-    objects for which `skip(o)` is true are left out."""
-    return [(1, chars[o.owner], eo.action, eo.image & 0xFFFF, eo.frame, eo.n_attack, eo.n_hurt, eo.frame_flags,
-             eo.attack_flags) if eo is not None else NO_OBJ_RAW
+    objects for which `skip(o)` is true are left out. `v2`: the packet is an EXT_OBJ_V2 one (`ext_v2`)."""
+    return [_raw_row(chars[o.owner], eo, v2) if eo is not None else NO_OBJ_RAW
             for o, eo in zip(objects, matched) if skip is None or not skip(o)]
 
 
@@ -378,6 +474,7 @@ def match_ext_raw(objects, ext, chars):
     ptr = [0, 0]
     out = []
     append = out.append
+    v2 = ext_v2(ext)
     for o in objects:
         s = int(o.owner)
         eo = None
@@ -392,14 +489,13 @@ def match_ext_raw(objects, ext, chars):
                     break
         if o.w == 0 and o.h == 0 and (abs(o.x) > 3000.0 or abs(o.y) > 3000.0):     # M.is_sentinel_object
             continue
-        append(NO_OBJ_RAW if eo is None else (1, chars[s], eo.action, eo.image & 0xFFFF, eo.frame, eo.n_attack,
-                                               eo.n_hurt, eo.frame_flags, eo.attack_flags))
+        append(NO_OBJ_RAW if eo is None else _raw_row(chars[s], eo, v2))
     return out
 
 
 def object_token_ext(raw, table=None, ctx=None):
     """float32 [E, 16]: token dims [18, 34) of E objects from their OBJ_RAW_COLS rows, vectorized:
-      [18, 24) `ext_object_features` (hashed action / image ids, ext flag, frame, attack / hurt box counts)
+      [18, 24) `ext_object_features` (dense object-action id, reserved 0, ext flag, frame, attack / hurt box counts)
       [24, 27) `object_activation` (p_hit, dormant, eta)
       [27, 31) game_knowledge.GameKnowledge.objects (resolved, until_attack, attack_ahead, waiting)
       [31, 34) object_triggers.TriggerRules.evaluate_ctx (armed, trigger_eta, trigger_kind); needs `ctx`
@@ -420,8 +516,8 @@ def object_token_ext(raw, table=None, ctx=None):
         return out
     ch, act, img, fr, na, nh = r[:, 1], r[:, 2], r[:, 3], r[:, 4], r[:, 5], r[:, 6]
     ext6 = np.stack((
-        1 + (ch * 1009 + act) % (OBJ_HASH - 1),
-        1 + (ch * 2003 + img) % (OBJ_HASH - 1),
+        obj_action_ids(ch, act),
+        np.zeros(E),
         np.ones(E),
         np.clip(fr / 60.0, 0.0, 2.0),
         np.clip(na / 5.0, 0.0, 1.0),
@@ -438,14 +534,15 @@ def object_token_ext(raw, table=None, ctx=None):
     return out
 
 
-def live_object_tokens(frame, ext, triggers=True):
+def live_object_tokens(frame, ext, triggers=True, return_raw=False):
     """float32 [E, 16]: token dims [18, 34) of the frame's (non-sentinel) objects with the extension packet `ext`
     (not None): match, raw rows, then `object_token_ext` with the trigger context of this frame (triggers=False:
-    without it, the trigger dims stay zero; for measuring their cost)."""
+    without it, the trigger dims stay zero; for measuring their cost). return_raw: (tokens, raw rows)."""
     chars = (frame.players[0].character, frame.players[1].character)
     raw = match_ext_raw(frame.objects, ext, chars)
     if not triggers or not raw:
-        return object_token_ext(raw)
+        tok = object_token_ext(raw)
+        return (tok, raw) if return_raw else tok
 
     def ctx(r, need_pos):
         # called only when a rule needs the fighters: the owner side of each object from its owner's character
@@ -461,7 +558,208 @@ def live_object_tokens(frame, ext, triggers=True):
         io = (r[:, 1] == chars[1]).astype(np.int64)
         return F, Fxy, io, 1 - io, None
 
-    return object_token_ext(raw, ctx=ctx)
+    tok = object_token_ext(raw, ctx=ctx)
+    return (tok, raw) if return_raw else tok
+
+
+def live_geo_tokens(frame, side, raw):
+    """float32 [E, OBJ_GEO_DIM]: `object_token_geo` of the frame's non-sentinel objects (raw rows of
+    `match_ext_raw`, or None: no extension packet -> zeros) as `side` sees them."""
+    objs = [o for o in frame.objects if not M.is_sentinel_object(o)]
+    E = len(objs)
+    if raw is None or E == 0:
+        return np.zeros((E, OBJ_GEO_DIM), dtype=np.float32)
+    me = frame.players[side]
+    oxyv = np.array([(o.x, o.y, o.vx, o.vy) for o in objs], dtype=np.float64).reshape(E, 4)
+    own = np.array([o.owner == side for o in objs], dtype=np.bool_)
+    coll = np.array([o.collision for o in objs], dtype=np.int64)
+    mev = np.broadcast_to(np.array([me.x, me.y, me.vx, me.vy], dtype=np.float64), (E, 4))
+    ego = np.full(E, 1.0 if me.face >= 0 else -1.0)
+    return object_token_geo(raw, oxyv, own, coll, mev, ego)
+
+
+def object_token_geo(raw, oxyv, own, coll, me, ego):
+    """float32 [E, OBJ_GEO_DIM]: token dims [34, 48) (rev 3) of E objects, vectorized (one implementation for the
+    live and the cache path). Inputs per object: its OBJ_RAW_COLS row, the frame object's (x, y, vx, vy), whether
+    it is the viewer's own, the frame object's collision state, the viewer's (x, y, vx, vy) and facing (+1 / -1).
+      boxed         a matched object with at least one attack box
+      box_dx/dy     centre of the union of its attack boxes (rotated boxes by their corners) relative to the
+                    viewer, ego frame (dx / 1280, dy / 1000; world y = -box y)
+      box_w/h       size of that union / 128
+      edge_dist     distance from the viewer's body point (x, y + BODY_DY) to the union box / 1280 (0 inside)
+      vx_true       the object's x speed in the viewer's ego frame from its own facing (ExtObject.direction) / 32
+      closing_true  speed at which the box centre approaches the body point / 32
+      eta_true      enemy live threat approaching: 1 - min(frames to reach the box edge, 30) / 30 (1 inside)
+      live_threat   enemy object with attack boxes that can still hit: with collision state in the packet,
+                    contacts left > 0 or no contact yet (collision_type 0); without it, any attack box (a multi-hit
+                    bullet stays live after HIT / BLOCKED / GRAZED, unlike v8's collision == 0 rule)
+      contact_live  live_threat after a contact (packet collision_type != 0; without it the frame's collision)
+      rotated       a rotated box is part of the union
+      limit_known   the packet carries the collision state
+      contacts_left collision_limit clipped to 0..8, / 8 (0 when not known)
+    Unmatched objects (no extension packet / no matching extension object) are zero."""
+    nb = len(OBJ_BASE_RAW_COLS)
+    r = np.asarray(raw, dtype=np.int64).reshape(-1, len(OBJ_RAW_COLS))
+    E = r.shape[0]
+    out = np.zeros((E, OBJ_GEO_DIM), dtype=np.float32)
+    if E == 0:
+        return out
+    m = r[:, 0] != 0
+    if not m.any():
+        return out
+    oxyv = np.asarray(oxyv, dtype=np.float64).reshape(E, 4)
+    me = np.asarray(me, dtype=np.float64).reshape(E, 4)
+    ego = np.asarray(ego, dtype=np.float64).reshape(E)
+    own = np.asarray(own, dtype=np.bool_).reshape(E)
+    coll = np.asarray(coll, dtype=np.int64).reshape(E)
+    na = r[:, 5]
+    bl, bt, br, bb = (r[:, nb + k].astype(np.float64) for k in range(4))
+    rot, direction, pcoll, lim = r[:, nb + 4], r[:, nb + 5], r[:, nb + 6], r[:, nb + 7]
+    known = m & (pcoll >= 0)
+    boxed = m & (na > 0)
+    cx = 0.5 * (bl + br)
+    cy = -0.5 * (bt + bb)                       # world y
+    w = np.abs(br - bl)
+    h = np.abs(bb - bt)
+    dx = (cx - me[:, 0]) * ego
+    dy = cy - me[:, 1]
+    by = me[:, 1] + BODY_DY
+    ex = np.maximum(np.maximum(bl - me[:, 0], me[:, 0] - br), 0.0)
+    ey = np.maximum(np.maximum(-bb - by, by - (-bt)), 0.0)      # box world y range [-bb, -bt]
+    edge = np.hypot(ex, ey)
+    has_dir = m & (direction != 0)
+    vx_ego = np.where(has_dir, oxyv[:, 2] * np.sign(direction) * ego, 0.0)
+    rvx = vx_ego - me[:, 2]
+    rvy = oxyv[:, 3] - me[:, 3]
+    ddx = dx
+    ddy = cy - by
+    dist = np.maximum(np.hypot(ddx, ddy), 1.0)
+    closing = np.where(boxed & has_dir, -(ddx * rvx + ddy * rvy) / dist, 0.0)
+    live = boxed & ~own & (~known | (lim > 0) | (pcoll == 0))
+    contact = np.where(known, pcoll != 0, coll != 0)
+    inside = edge <= 0.0
+    eta_f = np.where(closing > 1.0, edge / np.maximum(closing, 1.0), np.inf)
+    eta = np.where(live & inside, 1.0, np.where(live & (closing > 1.0), 1.0 - np.minimum(eta_f, 30.0) / 30.0, 0.0))
+    out[:, 0] = boxed
+    out[:, 1] = np.where(boxed, np.clip(dx / 1280.0, -2.0, 2.0), 0.0)
+    out[:, 2] = np.where(boxed, np.clip(dy / 1000.0, -2.0, 2.0), 0.0)
+    out[:, 3] = np.where(boxed, np.clip(w / 128.0, 0.0, 8.0), 0.0)
+    out[:, 4] = np.where(boxed, np.clip(h / 128.0, 0.0, 8.0), 0.0)
+    out[:, 5] = np.where(boxed, np.clip(edge / 1280.0, 0.0, 3.0), 0.0)
+    out[:, 6] = np.clip(vx_ego / 32.0, -3.0, 3.0)
+    out[:, 7] = np.clip(closing / 32.0, -2.0, 2.0)
+    out[:, 8] = eta
+    out[:, 9] = live
+    out[:, 10] = live & contact
+    out[:, 11] = boxed & (rot != 0)
+    out[:, 12] = known
+    out[:, 13] = np.where(known, np.clip(lim, 0, 8) / 8.0, 0.0)
+    return out
+
+
+def object_kind_onehot(otok):
+    """float32 [E, OBJ_KIND_DIM]: token 33 (trigger_kind in steps of 0.2) of matched objects as a one-hot over
+    object_triggers.TRIGGER_KIND (none, nothing, timer, owner, opponent, collision); unmatched objects are zero.
+    `otok`: token dims [18, 34) (`object_token_ext`)."""
+    t = np.asarray(otok, dtype=np.float32).reshape(-1, OBJ_TOKEN_EXT_DIM)
+    out = np.zeros((t.shape[0], OBJ_KIND_DIM), dtype=np.float32)
+    m = t[:, 20 - 18] > 0.5
+    k = np.clip(np.rint(t[:, OBJ_KIND_COL - 18].astype(np.float64) * 5.0).astype(np.int64), 0, OBJ_KIND_DIM - 1)
+    out[np.nonzero(m)[0], k[m]] = 1.0
+    return out
+
+
+def threat_summary(tok, bidx, N):
+    """float32 [N, THREAT_SUM_DIM]: the numeric threat summary of N rows from their full object tokens `tok`
+    [E, 54] (row of each object in `bidx`), vectorized (live and cache path share it). Threats are enemy objects
+    that are live (token 43) or about to become dangerous (matched, no attack box yet, dormant with an activation
+    countdown or an armed trigger). Two most urgent threats (urgency: eta_true for live ones, 0.5 * (1 -
+    min(frames to activation, 30) / 30) for coming ones, ties: nearer first), each: present, dx, dy (box centre for
+    live, anchor for coming threats, ego frame, / 1280 / 1000), edge distance / 1280, urgency, closing speed / 32,
+    grazeable, height class relative to the viewer's feet (low: box top < 50 px, high: box bottom > 110 px, mid);
+    then sectors over live threats (counts / 4, capped at 1): front near (edge < 300 px, ahead), behind near,
+    above (dy > 150 px within 300 px horizontally), far front, grazeable near, non-grazeable near; the maximum
+    urgency and the number of live threats / 8."""
+    tok = np.asarray(tok, dtype=np.float32)
+    bidx = np.asarray(bidx, dtype=np.int64).reshape(-1)
+    out = np.zeros((N, THREAT_SUM_DIM), dtype=np.float32)
+    if tok.shape[0] == 0 or tok.shape[1] < OBJ_DIM_V12:
+        return out
+    g = OBJ_GEO_START
+    enemy = tok[:, 8] < 0.5
+    live = tok[:, g + 9] > 0.5
+    matched = tok[:, 20] > 0.5
+    boxed = tok[:, g] > 0.5
+    act_eta_f = tok[:, 26].astype(np.float64) * 60.0
+    coming = enemy & matched & ~boxed & ((tok[:, 25] > 0.5) | (tok[:, 31] > 0.5))
+    thr = live | coming
+    if not thr.any():
+        return out
+    idx = np.nonzero(thr)[0]
+    lv = live[idx]
+    urg = np.where(lv, tok[idx, g + 8].astype(np.float64),
+                   0.5 * (1.0 - np.minimum(np.where(tok[idx, 25] > 0.5, act_eta_f[idx], 30.0), 30.0) / 30.0))
+    dx = np.where(lv, tok[idx, g + 1] * 1280.0, tok[idx, 0] * 1280.0).astype(np.float64)
+    dy = np.where(lv, tok[idx, g + 2] * 1000.0, tok[idx, 1] * 1000.0).astype(np.float64)
+    edge = np.where(lv, tok[idx, g + 5] * 1280.0, tok[idx, 2] * 1280.0).astype(np.float64)
+    hh = np.where(lv, tok[idx, g + 4] * 128.0, 0.0).astype(np.float64)
+    top, bottom = dy + hh / 2.0, dy - hh / 2.0
+    low = top < 50.0
+    high = ~low & (bottom > 110.0)
+    mid = ~low & ~high
+    graze = tok[idx, 10] > 0.5
+    closing = np.where(lv, tok[idx, g + 7], 0.0).astype(np.float64)
+    rows = bidx[idx]
+    order = np.lexsort((idx, edge, -urg, rows))
+    rs = rows[order]
+    first = np.ones(len(rs), dtype=np.bool_)
+    first[1:] = rs[1:] != rs[:-1]
+    start = np.maximum.accumulate(np.where(first, np.arange(len(rs)), 0))
+    rank = np.arange(len(rs)) - start
+    ns = len(THREAT_SLOT_NAMES)
+    for k in range(THREAT_SLOTS):
+        sel = order[rank == k]
+        rr = rows[sel]
+        o = k * ns
+        out[rr, o + 0] = 1.0
+        out[rr, o + 1] = np.clip(dx[sel] / 1280.0, -2.0, 2.0)
+        out[rr, o + 2] = np.clip(dy[sel] / 1000.0, -2.0, 2.0)
+        out[rr, o + 3] = np.clip(edge[sel] / 1280.0, 0.0, 3.0)
+        out[rr, o + 4] = urg[sel]
+        out[rr, o + 5] = np.clip(closing[sel] / 32.0, -2.0, 2.0)
+        out[rr, o + 6] = graze[sel]
+        out[rr, o + 7] = low[sel]
+        out[rr, o + 8] = mid[sel]
+        out[rr, o + 9] = high[sel]
+    s0 = THREAT_SLOTS * ns
+    near = edge < 300.0
+    cnt = (
+        lv & near & (dx >= 0.0),
+        lv & near & (dx < 0.0),
+        lv & (dy > 150.0) & (np.abs(dx) < 300.0),
+        lv & ~near & (dx >= 0.0),
+        lv & near & graze,
+        lv & near & ~graze,
+    )
+    for k, c in enumerate(cnt):
+        out[:, s0 + k] = np.minimum(np.bincount(rows[c], minlength=N)[:N] / 4.0, 1.0)
+    mu = np.zeros(N, dtype=np.float64)
+    np.maximum.at(mu, rows, urg)
+    out[:, s0 + 6] = mu
+    out[:, s0 + 7] = np.minimum(np.bincount(rows[lv], minlength=N)[:N] / 8.0, 1.0)
+    return out
+
+
+def numeric_tail(numeric, weather_ids, tok, bidx, N):
+    """float32 [N, NUM_TAIL_V12]: `threat_summary` + weather_table.weather_block from the feature tensors (numeric
+    [N, >= 255], weather ids [N, 2], full object tokens [E, 54] + rows) - the same inputs on both data paths."""
+    from .weather_table import weather_block
+    num = np.asarray(numeric, dtype=np.float32)
+    wid = np.asarray(weather_ids, dtype=np.int64).reshape(N, 2)
+    e = EXT_START + 1
+    me, op = num[:, e:e + EXT_PLAYER_DIM], num[:, e + EXT_PLAYER_DIM:e + 2 * EXT_PLAYER_DIM]
+    wb = weather_block(wid[:, 0], wid[:, 1], num[:, 11], me[:, 2], me[:, 1], op[:, 2], op[:, 1], num[:, 0])
+    return np.concatenate((threat_summary(tok, bidx, N), wb), 1)
 
 
 def match_ext_objects(objects, ext):
@@ -510,14 +808,14 @@ def pending_block(pending, face, input_delay):
     return out
 
 
-def knowledge_block(frame, side, ext):
+def knowledge_block(frame, side, ext, version=None):
     """float32 [KN_NUMERIC_DIM = 120], the numeric block tail of the game knowledge (game_knowledge.py):
     A (action descriptors, 32 each) of me and of the opponent (zero when not visible), then B (sequence position,
     28 each) of me (position from the frame's `sub`) and of the opponent (position from the extension packet's
     motion frame counter when there is one, else the start of its pose: the fair view hides the opponent's
-    `sub`; zero when not visible)."""
+    `sub`; zero when not visible). `version`: the game-knowledge tables the model was built with (None: current)."""
     from .game_knowledge import N_ACTIONS, NA, knowledge
-    kn = knowledge()
+    kn = knowledge(version)
     me, opp = frame.players[side], frame.players[1 - side]
     am = kn.action_matrix
     a_me = am[min(max(me.character, 0), 19) * N_ACTIONS + min(max(me.action, 0), N_ACTIONS - 1)]
@@ -531,7 +829,7 @@ def knowledge_block(frame, side, ext):
     return np.concatenate((a_me, a_op, b))
 
 
-def features_v12(frame, side, dev, tracker=None, ext=None, pending=None, input_delay=0):
+def features_v12(frame, side, dev, tracker=None, ext=None, pending=None, input_delay=0, knowledge_version=None):
     """Live v12 features (see the module docstring). `ext`: the protocol.Ext of the same frame, or None.
     `pending`: the world keys sent but not yet executed (only with input_delay > 0). The numeric block ends with
     the KN_NUMERIC_DIM game-knowledge dims (after the pending inputs); encoders without knowledge ignore them."""
@@ -547,14 +845,20 @@ def features_v12(frame, side, dev, tracker=None, ext=None, pending=None, input_d
     extra = habit12_features(h12) + ext_block(frame, side, ext, opp_known)
     if input_delay:
         extra += pending_block(pending, me.face, input_delay)
-    kb = torch.from_numpy(knowledge_block(frame, side, ext)).to(numeric.device).unsqueeze(0)
+    kb = torch.from_numpy(knowledge_block(frame, side, ext, knowledge_version)).to(numeric.device).unsqueeze(0)
     numeric = torch.cat((numeric, torch.tensor(extra, dtype=torch.float32, device=numeric.device).unsqueeze(0), kb), 1)
     # Match on the full list (as the cache sidecar does), then keep what _features_v8 kept.
+    E = objects.shape[1]
     if ext is None:
-        otok = torch.zeros((1, objects.shape[1], OBJ_TOKEN_EXT_DIM), dtype=torch.float32, device=objects.device)
+        otok = np.zeros((E, OBJ_TOKEN_EXT_DIM), dtype=np.float32)
+        geo = np.zeros((E, OBJ_GEO_DIM), dtype=np.float32)
     else:
-        otok = torch.from_numpy(live_object_tokens(frame, ext)).to(objects.device).unsqueeze(0)
-    objects = torch.cat((objects, otok), 2)
+        otok, raw = live_object_tokens(frame, ext, return_raw=True)
+        geo = live_geo_tokens(frame, side, raw)
+    full = np.concatenate((objects[0].cpu().numpy(), otok, geo, object_kind_onehot(otok)), 1)
+    objects = torch.from_numpy(full).to(objects.device).unsqueeze(0)
+    tail = numeric_tail(numeric.cpu().numpy(), w.cpu().numpy().reshape(1, 2), full, np.zeros(E, dtype=np.int64), 1)
+    numeric = torch.cat((numeric, torch.from_numpy(tail).to(numeric.device)), 1)
     a = torch.tensor(
         [[me.action, opp.action if opp_known > 0.0 else 0, me.character, opp.character if opp_known > 0.0 else 0]],
         dtype=torch.long, device=a.device,
@@ -635,42 +939,90 @@ def _attn_single(attn, q_in, kv):
     return torch.bmm(w, V).transpose(0, 1)
 
 
+def _attn_ragged_nonull(attn, q_in, tok, bidx, B):
+    """Single-query multi-head attention of each row's query over that row's tokens only (no null slot).
+    Returns (per-head mix [B, H, Dh] before out_proj, has [B] bool); rows without tokens give zeros."""
+    D = q_in.shape[-1]
+    H = attn.num_heads
+    Dh = D // H
+    has = torch.zeros(B, dtype=torch.bool, device=q_in.device)
+    if tok.shape[0] == 0:
+        return q_in.new_zeros((B, H, Dh)), has
+    has[bidx] = True
+    Wq, Wk, Wv = attn.in_proj_weight.chunk(3, dim=0)
+    bq, bk, bv = attn.in_proj_bias.chunk(3, dim=0)
+    Q = F.linear(q_in, Wq, bq).view(B, H, Dh)
+    K = F.linear(tok, Wk, bk).view(-1, H, Dh)
+    V = F.linear(tok, Wv, bv).view(-1, H, Dh)
+    s = (Q[bidx] * K).sum(-1) * Dh ** -0.5
+    m = torch.full((B, H), -1e30, dtype=s.dtype, device=s.device)
+    m = m.scatter_reduce(0, bidx.unsqueeze(1).expand(-1, H), s.detach(), reduce="amax", include_self=True)
+    w = (s - m[bidx]).exp()
+    denom = s.new_zeros((B, H)).index_add(0, bidx, w)
+    out = q_in.new_zeros((B, H, Dh)).index_add(0, bidx, w.unsqueeze(-1) * V)
+    return out / denom.clamp_min(1e-30).unsqueeze(-1), has
+
+
+def threat_token_mask(o):
+    """bool [...]: rev 3 threat tokens of objects `o` [..., 54]: enemy objects that are live (token 43) or about
+    to become dangerous (matched, no attack box yet, dormant or armed)."""
+    enemy = o[..., 8] < 0.5
+    live = o[..., GEO_LIVE] > 0.5
+    coming = (o[..., 20] > 0.5) & (o[..., OBJ_GEO_START] < 0.5) & ((o[..., 25] > 0.5) | (o[..., 31] > 0.5))
+    return enemy & (live | coming)
+
+
 class EncoderV12(nn.Module):
-    def __init__(self, d, d_ext=D_EXT_DEFAULT, n_numeric=NUM_NUMERIC_V12, obj_dim=OBJ_DIM_V12, knowledge=None):
+    def __init__(self, d, d_ext=D_EXT_DEFAULT, n_numeric=NUM_NUMERIC_V12, obj_dim=OBJ_DIM_V12, knowledge=None,
+                 rev=V12_REV):
         super().__init__()
         if not 0 < d_ext < d or (d - d_ext) % 4 or d_ext % 2:
             raise ValueError("v12 needs 0 < d_ext < d, d - d_ext divisible by 4, d_ext even")
-        if not OBJ_DIM_V12_LEGACY <= obj_dim <= OBJ_DIM_V12:
-            raise ValueError(f"v12 object tokens are {OBJ_DIM_V12_LEGACY}..{OBJ_DIM_V12} wide, not {obj_dim}")
+        self.rev = int(rev)
+        if self.rev not in V12_REVS:
+            raise ValueError(f"v12 structure revision {rev} is not built by this code ({V12_REVS})")
+        if self.rev >= 3:
+            if obj_dim != OBJ_DIM_V12:
+                raise ValueError(f"v12 rev 3 object tokens are {OBJ_DIM_V12} wide, not {obj_dim}")
+            if not knowledge:
+                raise ValueError("v12 rev 3 needs the game knowledge inputs")
+        elif not OBJ_DIM_V12_LEGACY <= obj_dim <= OBJ_DIM_V12_REV2:
+            raise ValueError(f"v12 rev 2 object tokens are {OBJ_DIM_V12_LEGACY}..{OBJ_DIM_V12_REV2} wide, not {obj_dim}")
         dc, de = d - d_ext, d_ext
         self.d, self.dc, self.de = d, dc, de
         self.feature_version = FEATURE_VERSION_V12
         self.n_numeric = int(n_numeric)
-        self.act = nn.Embedding(2049, 16)
+        # row 0 of the action, card and object-action tables is padding (zero, never trained): action ids enter
+        # as id + 1 with 0 for an unknown opponent, card 0 is an empty slot, object action 0 is "no ext / unknown"
+        self.act = nn.Embedding(2049, 16, padding_idx=0)
         self.card_vocab = CARD_VOCAB_SIZE
-        self.card = nn.Embedding(CARD_VOCAB_SIZE, 4)
+        self.card = nn.Embedding(CARD_VOCAB_SIZE, 4, padding_idx=0)
         self.weather = nn.Embedding(32, 4)
         self.char = nn.Embedding(20, 16)
         self.film = nn.Linear(16, 32)
         nn.init.zeros_(self.film.weight)
         nn.init.zeros_(self.film.bias)
-        self.obj_act = nn.Embedding(OBJ_HASH, 8)
-        self.obj_img = nn.Embedding(OBJ_HASH, 8)
+        self.obj_act = nn.Embedding(OBJ_ACT_VOCAB, 8, padding_idx=0)
         # game knowledge (game_knowledge.py): the fixed (not learned) KN_NUMERIC_DIM tail of the numeric block
         # (action descriptors of both fighters, their sequence positions) enters the query layers as their last
         # input columns, after the learned action / card / weather / character embeddings.
         self.knowledge = knowledge
         self.kb_dim = 0
         if knowledge:
-            from .game_knowledge import KN_NUMERIC_DIM, KNOWLEDGE_VERSION
-            if knowledge != KNOWLEDGE_VERSION:
-                raise ValueError(f"checkpoint wants game knowledge {knowledge!r}, this code ships {KNOWLEDGE_VERSION!r}")
+            from .game_knowledge import KN_NUMERIC_DIM, KNOWLEDGE_FILES
+            if knowledge not in KNOWLEDGE_FILES:
+                raise ValueError(f"checkpoint wants game knowledge {knowledge!r}; this code has {sorted(KNOWLEDGE_FILES)}")
             self.kb_dim = KN_NUMERIC_DIM
-        self.q_in_dim = self.n_numeric + 32 + 40 + 8 + 32 + self.kb_dim
+        # rev 3: the threat summary + weather tail of the numeric block (after the game knowledge) is read last
+        self.tail_dim = NUM_TAIL_V12 if self.rev >= 3 else 0
+        self.q_in_dim = self.n_numeric + 32 + 40 + 8 + 32 + self.kb_dim + self.tail_dim
         self.obj_dim = int(obj_dim)
-        # token input: 18 v8 dims, 2 x 8 hash embeddings, then the dims 20..obj_dim (4 ext, 3 activation,
-        # 4 knowledge, 3 reserved trigger dims)
-        self.o_in_dim = 18 + 16 + (self.obj_dim - 20)
+        # token input: 18 v8 dims, the 8-dim object-action embedding, then the dims 20..obj_dim (4 ext,
+        # 3 activation, 4 knowledge, 3 trigger dims; rev 3: 12 geometry dims and the trigger-kind one-hot, without
+        # the ordinal trigger_kind 33); token dim 19 is reserved and not read
+        rest = [k for k in range(20, self.obj_dim) if not (self.rev >= 3 and k == OBJ_KIND_COL)]
+        self.register_buffer("rest_cols", torch.tensor(rest, dtype=torch.long), persistent=False)
+        self.o_in_dim = 18 + 8 + len(rest)
         # core: the v8 encoder at width dc
         self.query = nn.Sequential(
             nn.Linear(self.q_in_dim, dc), nn.LayerNorm(dc), nn.SiLU(),
@@ -689,20 +1041,31 @@ class EncoderV12(nn.Module):
             # the trigger dims enter at zero (as in upgraded checkpoints): a new net is the same function with
             # and without them until training moves these weights
             with torch.no_grad():
-                c0 = 18 + 16 + OBJ_TRIG_START - 20
+                c0 = 18 + 8 + OBJ_TRIG_START - 20
                 self.obj[0].weight[:, c0:].zero_()
                 self.tok_ext[0].weight[:, c0:].zero_()
         self.null_ext = nn.Parameter(torch.zeros(1, de))
+        # max-pool value when no enemy live threat is on screen (SiLU outputs can be negative, so 0 is not neutral)
+        self.mp_empty = nn.Parameter(torch.zeros(1, de))
         self.xattn = nn.MultiheadAttention(de, 2, batch_first=True)
-        self.ext_out = nn.Sequential(nn.Linear(3 * de, de), nn.LayerNorm(de), nn.SiLU())
+        n_parts = 3
+        if self.rev >= 3:
+            # dedicated attention over enemy threat tokens only (no null slot); a learned value when there are none
+            self.tattn = nn.MultiheadAttention(de, 2, batch_first=True)
+            self.threat_empty = nn.Parameter(torch.zeros(1, de))
+            n_parts = 4
+        self.ext_out = nn.Sequential(nn.Linear(n_parts * de, de), nn.LayerNorm(de), nn.SiLU())
 
     def _query_input(self, numeric, a, c, w):
-        ae = self.act(a[:, :2].clamp(0, 2048))                       # [B, 2, 16]
+        known = numeric[:, :1]                                       # opp_known
+        ida = (a[:, :2].clamp(0, 2047) + 1) * torch.cat((torch.ones_like(a[:, :1]), (known > 0.5).long()), 1)
+        ae = self.act(ida)                                           # [B, 2, 16]; unknown opponent: row 0 = 0
         ce = self.char(a[:, 2:4].clamp(0, 19))                       # [B, 2, 16]
-        known = numeric[:, :1].unsqueeze(-1)                         # opp_known
-        ce = torch.cat((ce[:, :1], ce[:, 1:] * known), 1)
+        kn = known.unsqueeze(-1)
+        ce = torch.cat((ce[:, :1], ce[:, 1:] * kn), 1)
         gamma, beta = self.film(ce).chunk(2, -1)
         ae = ae * (1 + gamma) + beta
+        ae = torch.cat((ae[:, :1], ae[:, 1:] * kn), 1)               # nothing (not even the FiLM bias) when unknown
         parts = [
             numeric[:, :self.n_numeric],
             ae.flatten(1),
@@ -715,17 +1078,22 @@ class EncoderV12(nn.Module):
             if kb.shape[1] < self.kb_dim:
                 kb = torch.cat((kb, kb.new_zeros((kb.shape[0], self.kb_dim - kb.shape[1]))), 1)
             parts.append(kb)
+        if self.tail_dim:
+            t0 = self.n_numeric + self.kb_dim
+            tl = numeric[:, t0:t0 + self.tail_dim]
+            if tl.shape[1] < self.tail_dim:
+                tl = torch.cat((tl, tl.new_zeros((tl.shape[0], self.tail_dim - tl.shape[1]))), 1)
+            parts.append(tl)
         return torch.cat(parts, 1)
 
     def _obj_input(self, o):
         """The token input of objects `o` [..., >= 24]: an encoder reads the first `obj_dim` dims (features carry
         34; a 24-wide checkpoint ignores the activation / knowledge / trigger dims; narrower input reads as zeros)."""
-        ida = o[..., 18].round().long().clamp(0, OBJ_HASH - 1)
-        idi = o[..., 19].round().long().clamp(0, OBJ_HASH - 1)
-        rest = o[..., 20:self.obj_dim]
-        if rest.shape[-1] < self.obj_dim - 20:
-            rest = torch.cat((rest, rest.new_zeros(rest.shape[:-1] + (self.obj_dim - 20 - rest.shape[-1],))), -1)
-        return torch.cat((o[..., :18], self.obj_act(ida), self.obj_img(idi), rest), -1)
+        ida = o[..., 18].round().long().clamp(0, OBJ_ACT_VOCAB - 1)
+        if o.shape[-1] < self.obj_dim:
+            o = torch.cat((o, o.new_zeros(o.shape[:-1] + (self.obj_dim - o.shape[-1],))), -1)
+        rest = o.index_select(-1, self.rest_cols)
+        return torch.cat((o[..., :18], self.obj_act(ida), rest), -1)
 
     def _finish_core(self, qc, att_heads):
         att = self.attn.out_proj(att_heads.reshape(qc.shape[0], self.dc))
@@ -748,12 +1116,24 @@ class EncoderV12(nn.Module):
         qe = self.q_ext(qin)
         te = self.tok_ext(oin)
         xa = self.xattn.out_proj(_attn_ragged(self.xattn, qe, self.null_ext, te, obj_batch_idx, B).reshape(B, self.de))
-        enemy = (obj_flat[:, 8] < 0.5) & (obj_flat[:, 9] > 0.5)
-        mp = qe.new_zeros((B, self.de))
-        if bool(enemy.any()):
-            idx = obj_batch_idx[enemy].unsqueeze(1).expand(-1, self.de)
-            mp = mp.scatter_reduce(0, idx, te[enemy], reduce="amax", include_self=False)
-        ext = self.ext_out(torch.cat((qe, xa, mp), 1))
+        # rev 2: v8's is_live_threat (enemy, hitbox, collision 0); rev 3: the multi-hit-aware live column
+        live_col = GEO_LIVE if self.rev >= 3 else 14
+        threat = obj_flat[:, live_col] > 0.5 if obj_flat.shape[0] else obj_flat.new_zeros((0,), dtype=torch.bool)
+        mp = self.mp_empty.expand(B, self.de)
+        if bool(threat.any()):
+            bi = obj_batch_idx[threat]
+            idx = bi.unsqueeze(1).expand(-1, self.de)
+            pooled = te.new_zeros((B, self.de)).scatter_reduce(0, idx, te[threat], reduce="amax", include_self=False)
+            has = torch.zeros(B, dtype=torch.bool, device=te.device)
+            has[bi] = True
+            mp = torch.where(has.unsqueeze(1), pooled, mp)
+        parts = [qe, xa, mp]
+        if self.rev >= 3:
+            tm = threat_token_mask(obj_flat) if obj_flat.shape[0] else threat
+            heads, has_t = _attn_ragged_nonull(self.tattn, qe, te[tm], obj_batch_idx[tm], B)
+            xt = self.tattn.out_proj(heads.reshape(B, self.de))
+            parts.append(torch.where(has_t.unsqueeze(1), xt, self.threat_empty.expand(B, self.de)))
+        ext = self.ext_out(torch.cat(parts, 1))
         return torch.cat((core, ext), 1)
 
     def _forward_single(self, numeric, a, c, w, o):
@@ -765,9 +1145,17 @@ class EncoderV12(nn.Module):
         qe = self.q_ext(qin)
         te = self.tok_ext(oin)
         xa = self.xattn.out_proj(_attn_single(self.xattn, qe, torch.cat((self.null_ext, te), 0)).reshape(1, self.de))
-        enemy = (o[0, :, 8] < 0.5) & (o[0, :, 9] > 0.5)
-        mp = te[enemy].max(0, keepdim=True).values if bool(enemy.any()) else qe.new_zeros((1, self.de))
-        ext = self.ext_out(torch.cat((qe, xa, mp), 1))
+        threat = o[0, :, GEO_LIVE if self.rev >= 3 else 14] > 0.5
+        mp = te[threat].max(0, keepdim=True).values if bool(threat.any()) else self.mp_empty
+        parts = [qe, xa, mp]
+        if self.rev >= 3:
+            tm = threat_token_mask(o[0])
+            if bool(tm.any()):
+                xt = self.tattn.out_proj(_attn_single(self.tattn, qe, te[tm]).reshape(1, self.de))
+            else:
+                xt = self.threat_empty
+            parts.append(xt)
+        ext = self.ext_out(torch.cat(parts, 1))
         return torch.cat((core, ext), 1)
 
     def forward(self, s):
@@ -790,21 +1178,30 @@ def init_v12(net, d, opp_pred, cfg):
     net.input_delay = int(cfg.get("input_delay", 0))
     net.obj_dim = int(cfg.get("obj_dim", OBJ_DIM_V12_LEGACY))   # no key: a checkpoint from before the activation dims
     net.knowledge = cfg.get("knowledge") or None                 # game_knowledge.KNOWLEDGE_VERSION or None (older)
+    rev = int(cfg.get("rev", V12_REV))      # checkpoints without the key are rev 1 (model.checkpoint_v12)
+    if rev not in V12_REVS:
+        raise ValueError(f"v12 structure revision {rev} is not built by this code (revs {V12_REVS}); convert the "
+                         "checkpoint with model_v12.ensure_v12_rev / upgrade_v12_rev3 (scripts/upgrade_v12_knowledge.py)")
+    net.v12_rev = rev
     net.v12_cfg = cfg
     n_num = num_numeric_v12(net.input_delay)
     net.has_hold = True
     net.uses_prev_action = False
     net.has_enc_skip = True
-    net.actor = EncoderV12(d, net.d_ext, n_num, net.obj_dim, net.knowledge)
-    net.critic = EncoderV12(d, net.d_ext, n_num, net.obj_dim, net.knowledge)
+    net.actor = EncoderV12(d, net.d_ext, n_num, net.obj_dim, net.knowledge, rev)
+    net.critic = EncoderV12(d, net.d_ext, n_num, net.obj_dim, net.knowledge, rev)
     net.style = nn.Embedding(16, 8)
     net.gru = nn.GRUCell(d + 10, d)
     f2 = 2 * d
     net.fuse_lin = nn.Linear(f2, f2)
     net.fuse_norm = nn.LayerNorm(f2)
     net.intent = nn.Linear(f2, NUM_INTENTS_V12)
-    net.direction = nn.Linear(f2 + NUM_INTENTS_V12, 9)
+    # direction exists only for intent 0 (direct input), so it reads `feat` alone; buttons = a linear head plus a
+    # 2-layer MLP over cat(feat, intent one-hot, direction one-hot), so direction and buttons interact per state
+    net.direction = nn.Linear(f2, 9)
     net.buttons = nn.Linear(f2 + NUM_INTENTS_V12 + 9, 6)
+    hb = max(16, d // 2)
+    net.buttons_mlp = nn.Sequential(nn.Linear(f2 + NUM_INTENTS_V12 + 9, hb), nn.SiLU(), nn.Linear(hb, 6))
     net.hold = nn.Sequential(nn.Linear(f2 + 15, max(16, d // 2)), nn.SiLU(), nn.Linear(max(16, d // 2), 4))
     net.value = nn.Sequential(nn.Linear(d * 2, d), nn.SiLU(), nn.Linear(d, 1))
     net.opp_pred = None
@@ -831,13 +1228,21 @@ def ar_heads(net, feat, intent, ego_dir, buttons):
     return d, b, i, h
 
 
-def ar_dbi(net, feat, intent, ego_dir):
-    """(direction | intent, buttons | intent + direction, intent) logits; `intent` / `ego_dir` long tensors."""
+def button_logits(net, feat, io, do):
+    """v12 button logits from `feat` and the one-hot intent / direction (floats, same leading shape)."""
+    x = torch.cat((feat, io, do), -1)
+    return net.buttons(x) + net.buttons_mlp(x)
+
+
+def ar_dbi(net, feat, intent, ego_dir, i=None):
+    """(direction, buttons | intent + direction, intent) logits; `intent` / `ego_dir` long tensors. `i`: the intent
+    logits when already computed (actor_heads)."""
     io = F.one_hot(intent.clamp(0, NUM_INTENTS_V12 - 1), NUM_INTENTS_V12).to(feat.dtype)
     do = F.one_hot(ego_dir.clamp(0, 8), 9).to(feat.dtype)
-    i = net.intent(feat)
-    d = net.direction(torch.cat((feat, io), -1))
-    b = net.buttons(torch.cat((feat, io, do), -1))
+    if i is None:
+        i = net.intent(feat)
+    d = net.direction(feat)
+    b = button_logits(net, feat, io, do)
     return d, b, i
 
 
@@ -849,7 +1254,7 @@ def _copy_encoder(dst, src_sd, prefix, n_old_num):
     """Old v8-family encoder (`prefix` + names) into the core of an EncoderV12; new input columns are zero."""
     sd = {k[len(prefix):]: v for k, v in src_sd.items() if k.startswith(prefix)}
     with torch.no_grad():
-        for name in ("act.weight", "card.weight", "weather.weight", "null", "attn.in_proj_weight", "attn.in_proj_bias",
+        for name in ("weather.weight", "null", "attn.in_proj_weight", "attn.in_proj_bias",
                      "attn.out_proj.weight", "attn.out_proj.bias", "norm1.weight", "norm1.bias", "ffn.0.weight",
                      "ffn.0.bias", "ffn.2.weight", "ffn.2.bias", "norm2.weight", "norm2.bias",
                      "query.1.weight", "query.1.bias", "query.3.weight", "query.3.bias", "query.4.weight",
@@ -868,6 +1273,29 @@ def _copy_encoder(dst, src_sd, prefix, n_old_num):
         wo = dst.obj[0].weight
         wo.zero_()
         wo[:, :18] = sd["obj.0.weight"]
+        _pad_row_tables(dst, sd["act.weight"], sd["card.weight"])
+
+
+def _card_cols(enc):
+    """Input columns of the 10 card slots (4 dims each) in the query layers of EncoderV12 `enc`."""
+    c0 = enc.n_numeric + 32
+    return [list(range(c0 + 4 * k, c0 + 4 * k + 4)) for k in range(10)]
+
+
+def _pad_row_tables(dst, act_old, card_old):
+    """Rev 2 action / card tables of EncoderV12 `dst` from tables whose row 0 was a trained row: action ids move
+    up by one (row 0 = unknown opponent = zero); card rows are shifted by the old empty-slot row, which then
+    becomes the zero padding row, and the constant this removes from every slot is folded into the biases of
+    the query layers that read the cards (same outputs)."""
+    with torch.no_grad():
+        dst.act.weight.zero_()
+        dst.act.weight[1:] = act_old[:2048]
+        e0 = card_old[0].clone()
+        dst.card.weight.copy_(card_old - e0)
+        dst.card.weight[0].zero_()
+        for lin in (dst.query[0], dst.q_ext[0]):
+            for cols in _card_cols(dst):
+                lin.bias += lin.weight[:, cols] @ e0
 
 
 def upgrade_to_v12(ck, d=192, *, d_ext=None, input_delay=0, hold_lock_px=HOLD_LOCK_PX_DEFAULT, ext=True,
@@ -938,6 +1366,10 @@ def upgrade_to_v12(ck, d=192, *, d_ext=None, input_delay=0, hold_lock_px=HOLD_LO
         net.buttons.weight.zero_()
         put(net.buttons.weight, src["buttons.weight"])
         net.buttons.bias.copy_(src["buttons.bias"])
+        # the button MLP enters at zero output (its hidden layer keeps the seeded random weights, so the output
+        # layer gets gradients from the first BC step)
+        net.buttons_mlp[2].weight.zero_()
+        net.buttons_mlp[2].bias.zero_()
         # Hold: old hidden units first; the new hidden units keep their random input weights, output 0.
         hw0 = src["hold.0.weight"]                       # [hh_old, 2dc + 15]
         hh_old = hw0.shape[0]
@@ -1010,49 +1442,184 @@ def set_v12_input_delay(ck, input_delay):
 
 
 # ------------------------------------------------------------------------------------------------
+# Structure revision 2 (converter for rev 1 checkpoints)
+# ------------------------------------------------------------------------------------------------
+
+def _rev1_hash(kind, character, value):
+    mul = 1009 if kind == 0 else 2003
+    return 1 + (int(character) * mul + int(value)) % 4095
+
+
+def upgrade_v12_rev2(ck, seed=12):
+    """A rev 1 v12 checkpoint -> rev 2 (see V12_REV). Same outputs except where rev 2 changes what is read:
+    the opponent's action embedding of frames with an unknown opponent (now zero), the object image ids (gone:
+    their contribution is lost; the object-action rows are the old hashed rows of each .pat object action) and
+    the enemy max-pool (live threats only). Direction keeps its intent-0 column folded into the bias (direction is
+    only used with intent 0); the button MLP starts at zero output; the empty max-pool value starts at 0 (rev 1)."""
+    cfg = dict(ck["config"])
+    if cfg.get("feature_version") != FEATURE_VERSION_V12:
+        raise ValueError("upgrade_v12_rev2 needs a v12 checkpoint")
+    v12 = dict(cfg.get("v12") or {})
+    if int(v12.get("rev", 1)) >= 2:
+        return ck
+    old = ck["model_state_dict"]
+    v12["rev"] = 2
+    if "actor.obj_img.weight" not in old:      # already rev 2 weights (a config written without the key)
+        cfg["v12"] = v12
+        return {**ck, "config": cfg}
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        net = M.SokuActorCritic(int(cfg["d"]), FEATURE_VERSION_V12, M.checkpoint_opp_pred(ck), v12=v12)
+    new = net.state_dict()
+    for k, v in old.items():
+        if k in new and new[k].shape == v.shape:
+            new[k] = v.clone()
+    with torch.no_grad():
+        for enc in ("actor", "critic"):
+            dst = getattr(net, enc)
+            dst.load_state_dict({k[len(enc) + 1:]: v for k, v in new.items() if k.startswith(enc + ".")})
+            _pad_row_tables(dst, old[f"{enc}.act.weight"], old[f"{enc}.card.weight"])
+            oa, oi = old[f"{enc}.obj_act.weight"], old[f"{enc}.obj_img.weight"]
+            a0, i0 = oa[0].clone(), oi[0].clone()
+            table = dst.obj_act.weight
+            table.zero_()
+            for k, key in enumerate(OBJ_ACT_KEYS):
+                table[int(OBJ_ACT_IDS[k])] = oa[_rev1_hash(0, int(key) >> 16, int(key) & 0xFFFF)] - a0
+            for lin_name in ("obj", "tok_ext"):
+                lin = getattr(dst, lin_name)[0]
+                w_old = old[f"{enc}.{lin_name}.0.weight"]          # [out, 18 + 16 + rest]
+                lin.weight.copy_(torch.cat((w_old[:, :26], w_old[:, 34:]), 1))
+                lin.bias.copy_(old[f"{enc}.{lin_name}.0.bias"] + w_old[:, 18:26] @ a0 + w_old[:, 26:34] @ i0)
+            dst.mp_empty.zero_()
+            for k2, v2 in dst.state_dict().items():
+                new[f"{enc}.{k2}"] = v2.clone()
+        f2 = 2 * int(cfg["d"])
+        wd = old["direction.weight"]
+        new["direction.weight"] = wd[:, :f2].clone()
+        new["direction.bias"] = old["direction.bias"] + wd[:, f2]
+        new["buttons_mlp.2.weight"].zero_()
+        new["buttons_mlp.2.bias"].zero_()
+    cfg["v12"] = v12
+    cfg["upgraded_v12_rev_from"] = 1
+    return {**ck, "config": cfg, "model_state_dict": new}
+
+
+def ensure_v12_rev(ck):
+    """Any checkpoint -> one this code builds (v12 rev 1 converted to rev 2; rev 2 and 3 load as they are; use
+    `upgrade_v12_rev3` / `upgrade_v12_knowledge` to give a rev 2 checkpoint the rev 3 inputs)."""
+    cfg = ck.get("config") or {}
+    if cfg.get("feature_version") == FEATURE_VERSION_V12 and int((cfg.get("v12") or {}).get("rev", 1)) < 2:
+        return upgrade_v12_rev2(ck)
+    return ck
+
+
+# ------------------------------------------------------------------------------------------------
 # Object activation + game knowledge inputs (function preserving upgrade of existing v12 checkpoints)
 # ------------------------------------------------------------------------------------------------
 
 def new_v12_inputs():
     """The config["v12"] entries of a checkpoint made now: 34-wide object tokens and the shipped game knowledge."""
     from .game_knowledge import KNOWLEDGE_VERSION
-    return dict(obj_dim=OBJ_DIM_V12, knowledge=KNOWLEDGE_VERSION)
+    return dict(obj_dim=OBJ_DIM_V12, knowledge=KNOWLEDGE_VERSION, rev=V12_REV)
 
 
 def _pad_cols(w, n):
     return torch.cat((w, w.new_zeros((w.shape[0], n))), 1) if n > 0 else w
 
 
-def upgrade_v12_knowledge(ck):
-    """A v12 checkpoint with older inputs (24-wide object tokens and / or no game knowledge) -> the same policy
-    with the current inputs: the object-token input layers (obj.0 of the core, tok_ext.0 of the ext stream) get
-    zero columns for the new token dims, the query input layers (query.0 of the core, q_ext.0 of the ext stream)
-    get zero columns for the fixed action descriptors and the fighter knowledge block (actor and critic). The
-    outputs are unchanged (up to float summation order); the new weights get gradients in fine-tuning."""
-    from .game_knowledge import KN_NUMERIC_DIM, KNOWLEDGE_VERSION
-    cfg = dict(ck["config"])
-    if cfg.get("feature_version") != FEATURE_VERSION_V12:
+def upgrade_v12_knowledge(ck, rev3=True):
+    """A v12 checkpoint with older inputs -> the current structure (rev 3) with the same policy up to the rev 3
+    changes: rev 1 -> rev 2 (`upgrade_v12_rev2`); a rev 2 checkpoint without the object activation / game knowledge
+    inputs (24-wide tokens and / or no knowledge) first gets them through zero weights (the object-token input
+    layers obj.0 / tok_ext.0 and the query input layers query.0 / q_ext.0, actor and critic); then
+    `upgrade_v12_rev3` (rev3=False: stop at rev 2 with the inputs, the exactly function-preserving part).
+    A rev 3 checkpoint is returned unchanged."""
+    from .game_knowledge import KN_NUMERIC_DIM, KNOWLEDGE_FILES
+    if (ck.get("config") or {}).get("feature_version") != FEATURE_VERSION_V12:
         raise ValueError("upgrade_v12_knowledge needs a v12 checkpoint")
+    ck = upgrade_v12_rev2(ck)
+    cfg = dict(ck["config"])
     v12 = dict(cfg.get("v12") or {})
+    if int(v12.get("rev", 2)) >= 3:
+        return ck
     old_obj = int(v12.get("obj_dim", OBJ_DIM_V12_LEGACY))
     old_kn = v12.get("knowledge") or None
-    if old_kn not in (None, KNOWLEDGE_VERSION):
-        raise ValueError(f"checkpoint has game knowledge {old_kn!r}; this code ships {KNOWLEDGE_VERSION!r}")
-    if old_obj == OBJ_DIM_V12 and old_kn == KNOWLEDGE_VERSION:
+    if old_kn is not None and old_kn not in KNOWLEDGE_FILES:
+        raise ValueError(f"checkpoint has game knowledge {old_kn!r}; this code has {sorted(KNOWLEDGE_FILES)}")
+    if old_obj == OBJ_DIM_V12_REV2 and old_kn is not None and not rev3:
         return ck
-    sd = {k: v.clone() for k, v in ck["model_state_dict"].items()}
-    for enc in ("actor", "critic"):
-        for layer in ("obj.0.weight", "tok_ext.0.weight"):
-            key = f"{enc}.{layer}"
-            sd[key] = _pad_cols(sd[key], OBJ_DIM_V12 - old_obj)
-        if old_kn is None:
+    if not (old_obj == OBJ_DIM_V12_REV2 and old_kn is not None):
+        from .game_knowledge import KNOWLEDGE_VERSION
+        sd = {k: v.clone() for k, v in ck["model_state_dict"].items()}
+        for enc in ("actor", "critic"):
+            for layer in ("obj.0.weight", "tok_ext.0.weight"):
+                key = f"{enc}.{layer}"
+                sd[key] = _pad_cols(sd[key], OBJ_DIM_V12_REV2 - old_obj)
+            if old_kn is None:
+                for layer in ("query.0.weight", "q_ext.0.weight"):
+                    key = f"{enc}.{layer}"
+                    sd[key] = _pad_cols(sd[key], KN_NUMERIC_DIM)
+        v12.update(obj_dim=OBJ_DIM_V12_REV2, knowledge=old_kn or KNOWLEDGE_VERSION, rev=2)
+        cfg["v12"] = v12
+        cfg["upgraded_v12_inputs_from"] = dict(obj_dim=old_obj, knowledge=old_kn)
+        ck = {**ck, "config": cfg, "model_state_dict": sd}
+    return upgrade_v12_rev3(ck) if rev3 else ck
+
+
+def upgrade_v12_rev3(ck, seed=13):
+    """A rev 2 v12 checkpoint with 34-wide tokens and game knowledge -> rev 3 (V12_REV). New inputs enter through
+    zero weights (token geometry dims [34, 48), the numeric tail); the ordinal trigger_kind column becomes the
+    one-hot [48, 54) with weights w_33 * kind value (exactly the same contribution); the threat attention's output
+    enters ext_out through zero columns. The one change of what is computed: the enemy max-pool reads the rev 3
+    live-threat column (multi-hit aware, extension geometry) instead of v8's collision == 0 rule."""
+    cfg = dict(ck["config"])
+    v12 = dict(cfg.get("v12") or {})
+    rev = int(v12.get("rev", 1))
+    if rev >= 3:
+        return ck
+    if rev != 2 or int(v12.get("obj_dim", OBJ_DIM_V12_LEGACY)) != OBJ_DIM_V12_REV2 or not v12.get("knowledge"):
+        return upgrade_v12_knowledge(ck)
+    old = ck["model_state_dict"]
+    v12.update(rev=V12_REV, obj_dim=OBJ_DIM_V12)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        net = M.SokuActorCritic(int(cfg["d"]), FEATURE_VERSION_V12, M.checkpoint_opp_pred(ck), v12=v12)
+    new = net.state_dict()
+    special = ("query.0.weight", "q_ext.0.weight", "obj.0.weight", "tok_ext.0.weight", "ext_out.0.weight")
+    for k, v in old.items():
+        if k in new and new[k].shape == v.shape and not k.endswith(special):
+            new[k] = v.clone()
+    from .object_triggers import TRIGGER_KIND
+    kinds = sorted(TRIGGER_KIND.values())
+    assert len(kinds) == OBJ_KIND_DIM
+    with torch.no_grad():
+        for enc in ("actor", "critic"):
             for layer in ("query.0.weight", "q_ext.0.weight"):
                 key = f"{enc}.{layer}"
-                sd[key] = _pad_cols(sd[key], KN_NUMERIC_DIM)
-    v12.update(new_v12_inputs())
+                w_old = old[key]
+                w = new[key]
+                w.zero_()
+                w[:, :w_old.shape[1]] = w_old
+            for layer in ("obj.0.weight", "tok_ext.0.weight"):
+                key = f"{enc}.{layer}"
+                w_old = old[key]                                  # [out, 18 + 8 + 14]: rest cols 20..33
+                w = new[key]                                      # [out, 18 + 8 + 13 + 12 + 6]
+                w.zero_()
+                w[:, :26] = w_old[:, :26]
+                w[:, 26:39] = w_old[:, 26:39]                      # token cols 20..32
+                w33 = w_old[:, 39]
+                k0 = 26 + 13 + OBJ_GEO_DIM
+                for k, kv in enumerate(kinds):
+                    w[:, k0 + k] = w33 * float(kv)
+            key = f"{enc}.ext_out.0.weight"
+            w_old = old[key]
+            w = new[key]
+            w.zero_()
+            w[:, :w_old.shape[1]] = w_old
+            new[f"{enc}.threat_empty"].zero_()
     cfg["v12"] = v12
-    cfg["upgraded_v12_inputs_from"] = dict(obj_dim=old_obj, knowledge=old_kn)
-    return {**ck, "config": cfg, "model_state_dict": sd}
+    cfg["upgraded_v12_rev_from"] = rev
+    return {**ck, "config": cfg, "model_state_dict": new}
 
 
 upgrade_v12_tokens = upgrade_v12_knowledge     # the name of the first (object activation only) version

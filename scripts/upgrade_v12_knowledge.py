@@ -1,4 +1,5 @@
-"""Give an existing v12 checkpoint the current inputs (model_v12.upgrade_v12_knowledge): 34-wide object tokens
+"""Give an existing v12 checkpoint the current structure (model_v12.upgrade_v12_knowledge; rev 3 by default, --rev2:
+only the function-preserving rev 2 inputs). Rev 2 inputs: 34-wide object tokens
 (object activation statistics, game-knowledge object lookups, 3 reserved trigger dims) and the fixed game
 knowledge at the end of the numeric block, all entering through zero weights, so the policy is unchanged.
 
@@ -75,9 +76,10 @@ def main(argv=None):
     p.add_argument("out")
     p.add_argument("--check-frames", type=int, default=0)
     p.add_argument("--old-code", help="soku_ai tree (its python/ dir) to run the source checkpoint under")
+    p.add_argument("--rev2", action="store_true", help="stop at rev 2 with the activation / knowledge inputs")
     a = p.parse_args(argv)
     ck = torch.load(a.src, map_location="cpu", weights_only=True)
-    new = upgrade_v12_knowledge(ck)
+    new = upgrade_v12_knowledge(ck, rev3=not a.rev2)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     torch.save(new, a.out)
     report = dict(out=a.out, v12=new["config"]["v12"], ppo="training" in ck)

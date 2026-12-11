@@ -40,6 +40,13 @@ def sample_ext(seq=7):
                  objects=((o0, w.ExtObject()), (o2,)), object_totals=(3, 1))
 
 
+def v2_sample(e):
+    """sample_ext in the v2 object layout (ExtHead.flags & EXT_OBJ_V2), first object with all v2 fields set."""
+    o0 = replace(e.objects[0][0], collision_type=2, collision_limit=3, prev_collision_type=6, prev_collision_limit=-1,
+                 graze_counter=5, projectile_hits=-7)
+    return replace(e, flags=w.EXT_OBJ_V2, objects=((o0, e.objects[0][1]), e.objects[1]))
+
+
 # -------------------------------------------------------------------------------------------------- wire format
 def test_sizes_and_round_trip():
     assert (w.EXT_KIND, w.EXT_FLAG, w.EXT_HEAD.size, w.EXT_PLAYER.size, w.EXT_OBJECT.size) == (6, 0x80, 16, 528, 48)
@@ -53,6 +60,13 @@ def test_sizes_and_round_trip():
     assert back.players[1] == e.players[1] and back.objects == e.objects and back.object_totals == (3, 1)
     assert (back.time, back.stage, back.stage2, back.bgm) == (0x01020304, 17, 18, 33)
     assert w.encode_ext(back) == raw                         # floats are single precision on the wire
+    # v2 object records: 8 more bytes each, the v2 fields round-trip; v1 records still decode (fields 0)
+    e2 = v2_sample(e)
+    raw2 = w.encode_ext(e2)
+    assert w.EXT_OBJECT2.size == 56 and len(raw2) == len(raw) + 3 * 8
+    back2 = w.decode_ext(7, raw2[16:])
+    assert back2.objects == e2.objects and back2.flags == w.EXT_OBJ_V2 and w.encode_ext(back2) == raw2 and back2.objects[0][0].collision_limit == 3
+    assert back.objects[0][0].collision_type == 0 and back.objects[0][0].projectile_hits == 0
     empty = w.Ext(1)
     assert w.decode_ext(1, w.encode_ext(empty)[16:]) == empty and len(w.encode_ext(empty)) == 16 + w.EXT_MIN
 
@@ -137,7 +151,7 @@ def test_msvc_layout():
     raw = got.stdout
     assert w.HEADER.unpack_from(raw) == (w.MAGIC, 3, 6, len(raw) - 16, 0x12345678)
     e = w.decode_ext(0x12345678, raw[16:])
-    want = sample_ext(0x12345678)
+    want = v2_sample(sample_ext(0x12345678))
     tail = bytearray(160)
     tail[0], tail[0x46], tail[0x47], tail[0x5B] = 1, 0x34, 0x12, 0xEE
     want_me = replace(want.players[0], tail=bytes(tail))
@@ -190,7 +204,9 @@ def test_client_without_the_extension_is_unchanged():
         assert e.seq == f.seq and e.time == 1000 + f.seq
         assert e == w.decode_ext(f.seq, w.encode_ext(mock_ext(f.seq, int(f.players[0].x), f.players[0].buttons))[16:])
         assert e.objects[1][0].attack == ((776 + f.seq, -44, 784 + f.seq, -36),)
-    assert set(on[-1]) - set(plain[-1]) == {"ext"}
+    # "ext" is the packet as the (possibly delayed) view sees it, "ext_now" the raw current one (env.Delay.view_ext)
+    assert set(on[-1]) - set(plain[-1]) == {"ext", "ext_now"}
+    assert all(info["ext_now"] == info["ext"] for info in on)      # no delay here: the same packet
 
 
 def test_client_and_bridge_must_agree():
@@ -472,8 +488,8 @@ def test_rollout_and_evaluation_ask_for_the_packet_only_on_request(tmp_path, mon
             Game.log.append(self)
 
         def _with_packet(self, info):
-            if self.kw.get("ext"):
-                info["ext"] = w.Ext(info["critic"].seq, time=5)
+            if self.kw.get("ext"):     # like HeadlessBattleEnv: the delayed view's packet and the raw current one
+                info["ext"] = info["ext_now"] = w.Ext(info["critic"].seq, time=5)
             return info
 
         def reset(self):

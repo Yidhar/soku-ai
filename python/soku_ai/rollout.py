@@ -19,8 +19,9 @@ import sys
 import threading
 import time
 
+import numpy as np
 import torch
-from .env import HOLD_DURATIONS_V8, HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck
+from .env import HOLD_DURATIONS_V8, HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck, side_ext
 
 _REAL_HEADLESS_ENV = HeadlessBattleEnv
 LAUNCH_STAGGER_SECONDS = 0.35
@@ -60,6 +61,30 @@ from .telemetry import Metrics
 from .train_bc import collate
 
 
+# v12 settings that do not change what `features` builds (only the network behind it).
+_LAYOUT_IGNORED = frozenset({"hold_lock", "hold_lock_px", "d_ext"})
+
+
+def feature_layout(ck):
+    """What a checkpoint's actor features look like: (feature version, input delay, v12 input settings). Two
+    models can share one feature row per tick only when their layouts are equal; v12 inserts the pending-input
+    block (15 dims per delayed frame) before the knowledge columns, so a learner and a KL anchor with different
+    input delays would otherwise read each other's columns."""
+    fv = checkpoint_feature_version(ck)
+    if fv >= 13:
+        return (fv, int(checkpoint_input_delay(ck) or 0), (("v13", repr(sorted((ck["config"].get("v13") or {}).items()))),))
+    v12 = checkpoint_v12(ck) if fv >= 12 else {}
+    return (fv, int(checkpoint_input_delay(ck) or 0),
+            tuple(sorted((k, repr(v)) for k, v in v12.items() if k not in _LAYOUT_IGNORED and k != "input_delay")))
+
+
+def layout_knowledge(layout):
+    """The game-knowledge version recorded in a `feature_layout` (None: none / older v12)."""
+    import ast
+    value = dict(layout[2]).get("knowledge")
+    return ast.literal_eval(value) if value is not None else None
+
+
 def pfsp_weights(records, floor=.05):
     """Beta(1,1) smoothed loss probability squared, with a uniform coverage floor."""
     raw = [floor + (1 - (wins + 1) / (games + 2)) ** 2 for wins, games in records]
@@ -68,7 +93,8 @@ def pfsp_weights(records, floor=.05):
 
 
 class Sampler:
-    def __init__(self, worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None):
+    def __init__(self, worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None,
+                 anchor_layout=None):
         torch.set_num_threads(1)
         if standby_worker is not None and standby_worker == worker:
             raise ValueError("standby_worker must differ from active worker")
@@ -78,6 +104,7 @@ class Sampler:
         self.anchor = None
         self.aw = None
         self.anchor_fv = anchor_fv
+        self.anchor_layout = tuple(anchor_layout) if anchor_layout is not None else None
         self.anchor_elo = 2200.0
         if not self.hoist_critic_anchor:
             self.anchor, self.aw, checkpoint = load_policy(anchor)
@@ -85,6 +112,7 @@ class Sampler:
                 raise ValueError("--kl-anchor must be a human BC checkpoint, not a learned PPO policy")
             self.anchor.requires_grad_(False)
             self.anchor_fv = self.anchor.feature_version
+            self.anchor_layout = feature_layout(checkpoint)
             self.anchor_elo = checkpoint_infer_elo(checkpoint)
         torch.manual_seed(seed + self.worker)
         self.rng = random.Random(seed + self.worker)
@@ -108,6 +136,7 @@ class Sampler:
         self.opp_spec = None
         self.opp_temperature = 1.0
         self.h = self.ah = self.oh = None
+        self.lv13, self._lv_seq = None, None     # v13: live feature state of the learner
         self.hist = ActionHistory()
         self.ohist = ActionHistory()
         self.tracker = FrameTracker()
@@ -181,6 +210,7 @@ class Sampler:
                 finally:
                     self.env = None
             self.h = self.ah = self.oh = None
+            self.lv13, self._lv_seq = None, None     # v13: live feature state of the learner
             self.hist.reset()
             self.ohist.reset()
             self.tracker.reset()
@@ -203,7 +233,7 @@ class Sampler:
         p2_input_delay = 0
         p1_holds = checkpoint_hold_durations(learner_ck) if learner_ck else (1, 2, 3, 6)
         p1_v8 = (learner_fv >= 8)
-        p1_v12 = checkpoint_v12(learner_ck) if learner_ck else {}
+        p1_v12 = checkpoint_v12(learner_ck) if (learner_ck and learner_fv < 13) else {}
         p2_v12 = {}
 
         opp_path = None
@@ -280,6 +310,8 @@ class Sampler:
             if v12:
                 if v12.get("ext"):
                     env_kwargs["ext"] = True
+        if learner_fv >= 13:
+            env_kwargs["ext"] = True          # v13 reads the extension packets; no hold lock (decides as trained)
         if plan.get("random_decks"):
             # Both sides draw one of their character's four tournament decks per match; with a fixed deck the
             # learner only ever practises (and only ever faces) the cards of slot 1.
@@ -426,6 +458,7 @@ class Sampler:
                     )
 
     def reset(self, plan, learner_ck):
+        self.lv13, self._lv_seq = None, None     # a new match: fresh v13 live features
         if self.env is not None:
             self.env.close()
             self.env = None
@@ -526,7 +559,11 @@ class Sampler:
         net_fv = net.feature_version
         is_v8 = (net_fv >= 8)
         is_v12 = (net_fv >= 12)
+        is_v13 = (net_fv >= 13)
+        if is_v13 and not self.hoist_critic_anchor:
+            raise ValueError("v13 learners need the hoisted critic / anchor (train_ppo --hoist-critic-anchor)")
         in_delay = int(getattr(net, "input_delay", 0) or 0)
+        kn = getattr(net, "knowledge", None)   # the game-knowledge tables this v12 net was built with
         self.tracker.v12 = self.critic_tracker.v12 = is_v12
         if self.anchor_fv is not None:
             self.atracker.v12 = self.anchor_fv >= 12
@@ -541,11 +578,22 @@ class Sampler:
         prod_parity = bool(plan.get("prod_opponent_parity", is_v8))
         use_macro = bool(plan.get("use_macro", True))
 
+        # The anchor's own input delay (pending-input block) and v12 input settings; unknown (None): as old code.
+        a_layout = self.anchor_layout
+        a_delay = int(a_layout[1]) if a_layout is not None else 0
+        if self.anchor_fv is not None and self.anchor_fv >= 12 and a_delay and a_delay != in_delay:
+            raise ValueError(f"the KL anchor observes {a_delay} pending inputs but the learner's game delays "
+                             f"inputs by {in_delay}: give the anchor the learner's input delay or none")
         same_enc = (
-            self.anchor_fv is None
-            or self.anchor_fv == net_fv
+            (is_v13 and self.anchor_fv in (None, 13))
+            or self.anchor_fv is None
             or {self.anchor_fv, net_fv} <= {4, 5, 6}
+            or (self.anchor_fv == net_fv
+                and (net_fv < 12 or (a_layout is None and in_delay == 0)
+                     or (a_layout is not None and a_layout == feature_layout(ck))))
         )
+        a_pend_ok = a_delay == in_delay   # the env's pending queue is the learner's; an undelayed anchor gets none
+        a_kn = layout_knowledge(a_layout) if a_layout is not None else kn
         need_sep_anchor = not same_enc
         anchor_elo_t = torch.tensor([self.anchor_elo], dtype=torch.float32)
 
@@ -603,74 +651,106 @@ class Sampler:
                 )
             )
 
-            ext_now = self.info.get("ext") if is_v12 else None
-            pend = self.env.pending_keys(0) if (in_delay and hasattr(self.env, "pending_keys")) else None
-            if is_v8:
-                self.tracker.update(view, 0)
-                self.critic_tracker.update(critic_f_raw, 0)
-                actor_ft = features(view, 0, "cpu", net_fv, tracker=self.tracker, ext=ext_now, pending=pend,
-                                    input_delay=in_delay)
-                critic_ft = features(critic_f_raw, 0, "cpu", net_fv, tracker=self.critic_tracker, ext=ext_now,
-                                     pending=pend, input_delay=in_delay)
-            else:
-                actor_ft = features(view, 0, "cpu", net_fv)
-                critic_ft = features(critic_f_raw, 0, "cpu", net_fv)
-            actor.append(actor_ft)
-            critic.append(critic_ft)
-            aggressions.append(self.ep_aggr)
-            hidden.append(self.h if self.h is not None else torch.zeros(1, net.gru.hidden_size))
-            pa_vec = self.hist.vector()
-            prev_actions.append(pa_vec)
-
-            if is_v12:
-                enc_a = net.encode_actor(actor_ft)
-                self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
-                ego, cmd, heads4 = act(
-                    None, weights, view.players[0].face, macro=use_macro, net=net, policy_feat=feat,
-                    v8_mode=True, return_heads=True,
-                )
+            if is_v13:
+                # v13 applies the observation delay itself (live_v13.LiveV13 on the true frames): the actor sees
+                # the learner's Delay lag, the critic the undelayed frame; one flat feature column each.
+                from .live_v13 import LiveV13
+                from .ppo_v13 import gru_extra, pack
+                buf = self.env.buffers[0]
+                if self.lv13 is None:
+                    self.lv13 = LiveV13(kn)
+                if critic_f_raw.seq != self._lv_seq:
+                    if len(buf.history) == 1:
+                        self.lv13.new_segment()
+                    self.lv13.push(critic_f_raw, self.info.get("ext_now"))
+                    self._lv_seq = critic_f_raw.seq
+                pend13 = tuple(self.env.pending_keys(0))[:in_delay] if in_delay else ()
+                xa = self.lv13.features(0, buf.lag, in_delay, pend13)
+                xc = self.lv13.features(0, 0, in_delay, pend13)
+                fa = pack(xa, gru_extra(critic_f_raw, 0, xa["ext_ok"][0], in_delay))
+                fc = pack(xc, gru_extra(critic_f_raw, 0, xc["ext_ok"][0], in_delay))
+                actor.append([fa])
+                critic.append([fc])
+                aggressions.append(self.ep_aggr)
+                hidden.append(self.h if self.h is not None else torch.zeros(1, net.gru.hidden_size))
+                pa_vec = self.hist.vector()
+                prev_actions.append(pa_vec)
+                enc_a = net.encode_actor([torch.from_numpy(fa)])
+                self.h, feat = net.actor_step(enc_a, h=self.h)
+                ego, cmd, heads4 = net.act(feat, view.players[0].face)
                 behaviour.append(torch.cat(human_policy_logits(heads4, weights), 1))
-                if self.hoist_critic_anchor:
-                    hidden_next.append(self.h)
-                else:
-                    v = net.critic_value(self.h, net.encode_critic(critic_ft))
-                    values.append(v.item())
-            elif is_v8:
-                enc_a = net.encode_actor(actor_ft)
-                self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
-                raw_base = net.actor_heads(feat)
-                ego, cmd, hold_log = act(
-                    raw_base,
-                    weights,
-                    view.players[0].face,
-                    macro=use_macro,
-                    net=net,
-                    policy_feat=feat,
-                    v8_mode=True,
-                    return_hold_logits=True,
-                )
-                behaviour.append(torch.cat(human_policy_logits((*raw_base, hold_log), weights), 1))
-                if self.hoist_critic_anchor:
-                    hidden_next.append(self.h)
-                else:
-                    v = net.critic_value(self.h, net.encode_critic(critic_ft))
-                    values.append(v.item())
+                hidden_next.append(self.h)
             else:
-                if self.hoist_critic_anchor:
-                    enc_a = net.encode_actor(actor_ft)
-                    self.h, feat = net.actor_step(
-                        enc_a, elo_t, self.style, self.h, self.ep_aggr, pa_vec if uses_pa else None
-                    )
-                    heads = net.actor_heads(feat, pa_vec if uses_pa else None)
-                    hidden_next.append(self.h)
+                # The actor's packet goes with its delayed view, the critic's with the undelayed frame.
+                ext_now = self.info.get("ext") if is_v12 else None
+                ext_critic = self.info.get("ext_now", ext_now) if is_v12 else None
+                pend = self.env.pending_keys(0) if (in_delay and hasattr(self.env, "pending_keys")) else None
+                if is_v8:
+                    self.tracker.update(view, 0)
+                    self.critic_tracker.update(critic_f_raw, 0)
+                    actor_ft = features(view, 0, "cpu", net_fv, tracker=self.tracker, ext=ext_now, pending=pend,
+                                        input_delay=in_delay, knowledge_version=kn)
+                    critic_ft = features(critic_f_raw, 0, "cpu", net_fv, tracker=self.critic_tracker, ext=ext_critic,
+                                         pending=pend, input_delay=in_delay, knowledge_version=kn)
                 else:
-                    if uses_pa:
-                        heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr, pa_vec)
+                    actor_ft = features(view, 0, "cpu", net_fv)
+                    critic_ft = features(critic_f_raw, 0, "cpu", net_fv)
+                actor.append(actor_ft)
+                critic.append(critic_ft)
+                aggressions.append(self.ep_aggr)
+                hidden.append(self.h if self.h is not None else torch.zeros(1, net.gru.hidden_size))
+                pa_vec = self.hist.vector()
+                prev_actions.append(pa_vec)
+
+                if is_v12:
+                    enc_a = net.encode_actor(actor_ft)
+                    self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
+                    ego, cmd, heads4 = act(
+                        None, weights, view.players[0].face, macro=use_macro, net=net, policy_feat=feat,
+                        v8_mode=True, return_heads=True,
+                    )
+                    behaviour.append(torch.cat(human_policy_logits(heads4, weights), 1))
+                    if self.hoist_critic_anchor:
+                        hidden_next.append(self.h)
                     else:
-                        heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr)
-                    values.append(v.item())
-                behaviour.append(torch.cat(human_policy_logits(heads, weights), 1))
-                ego, cmd = act(heads, weights, view.players[0].face)
+                        v = net.critic_value(self.h, net.encode_critic(critic_ft))
+                        values.append(v.item())
+                elif is_v8:
+                    enc_a = net.encode_actor(actor_ft)
+                    self.h, feat = net.actor_step(enc_a, elo_t, self.style, self.h, self.ep_aggr)
+                    raw_base = net.actor_heads(feat)
+                    ego, cmd, hold_log = act(
+                        raw_base,
+                        weights,
+                        view.players[0].face,
+                        macro=use_macro,
+                        net=net,
+                        policy_feat=feat,
+                        v8_mode=True,
+                        return_hold_logits=True,
+                    )
+                    behaviour.append(torch.cat(human_policy_logits((*raw_base, hold_log), weights), 1))
+                    if self.hoist_critic_anchor:
+                        hidden_next.append(self.h)
+                    else:
+                        v = net.critic_value(self.h, net.encode_critic(critic_ft))
+                        values.append(v.item())
+                else:
+                    if self.hoist_critic_anchor:
+                        enc_a = net.encode_actor(actor_ft)
+                        self.h, feat = net.actor_step(
+                            enc_a, elo_t, self.style, self.h, self.ep_aggr, pa_vec if uses_pa else None
+                        )
+                        heads = net.actor_heads(feat, pa_vec if uses_pa else None)
+                        hidden_next.append(self.h)
+                    else:
+                        if uses_pa:
+                            heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr, pa_vec)
+                        else:
+                            heads, v, self.h = net(actor_ft, critic_ft, elo_t, self.style, self.h, self.ep_aggr)
+                        values.append(v.item())
+                    behaviour.append(torch.cat(human_policy_logits(heads, weights), 1))
+                    ego, cmd = act(heads, weights, view.players[0].face)
 
             # Anchor prior: either hoisted to learner (zero worker cost) or evaluated inline (legacy)
             if self.hoist_critic_anchor:
@@ -678,7 +758,8 @@ class Sampler:
                     if self.anchor_fv >= 8:
                         self.atracker.update(view, 0)
                         anchor_actor.append(features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker,
-                                                     ext=self.info.get("ext"), pending=pend, input_delay=in_delay))
+                                                     ext=self.info.get("ext"), pending=pend if a_pend_ok else None,
+                                                     input_delay=a_delay, knowledge_version=a_kn))
                     else:
                         anchor_actor.append(features(view, 0, "cpu", self.anchor_fv))
             else:
@@ -687,7 +768,8 @@ class Sampler:
                 elif self.anchor_fv >= 8:
                     self.atracker.update(view, 0)
                     base = features(view, 0, "cpu", self.anchor_fv, tracker=self.atracker,
-                                    ext=self.info.get("ext"), pending=pend, input_delay=in_delay)
+                                    ext=self.info.get("ext"), pending=pend if a_pend_ok else None,
+                                    input_delay=a_delay, knowledge_version=a_kn)
                 else:
                     base = features(view, 0, "cpu", self.anchor_fv)
                 if self.anchor_fv >= 12:
@@ -728,12 +810,14 @@ class Sampler:
                     self.otracker.update(opp, 1)
                     o_delay = int(getattr(self.opponent, "input_delay", 0) or 0)
                     o_pend = self.env.pending_keys(1) if (o_delay and hasattr(self.env, "pending_keys")) else None
+                    o_ext = side_ext(self.info, 1) if opp_fv >= 12 else None
                     o_enc = self.opponent.encode_actor(features(
-                        opp, 1, "cpu", opp_fv, tracker=self.otracker, ext=self.info.get("ext"), pending=o_pend,
-                        input_delay=o_delay,
+                        opp, 1, "cpu", opp_fv, tracker=self.otracker, ext=o_ext, pending=o_pend,
+                        input_delay=o_delay, knowledge_version=getattr(self.opponent, "knowledge", None),
                     ))
                     self.oh, o_feat = self.opponent.actor_step(o_enc, opp_elo_t, self.style, self.oh, 1.0)
-                    oh = self.opponent.actor_heads(o_feat)
+                    # v12 act() samples from the autoregressive heads itself; the v8 heads only below v12.
+                    oh = self.opponent.actor_heads(o_feat) if opp_fv < 12 else None
                     ospec = self.opp_spec
                     oego, cmd2 = act(
                         oh,
@@ -779,7 +863,9 @@ class Sampler:
                 cmd = (cmd, cmd2)
             elif script is not None:
                 # The tool reads live memory: the script decides on the true frame of this tick.
-                script_ext = self.info.get("ext")   # only a game started for plan["script_ext"] sends one
+                # Only when this match asked for it (plan["script_ext"]): a v12 learner's game sends packets too,
+                # and the scripted AI must not get true values there that it gets nowhere else.
+                script_ext = self.info.get("ext_now") if plan.get("script_ext") else None
                 if script_ext is None:
                     cmd2, self.script_state = script(critic_f_raw, 1, self.script_state)
                 else:
@@ -850,16 +936,34 @@ class Sampler:
         bootstrap = 0.0
         bootstrap_h_T = None
         bootstrap_critic = None
-        if not dones[-1]:
+        if not dones[-1] and is_v13:
+            from .ppo_v13 import gru_extra, pack
+            c_T = self.info["critic"]
+            buf = self.env.buffers[0]
+            if c_T.seq != self._lv_seq:            # pushed here; the next collect() does not push it again
+                if len(buf.history) == 1:
+                    self.lv13.new_segment()
+                self.lv13.push(c_T, self.info.get("ext_now"))
+                self._lv_seq = c_T.seq
+            pend_T = tuple(self.env.pending_keys(0))[:in_delay] if in_delay else ()
+            xa = self.lv13.features(0, buf.lag, in_delay, pend_T)
+            xc = self.lv13.features(0, 0, in_delay, pend_T)
+            fa_T = pack(xa, gru_extra(c_T, 0, xa["ext_ok"][0], in_delay))
+            fc_T = pack(xc, gru_extra(c_T, 0, xc["ext_ok"][0], in_delay))
+            h_T, _ = net.actor_step(net.encode_actor([torch.from_numpy(fa_T)]), h=self.h)
+            bootstrap_h_T = h_T.numpy()
+            bootstrap_critic = [fc_T]
+        elif not dones[-1]:
             f_T = self.view[0] if two else self.view
             c_T = self.info["critic"]
             if is_v8:
                 ext_T = self.info.get("ext") if is_v12 else None
+                ext_cT = self.info.get("ext_now", ext_T) if is_v12 else None
                 pend_T = self.env.pending_keys(0) if (in_delay and hasattr(self.env, "pending_keys")) else None
                 fa_T = features(f_T, 0, "cpu", net_fv, tracker=self.tracker.peek(f_T, 0), ext=ext_T, pending=pend_T,
-                                input_delay=in_delay)
-                fc_T = features(c_T, 0, "cpu", net_fv, tracker=self.critic_tracker.peek(c_T, 0), ext=ext_T,
-                                pending=pend_T, input_delay=in_delay)
+                                input_delay=in_delay, knowledge_version=kn)
+                fc_T = features(c_T, 0, "cpu", net_fv, tracker=self.critic_tracker.peek(c_T, 0), ext=ext_cT,
+                                pending=pend_T, input_delay=in_delay, knowledge_version=kn)
             else:
                 fa_T = features(f_T, 0, "cpu", net_fv)
                 fc_T = features(c_T, 0, "cpu", net_fv)
@@ -886,8 +990,8 @@ class Sampler:
         old = log_prob(torch.cat(behaviour).split(splits, 1), actions_t, v8_mode=is_v8)
 
         out = dict(
-            actor=[v.numpy() for v in collate(actor)],
-            critic=[v.numpy() for v in collate(critic)],
+            actor=[np.concatenate([a[0] for a in actor])] if is_v13 else [v.numpy() for v in collate(actor)],
+            critic=[np.concatenate([c[0] for c in critic])] if is_v13 else [v.numpy() for v in collate(critic)],
             action=actions_t.numpy(),
             prev_action=torch.cat(prev_actions).numpy(),
             old=old.numpy(),
@@ -933,7 +1037,8 @@ def _get_sampler():
     return _local.sampler
 
 
-def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None):
+def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None,
+               anchor_layout=None):
     _local.sampler = Sampler(
         worker,
         anchor,
@@ -941,6 +1046,7 @@ def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=N
         hoist_critic_anchor=hoist_critic_anchor,
         standby_worker=standby_worker,
         anchor_fv=anchor_fv,
+        anchor_layout=anchor_layout,
     )
 
 

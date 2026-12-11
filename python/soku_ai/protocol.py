@@ -34,12 +34,16 @@ class Frame:
 # memory and the v3 frame does not hold, as raw values (script_ai interprets them). Layout = cpp/soku_bridge/wire.hpp:
 # ExtHead, ExtPlayer[2], then for P1 and P2 their objects (at most EXT_OBJ_CAP each), each an ExtObj followed by its
 # hurt boxes, attack boxes and one more box per set bit of attack_rot. Never part of a shard.
-EXT_KIND, EXT_FLAG, EXT_OBJ_CAP = 6, 0x80, 256
-EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_BOX = map(Struct, (
-    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<4i"))
-assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_BOX)] == [16,528,48,16]
+# ExtHead.flags bit 0 (EXT_OBJ_V2, bridges built from 2026-12-11 on): every ExtObj carries 8 more bytes, the object's
+# collision state (GameObjectBase +0x190 collisionType, +0x194 collisionLimit, +0x1B8 / +0x1BC their values of the
+# previous frame) and GameObject +0x394 grazeCounter / +0x396 projectile-hit counter. Without the bit (data/ext_corpus_v1)
+# the records are the 48-byte v1 layout and those fields decode as 0.
+EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2 = 6, 0x80, 256, 0x01
+EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX = map(Struct, (
+    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i"))
+assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX)] == [16,528,48,56,16]
 EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
-EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT.size + 15*EXT_BOX.size)
+EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size)
 _NO_BOXES = ((0,0,0,0),)*5
 
 @dataclass(frozen=True)
@@ -86,6 +90,14 @@ class ExtObject:
     active:int=0                     # +0x34C != 0, the condition for being in Frame.objects
     hurt:tuple=(); attack:tuple=()
     attack_rot_box:tuple=()          # one per set bit of attack_rot, lowest bit first
+    # EXT_OBJ_V2 only (0 in v1 packets):
+    collision_type:int=0             # +0x190: 0 none, 1 hit, 2 blocked, 3, 4 bullet clash (high density), 5,
+                                     # 6 grazed, 7 armored, 8 bullet clash (same density); set by the last contact
+    collision_limit:int=0            # +0x194 (signed char): contacts this object may still make; 0 = used up
+    prev_collision_type:int=0        # +0x1B8: collision_type of the previous frame
+    prev_collision_limit:int=0       # +0x1BC: collision_limit of the previous frame
+    graze_counter:int=0              # GameObject +0x394 (the frame packet's Object.graze_count)
+    projectile_hits:int=0            # GameObject +0x396 (SokuLib: otherProjectileHit)
 
 @dataclass(frozen=True)
 class Ext:
@@ -113,7 +125,8 @@ def encode_ext(e):
         for o in objs:
             nh,na,rot=_ext_boxes(o)
             if (len(o.hurt),len(o.attack),len(o.attack_rot_box))!=(nh,na,len(rot)): raise ValueError("ext object boxes")
-            data.extend(EXT_OBJECT.pack(*astuple(o)[:18]))
+            v=astuple(o)
+            data.extend(EXT_OBJECT2.pack(*v[:18],*v[21:27]) if e.flags&EXT_OBJ_V2 else EXT_OBJECT.pack(*v[:18]))
             for b in (*o.hurt,*o.attack,*o.attack_rot_box): data.extend(EXT_BOX.pack(*b))
     return packet(EXT_KIND,e.seq,data)
 
@@ -126,12 +139,13 @@ def decode_ext(seq,data):
         v=EXT_PLAYER.unpack_from(data,offset)
         boxes=[tuple(tuple(v[9+20*g+4*i:13+20*g+4*i]) for i in range(5)) for g in range(3)]
         ps.append(ExtFighter(*v[:9],*boxes,*v[69:78],v[78:83],*v[83:95],v[95:103],v[103]))
-    pos=EXT_MIN; objects=[]
+    pos=EXT_MIN; objects=[]; rec=EXT_OBJECT2 if flags&EXT_OBJ_V2 else EXT_OBJECT
     for n in (n0,n1):
         objs=[]
         for _ in range(n):
-            if pos+EXT_OBJECT.size>len(data): raise ValueError("ext object span")
-            o=ExtObject(*EXT_OBJECT.unpack_from(data,pos)); pos+=EXT_OBJECT.size
+            if pos+rec.size>len(data): raise ValueError("ext object span")
+            v=rec.unpack_from(data,pos); pos+=rec.size
+            o=ExtObject(*v[:18],(),(),(),*v[18:])
             nh,na,rot=_ext_boxes(o); count=nh+na+len(rot)
             if pos+count*EXT_BOX.size>len(data): raise ValueError("ext object span")
             b=[EXT_BOX.unpack_from(data,pos+EXT_BOX.size*i) for i in range(count)]; pos+=count*EXT_BOX.size

@@ -12,6 +12,13 @@ Evaluates frozen raw Wire-v3 validation probes (`data/probes/raw_val_probes.npz`
 - Combo Continuation Probe
 - 15-Second (900f) State-Swap + Reverse H-Swap + 4f Sustained Swap + Copy-Prev (`#19/#20`)
 - Hold-Head Dynamics (`#13`) & Onset Direction / Button F1 Calibration
+- Counterfactuals (report only, never gate): point-blank bullet removal, typhoon (no guard), sunshower
+  (wrong-height guard crushes at once), cloudy (spell cost - 1)
+
+v12 checkpoints need the extension packet of every probe frame: `data/probes/raw_val_probes_ext.npz`
+(`python scripts/build_probes.py --attach-ext`). Their (direction, buttons, intent) are reported as the
+manual-input marginals: intent logits as they are, direction from its head, each button's probability
+averaged over the directions (intent 0, the branch in which direction and buttons are pressed as such).
 """
 import argparse
 from dataclasses import replace
@@ -35,11 +42,13 @@ from soku_ai.model import (
     checkpoint_hold_durations,
     checkpoint_infer_elo,
     checkpoint_uses_prev_action,
+    checkpoint_v12,
     features,
     human_policy_logits,
 )
 from soku_ai.policy import checkpoint_character, checkpoint_delay, load_policy
-from soku_ai.rewards import is_crushed
+from soku_ai.cards import card_cost
+from soku_ai.rewards import is_crushed, is_sentinel_object
 from soku_ai.telemetry import probe_collapse_findings
 
 DEFAULT_PROBES_PATH = Path("data/probes/raw_val_probes.npz")
@@ -129,6 +138,170 @@ def _decode_clip(bundle: dict, f_start: int, f_len: int) -> list:
     return frames
 
 
+_EXT_SIDECAR_CACHE: dict[str, dict] = {}
+# v12 object token columns read as embedding indices by EncoderV12 (column 18: dense object-action index); the
+# model module's own list wins when it has one
+try:
+    from soku_ai.model_v12 import OBJ_ID_COLS as _V12_OBJ_ID_COLS
+except ImportError:
+    _V12_OBJ_ID_COLS = (18,)
+
+# Weather ids (SokuLib Weather.hpp; `Frame.weather` is the ACTIVE weather, `displayed_weather` the forecast:
+# on replays blocking stops under weather == 13 but not under (weather 21, displayed 13)).
+WEATHER_CLOUDY, WEATHER_SUN_SHOWER, WEATHER_TYPHOON = 2, 8, 13
+
+
+def ext_sidecar_path(bundle_path) -> Path:
+    p = Path(bundle_path)
+    return p.with_name(p.stem + "_ext.npz")
+
+
+def _load_ext_sidecar(bundle: dict) -> dict:
+    """The extension packets of the bundle's frames keyed by (match index, seq) (scripts/build_probes.py
+    --attach-ext); decoded lazily."""
+    key = bundle["path"]
+    sc = _EXT_SIDECAR_CACHE.get(key)
+    if sc is not None:
+        return sc
+    path = ext_sidecar_path(key)
+    if not path.is_file():
+        raise FileNotFoundError(f"v12 probes need {path}: run scripts/build_probes.py --attach-ext --out {key}")
+    with np.load(path, allow_pickle=False) as z:
+        sha = str(z["bundle_sha256"].item())
+        if sha != _file_sha256(key):
+            raise ValueError(f"{path} belongs to another probe bundle (sha {sha[:12]}): rebuild it with --attach-ext")
+        idx = {(int(m), int(q)): k for k, (m, q) in enumerate(zip(z["ext_match_idx"].tolist(), z["ext_seq"].tolist()))}
+        sc = dict(index=idx, offsets=z["ext_offsets"].astype(np.int64), data=z["ext_bytes"].tobytes(), decoded={})
+    _EXT_SIDECAR_CACHE[key] = sc
+    return sc
+
+
+def _ext_of(sc: dict, m: int, seq: int):
+    """protocol.Ext of frame `seq` of bundle match `m`, or None when the sidecar lacks it."""
+    k = sc["index"].get((int(m), int(seq)))
+    if k is None:
+        return None
+    e = sc["decoded"].get(k)
+    if e is None:
+        pkt = sc["data"][int(sc["offsets"][k]):int(sc["offsets"][k + 1])]
+        e = wire.decode_ext(int(seq), pkt[16:])
+        sc["decoded"][k] = e
+    return e
+
+
+def _clip_exts(bundle: dict, sc: dict | None, fs: int, fl: int, m: int):
+    """Extension packets of a clip's frames (None without a sidecar, or when one of them is missing)."""
+    if sc is None:
+        return None
+    exts = [_ext_of(sc, m, f.seq) for f in _decode_clip(bundle, fs, fl)]
+    return None if any(e is None for e in exts) else exts
+
+
+def _ext_complete_idx(bundle: dict, sc: dict | None, rows: np.ndarray, idx: np.ndarray, clips) -> np.ndarray:
+    """`idx` without the rows whose clips (list of (f_start col, f_len col, match col)) lack a packet (v12)."""
+    if sc is None or len(idx) == 0:
+        return idx
+    keep = [i for i in idx if all(_clip_exts(bundle, sc, int(rows[i][a]), int(rows[i][b]), int(rows[i][c])) is not None
+                                  for a, b, c in clips)]
+    return np.asarray(keep, dtype=np.int64)
+
+
+def _with_weather(w: int):
+    """Frame map that makes weather `w` active (and forecast) on every frame of a clip."""
+    def fmap(f):
+        return replace(f, weather=w, displayed_weather=w, weather_counter=f.weather_counter if f.weather_counter > 0 else 500)
+    return fmap
+
+
+def _point_blank_threats(v, side: int) -> list:
+    """Enemy objects of a (delayed) view that are live hitboxes close to `side` or closing in fast
+    (the object part of rewards.is_defense_threat_frame)."""
+    me, opp = v.players[side], v.players[1 - side]
+    ego = 1.0 if me.face >= 0 else -1.0
+    opp_facing_me = 1.0 if opp.face == -int(ego) else -1.0
+    out = []
+    for o in v.objects:
+        if o.owner == side or o.collision != 0 or o.w <= 0 or o.h <= 0 or is_sentinel_object(o):
+            continue
+        odx, ody = (o.x - me.x) * ego, o.y - me.y
+        near = abs(odx) < 250.0 and abs(ody) < 180.0
+        if not near and abs(ody) < 220.0:
+            closing = -(o.vx * (-opp_facing_me) - me.vx) * (1.0 if odx >= 0.0 else -1.0)
+            near = closing > 1.0 and abs(odx) / closing < 19.5
+        if near:
+            out.append(o)
+    return out
+
+
+def _without_objects(v, ext, side: int, gone: list):
+    """(view, ext packet) with the enemy objects `gone` deleted from both (ext objects matched by position,
+    the rule the v12 features use to pair them)."""
+    gone_ids = {id(o) for o in gone}
+    v2 = replace(v, objects=tuple(o for o in v.objects if id(o) not in gone_ids))
+    if ext is None:
+        return v2, None
+    pos = [(o.x, o.y) for o in gone]
+    objs = list(ext.objects)
+    enemy = list(objs[1 - side])
+    kept = []
+    for eo in enemy:
+        hit = next((k for k, xy in enumerate(pos) if xy == (eo.x, eo.y)), None)
+        if hit is None:
+            kept.append(eo)
+        else:
+            pos.pop(hit)
+    objs[1 - side] = tuple(kept)
+    totals = list(ext.object_totals)
+    totals[1 - side] = max(0, totals[1 - side] - (len(enemy) - len(kept)))
+    return v2, replace(ext, objects=tuple(objs), object_totals=tuple(totals))
+
+
+def _without_enemy_objects_ext(ext, side: int):
+    if ext is None:
+        return None
+    objs = list(ext.objects)
+    objs[1 - side] = ()
+    totals = list(ext.object_totals)
+    totals[1 - side] = 0
+    return replace(ext, objects=tuple(objs), object_totals=tuple(totals))
+
+
+def _feature_fn(fv: int, knowledge=None, input_delay: int = 0):
+    """features(view, side, tracker_or_snapshot, ext) for feature version `fv` (ext / knowledge: v12 only)."""
+    if fv == 12:
+        def f(v, side, tr, ext):
+            return features(v, side, "cpu", fv, tracker=tr, ext=ext, knowledge_version=knowledge,
+                            pending=() if input_delay else None, input_delay=input_delay)
+    elif fv >= 8:
+        def f(v, side, tr, ext):
+            return features(v, side, "cpu", fv, tracker=tr)
+    else:
+        def f(v, side, tr, ext):
+            return features(v, side, "cpu", fv)
+    return f
+
+
+def _policy_logits(net, raw, weights):
+    """human_policy_logits for every family: v12 (ARHeads) is turned into its manual-input marginals
+    (direction head, button probabilities averaged over the directions at intent 0)."""
+    x = getattr(raw, "x", None)
+    if x is not None and getattr(raw, "i", None) is not None:
+        from soku_ai.model_v12 import NUM_INTENTS_V12, button_logits
+        feat = x
+        d = net.direction(feat)
+        dp = d.softmax(-1)
+        B = feat.shape[0]
+        io = feat.new_zeros((B, NUM_INTENTS_V12))
+        io[:, 0] = 1.0
+        eye = torch.eye(9, dtype=feat.dtype, device=feat.device)
+        pb = 0.0
+        for k in range(9):
+            pb = pb + dp[:, k:k + 1] * button_logits(net, feat, io, eye[k].expand(B, 9)).sigmoid()
+        b = torch.logit(pb.clamp(1e-6, 1.0 - 1e-6))
+        raw = (d, b, raw.i)
+    return human_policy_logits(raw, weights)
+
+
 def _select_indices(rows: np.ndarray, char_col: int, char_id: int | None, limit: int, min_own: int = 20) -> np.ndarray:
     n = len(rows)
     if n == 0:
@@ -156,8 +329,11 @@ def _ego_dir(p, face: int) -> int:
 def _extract_fixed_len_clips(bundle: dict, rows: np.ndarray, elos: np.ndarray, idx: np.ndarray, *,
                              f_start_col: int, eval_off: int, side_col: int,
                              fv: int, d_max: int, d_min: int | None, expose_opp_cards: bool,
-                             uses_pa: bool, return_last_views: bool = False):
-    """Prepare collated [B*(eval_off+1)] feature batch + PA sequence for fixed-length clips."""
+                             uses_pa: bool, return_last_views: bool = False,
+                             m_col: int | None = None, ext_sc: dict | None = None, feat_fn=None, frame_map=None):
+    """Prepare collated [B*(eval_off+1)] feature batch + PA sequence for fixed-length clips.
+    v12 (`ext_sc`): each frame's extension packet goes through the same Delay as the frame (Delay.view_ext);
+    `last_exts` holds the packet of each last view. `frame_map` rewrites every frame of a clip (weather probes)."""
     if len(idx) == 0:
         return None
     L = eval_off + 1
@@ -166,6 +342,8 @@ def _extract_fixed_len_clips(bundle: dict, rows: np.ndarray, elos: np.ndarray, i
     elo_list = []
     last_views = [] if return_last_views else None
     last_trackers = [] if (return_last_views and fv >= 8) else None
+    last_exts = [] if return_last_views else None
+    feat_fn = feat_fn or _feature_fn(fv)
     tgt_dirs = []
     tgt_btns = []
     prev_btns_list = []
@@ -176,15 +354,22 @@ def _extract_fixed_len_clips(bundle: dict, rows: np.ndarray, elos: np.ndarray, i
         fl = int(row[f_start_col + 1])
         side = int(row[side_col])
         frames = _decode_clip(bundle, fs, fl)
+        exts = _clip_exts(bundle, ext_sc, fs, fl, int(row[m_col])) if (ext_sc is not None and m_col is not None) else None
+        if ext_sc is not None and exts is None:
+            raise ValueError("clip without extension packets reached a v12 probe (filter with _ext_complete_idx)")
+        if frame_map is not None:
+            frames = [frame_map(f) for f in frames]
         dl = Delay(d_max, side, d_min, seed=fs, expose_opp_cards=expose_opp_cards)
-        tr = FrameTracker() if fv >= 8 else None
+        tr = FrameTracker(v12=(fv == 12)) if fv >= 8 else None
         hist = ActionHistory() if uses_pa else None
         elo_list.append(float(elos[r_i]))
         for j in range(L):
             f = frames[j]
-            v = dl.push(f)
+            v = dl.push(f, exts[j] if exts is not None else None)
+            v_ext = dl.view_ext if exts is not None else None
             if j == L - 1 and return_last_views:
                 last_views.append((v, side, f))
+                last_exts.append(v_ext)
                 if tr is not None:
                     # Save tracker state right BEFORE updating on final frame so peek() works cleanly
                     snap_copy = FrameTracker()
@@ -193,7 +378,7 @@ def _extract_fixed_len_clips(bundle: dict, rows: np.ndarray, elos: np.ndarray, i
                     last_trackers.append(snap_copy)
             if tr is not None:
                 tr.update(v, side)
-            ft = features(v, side, "cpu", fv, tracker=tr) if fv >= 8 else features(v, side, "cpu", fv)
+            ft = feat_fn(v, side, tr, v_ext)
             feats_flat.append(ft)
             if uses_pa:
                 pa_list.append(hist.vector())
@@ -221,47 +406,133 @@ def _extract_fixed_len_clips(bundle: dict, rows: np.ndarray, elos: np.ndarray, i
         rows=rows[idx],
         last_views=last_views,
         last_trackers=last_trackers,
+        last_exts=last_exts,
         tgt_dirs=torch.tensor(tgt_dirs, dtype=torch.long),
         tgt_btns=torch.tensor(tgt_btns, dtype=torch.long),
         prev_btns=torch.tensor(prev_btns_list, dtype=torch.long),
     )
 
 
+def _even_pick(idx, limit: int) -> np.ndarray:
+    idx = np.asarray(idx, dtype=np.int64)
+    if len(idx) > limit:
+        idx = idx[np.linspace(0, len(idx) - 1, limit, dtype=np.int64)]
+    return idx
+
+
+def _own_or_all(rows: np.ndarray, cand: list, char_col: int, char_id, min_own: int) -> list:
+    if char_id is not None and char_id >= 0:
+        own = [i for i in cand if rows[i][char_col] == char_id]
+        if len(own) >= min_own:
+            return own
+    return cand
+
+
+def _prepare_counterfactuals(bundle, sc, char_id, fv, feat_fn, extract, tb, tb_idx, max_n: int = 80) -> dict:
+    """Paired inputs of the counterfactual probes (see evaluate_probes section 9).
+
+      bullet_rm  threat-block clips whose last view has a point-blank live enemy hitbox and no close attacking
+                 opponent body: the same last step with those objects deleted from the frame and the packet
+      typhoon    threat-block clips (weather != typhoon), every frame re-observed under an active typhoon
+      sunshower  threat-block clips whose next human direction is a guard (1 / 4), under an active sunshower
+      cloudy     neutral frames whose slot-0 spell costs exactly one card more than the hand holds, under cloudy
+    """
+    out = dict(bullet_rm=None, typhoon=None, sunshower=None, cloudy=None)
+    if tb is not None:
+        keep, base, rm = [], [], []
+        for k, (v, side, _f) in enumerate(tb["last_views"]):
+            me, opp = v.players[side], v.players[1 - side]
+            if opp.face != 0 and opp.action >= 300 and abs(opp.x - me.x) < 350.0:
+                continue                       # the opponent's own attack is a threat: not a bullet-only frame
+            gone = _point_blank_threats(v, side)
+            if not gone:
+                continue
+            x = tb["last_exts"][k]
+            v_rm, x_rm = _without_objects(v, x, side, gone)
+            tr = tb["last_trackers"][k] if tb["last_trackers"] else None
+            base.append(feat_fn(v, side, tr.peek(v, side) if tr else None, x))
+            rm.append(feat_fn(v_rm, side, tr.peek(v_rm, side) if tr else None, x_rm))
+            keep.append(k)
+            if len(keep) >= max_n:
+                break
+        if keep:
+            out["bullet_rm"] = dict(keep=torch.tensor(keep, dtype=torch.long), base=_collate(base), rm=_collate(rm))
+    rows = bundle["threat_rows"]
+
+    def last_frame(row, off):
+        return _decode_clip(bundle, int(row[0]), int(row[1]))[off]
+
+    def pair(name, idx, eval_off, fmap, **kw):
+        if len(idx) == 0:
+            return None
+        base = extract(name, idx, eval_off=eval_off, side_col=3, m_col=5, **kw)
+        mod = extract(name, idx, eval_off=eval_off, side_col=3, m_col=5, frame_map=fmap, **kw)
+        return None if base is None or mod is None else dict(base=base, mod=mod)
+
+    ty = [i for i in tb_idx if last_frame(rows[i], 36).weather != WEATHER_TYPHOON]
+    out["typhoon"] = pair("threat_rows", _even_pick(ty, max_n), 36, _with_weather(WEATHER_TYPHOON))
+    ss = [i for i in tb_idx if int(rows[i][7]) in (1, 4) and last_frame(rows[i], 36).weather != WEATHER_SUN_SHOWER]
+    out["sunshower"] = pair("threat_rows", _even_pick(ss, max_n), 36, _with_weather(WEATHER_SUN_SHOWER))
+
+    m3 = np.nonzero(bundle["cal_rows"][:, 6] == 3)[0]
+    if len(m3):
+        sub_rows, sub_elos = bundle["cal_rows"][m3], bundle["cal_elos"][m3]
+        cand = []
+        for i, row in enumerate(sub_rows):
+            f = last_frame(row, 32)
+            me = f.players[int(row[3])]
+            hand = [c for c in me.cards if 0 <= c < 65535]
+            c0 = me.cards[0] if me.cards else 65535
+            if (200 <= c0 < 65535 and f.weather != WEATHER_CLOUDY
+                    and card_cost(me.character, c0) == len(hand) + 1):
+                cand.append(i)
+        cand = _own_or_all(sub_rows, cand, 4, char_id, 15)
+        cand = _ext_complete_idx(bundle, sc, sub_rows, np.asarray(cand, dtype=np.int64), [(0, 1, 5)])
+        out["cloudy"] = pair("cal_rows", _even_pick(cand, max_n), 32, _with_weather(WEATHER_CLOUDY),
+                             rows=sub_rows, elos=sub_elos)
+    return out
+
+
 def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
                    d_max: int, d_min: int | None, expose_opp_cards: bool,
                    *, max_threat: int, max_safe: int, max_crush_cf: int,
-                   max_swap: int, max_dir_chg: int, max_cal_per_bucket: int) -> dict:
+                   max_swap: int, max_dir_chg: int, max_cal_per_bucket: int,
+                   knowledge=None, input_delay: int = 0) -> dict:
     bundle = _load_raw_bundle(probes_path)
     key = (
         bundle["path"], char_id, fv, d_max, d_min, expose_opp_cards,
         max_threat, max_safe, max_crush_cf, max_swap, max_dir_chg, max_cal_per_bucket,
+        knowledge if fv == 12 else None, int(input_delay) if fv == 12 else 0,
     )
     if key in _PREPARED_SUITE_CACHE:
         return _PREPARED_SUITE_CACHE[key]
 
     uses_pa = fv in (5, 7)
+    sc = _load_ext_sidecar(bundle) if fv == 12 else None
+    feat_fn = _feature_fn(fv, knowledge, int(input_delay))
+
+    def sel(name, char_col, limit, min_own, clips):
+        idx = _select_indices(bundle[name], char_col, char_id, limit, min_own=min_own)
+        return _ext_complete_idx(bundle, sc, bundle[name], idx, clips)
+
+    def extract(name, idx, *, f_start_col=0, eval_off, side_col, m_col, last=False, frame_map=None,
+                rows=None, elos=None):
+        return _extract_fixed_len_clips(
+            bundle, bundle[name] if rows is None else rows, bundle[name.replace("_rows", "_elos")] if elos is None else elos,
+            idx, f_start_col=f_start_col, eval_off=eval_off, side_col=side_col, fv=fv, d_max=d_max, d_min=d_min,
+            expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=last,
+            m_col=m_col, ext_sc=sc, feat_fn=feat_fn, frame_map=frame_map,
+        )
 
     # 1. Threat-block & Safe-far
-    tb_idx = _select_indices(bundle["threat_rows"], 4, char_id, max_threat, min_own=20)
-    sf_idx = _select_indices(bundle["safe_rows"], 4, char_id, max_safe, min_own=20)
-    tb = _extract_fixed_len_clips(
-        bundle, bundle["threat_rows"], bundle["threat_elos"], tb_idx,
-        f_start_col=0, eval_off=36, side_col=3, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=True,
-    )
-    sf = _extract_fixed_len_clips(
-        bundle, bundle["safe_rows"], bundle["safe_elos"], sf_idx,
-        f_start_col=0, eval_off=36, side_col=3, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=False,
-    )
+    tb_idx = sel("threat_rows", 4, max_threat, 20, [(0, 1, 5)])
+    sf_idx = sel("safe_rows", 4, max_safe, 20, [(0, 1, 5)])
+    tb = extract("threat_rows", tb_idx, eval_off=36, side_col=3, m_col=5, last=True)
+    sf = extract("safe_rows", sf_idx, eval_off=36, side_col=3, m_col=5)
 
     # 2. Crush counterfactual (151 -> 143 on own-char held-out blockstun clips)
-    cf_idx = _select_indices(bundle["crush_cf_rows"], 4, char_id, max_crush_cf, min_own=20)
-    cf = _extract_fixed_len_clips(
-        bundle, bundle["crush_cf_rows"], bundle["crush_cf_elos"], cf_idx,
-        f_start_col=0, eval_off=36, side_col=3, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=True,
-    )
+    cf_idx = sel("crush_cf_rows", 4, max_crush_cf, 20, [(0, 1, 5)])
+    cf = extract("crush_cf_rows", cf_idx, eval_off=36, side_col=3, m_col=5, last=True)
     # Build paired final-frame features for v_blk (opp.action=151) vs v_cr (opp.action=143)
     if cf is not None:
         blk_feats = []
@@ -281,25 +552,23 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
                 time_with_broken_orb=1,
             )
             v_cr = replace(v_last, players=tuple(ps_cr))
-            if fv >= 8:
-                tr_prev = cf["last_trackers"][idx_b]
-                blk_feats.append(features(v_blk, side, "cpu", fv, tracker=tr_prev.peek(v_blk, side)))
-                cr_feats.append(features(v_cr, side, "cpu", fv, tracker=tr_prev.peek(v_cr, side)))
-            else:
-                blk_feats.append(features(v_blk, side, "cpu", fv))
-                cr_feats.append(features(v_cr, side, "cpu", fv))
+            x_last = cf["last_exts"][idx_b]
+            tr_prev = cf["last_trackers"][idx_b] if fv >= 8 else None
+            blk_feats.append(feat_fn(v_blk, side, tr_prev.peek(v_blk, side) if tr_prev else None, x_last))
+            cr_feats.append(feat_fn(v_cr, side, tr_prev.peek(v_cr, side) if tr_prev else None, x_last))
         cf["blk_last"] = _collate(blk_feats)
         cf["cr_last"] = _collate(cr_feats)
 
     # 3. Real 143/145 crush episodes (own-char if >= 15 else pooled across all val matches)
-    cr_idx = _select_indices(bundle["crush_real_rows"], 5, char_id, 80, min_own=15)
+    cr_idx = sel("crush_real_rows", 5, 80, 15, [(0, 1, 6)])
     crush_real = []
     for r_i in cr_idx:
         row = bundle["crush_real_rows"][r_i]
         fs, fl, onset_off, post_len, side = int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4])
         frames = _decode_clip(bundle, fs, fl)
+        exts = _clip_exts(bundle, sc, fs, fl, int(row[6]))
         dl = Delay(d_max, side, d_min, seed=fs, expose_opp_cards=expose_opp_cards)
-        tr = FrameTracker() if fv >= 8 else None
+        tr = FrameTracker(v12=(fv == 12)) if fv >= 8 else None
         hist = ActionHistory() if uses_pa else None
         clip_feats = []
         clip_pas = [] if uses_pa else None
@@ -308,10 +577,10 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
         tgt_ds = []
         for j in range(fl - 1):
             f, g = frames[j], frames[j + 1]
-            v = dl.push(f)
+            v = dl.push(f, exts[j] if exts is not None else None)
             if tr is not None:
                 tr.update(v, side)
-            clip_feats.append(features(v, side, "cpu", fv, tracker=tr) if fv >= 8 else features(v, side, "cpu", fv))
+            clip_feats.append(feat_fn(v, side, tr, dl.view_ext if exts is not None else None))
             if uses_pa:
                 clip_pas.append(hist.vector())
                 hist.update(_ego_dir(g.players[side], f.players[side].face), g.players[side].buttons)
@@ -332,25 +601,13 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
             ))
 
     # 4. 15-second State-Swap pairs (f1: [t1-40..t1], f2: [t2-40..t2])
-    sw_idx = _select_indices(bundle["swap_rows"], 5, char_id, max_swap, min_own=20)
-    sw1 = _extract_fixed_len_clips(
-        bundle, bundle["swap_rows"], bundle["swap_elos"], sw_idx,
-        f_start_col=0, eval_off=40, side_col=4, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=False,
-    )
-    sw2 = _extract_fixed_len_clips(
-        bundle, bundle["swap_rows"], bundle["swap_elos"], sw_idx,
-        f_start_col=2, eval_off=40, side_col=4, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=False,
-    )
+    sw_idx = sel("swap_rows", 5, max_swap, 20, [(0, 1, 6), (2, 3, 6)])
+    sw1 = extract("swap_rows", sw_idx, f_start_col=0, eval_off=40, side_col=4, m_col=6)
+    sw2 = extract("swap_rows", sw_idx, f_start_col=2, eval_off=40, side_col=4, m_col=6)
 
     # 5. Human direction-change clips
-    dc_idx = _select_indices(bundle["dir_chg_rows"], 4, char_id, max_dir_chg, min_own=20)
-    dc = _extract_fixed_len_clips(
-        bundle, bundle["dir_chg_rows"], bundle["dir_chg_elos"], dc_idx,
-        f_start_col=0, eval_off=32, side_col=3, fv=fv, d_max=d_max, d_min=d_min,
-        expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=False,
-    )
+    dc_idx = sel("dir_chg_rows", 4, max_dir_chg, 20, [(0, 1, 5)])
+    dc = extract("dir_chg_rows", dc_idx, eval_off=32, side_col=3, m_col=5)
 
     # 6. Calibration buckets (0=close_A, 1=far_A, 2=card_ready, 3=card_unready, 4=combo_cont)
     cal_buckets = {}
@@ -361,13 +618,11 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
             continue
         sub_rows = bundle["cal_rows"][mask_b]
         sub_elos = bundle["cal_elos"][mask_b]
-        sel = _select_indices(sub_rows, 4, char_id, max_cal_per_bucket, min_own=15)
+        sel_b = _ext_complete_idx(bundle, sc, sub_rows,
+                                  _select_indices(sub_rows, 4, char_id, max_cal_per_bucket, min_own=15), [(0, 1, 5)])
         need_views = (bkt in (0, 2, 3))
-        cal_buckets[bkt] = _extract_fixed_len_clips(
-            bundle, sub_rows, sub_elos, sel,
-            f_start_col=0, eval_off=32, side_col=3, fv=fv, d_max=d_max, d_min=d_min,
-            expose_opp_cards=expose_opp_cards, uses_pa=uses_pa, return_last_views=need_views,
-        )
+        cal_buckets[bkt] = extract("cal_rows", sel_b, eval_off=32, side_col=3, m_col=5, last=need_views,
+                                   rows=sub_rows, elos=sub_elos)
     # Build paired card-castable counterfactual on bucket 3 (slot0 uncastable -> castable system card 0)
     if cal_buckets.get(3) is not None:
         cb3 = cal_buckets[3]
@@ -377,12 +632,13 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
             me = ps[side]
             ps[side] = replace(me, cards=(0, *me.cards[1:]))
             v_cast = replace(v_last, players=tuple(ps))
-            if fv >= 8:
-                tr_prev = cb3["last_trackers"][idx_b]
-                cast_feats.append(features(v_cast, side, "cpu", fv, tracker=tr_prev.peek(v_cast, side)))
-            else:
-                cast_feats.append(features(v_cast, side, "cpu", fv))
+            tr_prev = cb3["last_trackers"][idx_b] if fv >= 8 else None
+            cast_feats.append(feat_fn(v_cast, side, tr_prev.peek(v_cast, side) if tr_prev else None,
+                                      cb3["last_exts"][idx_b]))
         cb3["castable_last"] = _collate(cast_feats)
+
+    # 7. Counterfactuals (reported, never gated)
+    cfx = _prepare_counterfactuals(bundle, sc, char_id, fv, feat_fn, extract, tb, tb_idx)
 
     # Compute strict feature bounds across ALL prepared batches
     max_num = 0.0
@@ -394,7 +650,12 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
         if col[0].numel():
             max_num = max(max_num, float(col[0].abs().max().item()))
         if col[4].numel():
-            max_obj = max(max_obj, float(col[4].abs().max().item()))
+            obj = col[4]
+            if fv == 12:
+                # token columns that are embedding indices (not scaled features) stay out of the bound
+                keep = [k for k in range(obj.shape[-1]) if k not in _V12_OBJ_ID_COLS]
+                obj = obj[..., keep]
+            max_obj = max(max_obj, float(obj.abs().max().item()))
 
     suite = dict(
         bundle=bundle,
@@ -411,6 +672,8 @@ def _prepare_suite(probes_path: str | Path, char_id: int | None, fv: int,
         sw2=sw2,
         dc=dc,
         cal=cal_buckets,
+        cfx=cfx,
+        feat_fn=feat_fn,
         bounds=dict(max_abs_numeric=max_num, max_abs_obj_feat=max_obj),
     )
     _PREPARED_SUITE_CACHE[key] = suite
@@ -435,7 +698,7 @@ def _run_batch_seq(net, weights, batch: dict, *, elo_override: float | None = No
     feat_last = net.policy_features(enc[:, -1], h_last)
     pa_last = pa[:, -1] if pa is not None else None
     raw_heads = net.actor_heads(feat_last, pa_last)
-    d_log, b_log, i_log, *rest = human_policy_logits(raw_heads, weights)
+    d_log, b_log, i_log, *rest = _policy_logits(net, raw_heads, weights)
     if net.feature_version >= 8:
         i_log = i_log.clone()
         i_log[:, 5] = -1e9
@@ -449,7 +712,7 @@ def _step_from_h(net, weights, enc_step, h_prev, elo_b, pa_step=None, aggression
     aggr_b = torch.full((B,), float(aggression))
     h_next, feat = net.actor_step(enc_step, elo_b, style_b, h_prev, aggr_b, pa_step)
     raw_heads = net.actor_heads(feat, pa_step)
-    d_log, b_log, i_log, *rest = human_policy_logits(raw_heads, weights)
+    d_log, b_log, i_log, *rest = _policy_logits(net, raw_heads, weights)
     if net.feature_version >= 8:
         i_log = i_log.clone()
         i_log[:, 5] = -1e9
@@ -529,11 +792,15 @@ def evaluate_probes(
             f"probe leakage detected: {len(overlap)} probe matches overlap ck train_ids ({overlap[:5]})"
         )
 
+    v12 = checkpoint_v12(ck) if fv == 12 else {}
     suite = _prepare_suite(
         probes_path, char_id, fv, d_max, d_min, expose_opp_cards,
         max_threat=max_threat, max_safe=max_safe, max_crush_cf=max_crush_cf,
         max_swap=max_swap, max_dir_chg=max_dir_chg, max_cal_per_bucket=max_cal_per_bucket,
+        knowledge=getattr(net, "knowledge", None) if fv == 12 else None,
+        input_delay=int(v12.get("input_delay") or 0),
     )
+    feat_fn = suite["feat_fn"]
 
     out: dict = dict(
         probes_path=bundle["path"],
@@ -615,7 +882,7 @@ def evaluate_probes(
         feat = net.policy_features(enc.squeeze(0), h_seq.squeeze(0))
         pa_flat = ep["pa"].squeeze(0) if ep["pa"] is not None else None
         raw = net.actor_heads(feat, pa_flat)
-        d_l, b_l, i_l, *_ = human_policy_logits(raw, weights)
+        d_l, b_l, i_l, *_ = _policy_logits(net, raw, weights)
         if fv >= 8:
             i_l = i_l.clone()
             i_l[:, 5] = -1e9
@@ -925,11 +1192,9 @@ def evaluate_probes(
         base_feats = []
         for idx_b in range(n_p):
             v_last, side, _ = pert_src["last_views"][idx_b]
-            if fv >= 8:
-                tr_prev = pert_src["last_trackers"][idx_b]
-                base_feats.append(features(v_last, side, "cpu", fv, tracker=tr_prev.peek(v_last, side)))
-            else:
-                base_feats.append(features(v_last, side, "cpu", fv))
+            tr_prev = pert_src["last_trackers"][idx_b] if fv >= 8 else None
+            base_feats.append(feat_fn(v_last, side, tr_prev.peek(v_last, side) if tr_prev else None,
+                                      pert_src["last_exts"][idx_b]))
         base_enc = net.encode_actor(_collate(base_feats))
         _, _, base_d, base_b, base_i = _step_from_h(net, weights, base_enc, h_prev, elo_b, pa_last)
         base_cat = torch.cat((base_d, base_b, base_i), dim=-1)
@@ -937,7 +1202,7 @@ def evaluate_probes(
         base_bp = base_b.sigmoid()
         base_prob = torch.cat((base_dp, base_bp, base_i.softmax(-1)), dim=-1)
 
-        def _run_pert(mod_fn):
+        def _run_pert(mod_fn, ext_fn=None):
             feats_m = []
             keep_idx = []
             for idx_b in range(n_p):
@@ -946,11 +1211,10 @@ def evaluate_probes(
                 if v_mod is None:
                     continue
                 keep_idx.append(idx_b)
-                if fv >= 8:
-                    tr_prev = pert_src["last_trackers"][idx_b]
-                    feats_m.append(features(v_mod, side, "cpu", fv, tracker=tr_prev.peek(v_mod, side)))
-                else:
-                    feats_m.append(features(v_mod, side, "cpu", fv))
+                x_last = pert_src["last_exts"][idx_b]
+                x_mod = ext_fn(x_last, side) if ext_fn is not None else x_last
+                tr_prev = pert_src["last_trackers"][idx_b] if fv >= 8 else None
+                feats_m.append(feat_fn(v_mod, side, tr_prev.peek(v_mod, side) if tr_prev else None, x_mod))
             if not keep_idx:
                 return dict(n=0, max_abs_logit=0.0, mean_abs_prob=0.0, tv_dir=0.0, mean_abs_btn=0.0)
             k_t = torch.tensor(keep_idx, dtype=torch.long)
@@ -1009,14 +1273,91 @@ def evaluate_probes(
         perts = dict(
             previous_keys=_run_pert(_mod_prev_keys),
             opponent_position=_run_pert(_mod_opp_pos),
-            enemy_objects=_run_pert(_mod_enemy_objs),
+            enemy_objects=_run_pert(_mod_enemy_objs, _without_enemy_objects_ext),
             own_spirit=_run_pert(_mod_own_spirit),
         )
         if fv >= 8:
             perts["opp_cards"] = _run_pert(_mod_opp_cards)
         out["perturbations"] = perts
 
+    out["counterfactuals"] = _evaluate_counterfactuals(net, weights, suite, elo_override)
     out["elapsed_seconds"] = round(time.perf_counter() - t0, 3)
+    return out
+
+
+def _guard_stats(d_log, b_log):
+    dp, bp = d_log.softmax(-1), b_log.sigmoid()
+    p_back = dp[:, 1] + dp[:, 4]
+    return dp, bp, p_back, p_back * (1.0 - bp[:, :4]).prod(-1)
+
+
+def _evaluate_counterfactuals(net, weights, suite, elo_override) -> dict:
+    """Section 9 (report only). Every probe compares the same clips with and without one change:
+      bullet_rm.delta_p_back   guard probability lost when the point-blank enemy bullets vanish (expect < 0)
+      typhoon.delta_p_back     guarding under a typhoon, which makes it impossible (expect < 0)
+      sunshower.delta_p_right  share of guard probability on the human's guard height (expect >= 0: a guard
+                               of the wrong height is crushed at once under a sunshower)
+      cloudy.cast_ratio        spell-button probability when the slot-0 spell becomes affordable (expect > 1)"""
+    cfx = suite.get("cfx") or {}
+    out = {}
+    br = cfx.get("bullet_rm")
+    tb = suite.get("tb")
+    if br is not None and tb is not None:
+        _, hseq, _, _, _, _, _ = _run_batch_seq(net, weights, tb, elo_override=elo_override)
+        k = br["keep"]
+        elo_b = (torch.full((len(k),), float(elo_override)) if elo_override is not None else tb["elos"][k])
+        pa_last = tb["pa"][k, -1] if tb["pa"] is not None else None
+        _, _, d0, b0, _ = _step_from_h(net, weights, net.encode_actor(br["base"]), hseq[k, -2], elo_b, pa_last)
+        _, _, d1, b1, _ = _step_from_h(net, weights, net.encode_actor(br["rm"]), hseq[k, -2], elo_b, pa_last)
+        dp0, bp0, pb0, pc0 = _guard_stats(d0, b0)
+        dp1, bp1, pb1, pc1 = _guard_stats(d1, b1)
+        out["bullet_rm"] = dict(
+            n=len(k),
+            p_back=float(pb0.mean()), p_back_removed=float(pb1.mean()), delta_p_back=float((pb1 - pb0).mean()),
+            p_clean_block=float(pc0.mean()), p_clean_block_removed=float(pc1.mean()),
+            tv_dir=float((0.5 * (dp1 - dp0).abs().sum(-1)).mean()),
+            js_dir_bits=float(_js_cat_bits(dp0, dp1).mean()),
+            mean_abs_btn=float((bp1 - bp0).abs().mean()),
+        )
+    else:
+        out["bullet_rm"] = dict(n=0)
+
+    def run_pair(p):
+        _, _, _, d0, b0, _, _ = _run_batch_seq(net, weights, p["base"], elo_override=elo_override)
+        _, _, _, d1, b1, _, _ = _run_batch_seq(net, weights, p["mod"], elo_override=elo_override)
+        return d0, b0, d1, b1
+
+    p = cfx.get("typhoon")
+    if p is not None:
+        d0, b0, d1, b1 = run_pair(p)
+        _, _, pb0, pc0 = _guard_stats(d0, b0)
+        _, _, pb1, pc1 = _guard_stats(d1, b1)
+        out["typhoon"] = dict(n=p["base"]["B"], p_back=float(pb0.mean()), p_back_typhoon=float(pb1.mean()),
+                              delta_p_back=float((pb1 - pb0).mean()), p_clean_block=float(pc0.mean()),
+                              p_clean_block_typhoon=float(pc1.mean()))
+    else:
+        out["typhoon"] = dict(n=0)
+    p = cfx.get("sunshower")
+    if p is not None:
+        d0, b0, d1, b1 = run_pair(p)
+        tgt = torch.tensor(p["base"]["rows"][:, 7], dtype=torch.long)
+        r = torch.arange(len(tgt))
+
+        def right(d):
+            dp = d.softmax(-1)
+            return dp[r, tgt] / (dp[:, 1] + dp[:, 4]).clamp_min(1e-9)
+        r0, r1 = right(d0), right(d1)
+        out["sunshower"] = dict(n=len(tgt), p_right_height=float(r0.mean()), p_right_height_sunshower=float(r1.mean()),
+                                delta_p_right=float((r1 - r0).mean()))
+    else:
+        out["sunshower"] = dict(n=0)
+    p = cfx.get("cloudy")
+    if p is not None:
+        _, b0, _, b1 = run_pair(p)
+        c0, c1 = float(b0.sigmoid()[:, 5].mean()), float(b1.sigmoid()[:, 5].mean())
+        out["cloudy"] = dict(n=p["base"]["B"], p_cast=c0, p_cast_cloudy=c1, cast_ratio=c1 / max(c0, 1e-5))
+    else:
+        out["cloudy"] = dict(n=0)
     return out
 
 
