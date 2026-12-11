@@ -807,7 +807,43 @@ def auc(p, y):
     return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
 
 
+SDPA_CHOICES = ("no-cudnn", "all", "math", "efficient")
+
+
+def sdpa_context(choice, device):
+    """Attention backend restriction for the whole run (model_v13 calls F.scaled_dot_product_attention with a key
+    mask): 'no-cudnn' (default on CUDA) = flash / memory-efficient / math, never cuDNN attention (its masked graph
+    failed at batch 1024 on the H200, 2026-12-11); 'all' = PyTorch's choice."""
+    import contextlib
+    if choice == "all" or torch.device(device).type != "cuda":
+        return contextlib.nullcontext()
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    backs = dict(math=[SDPBackend.MATH], efficient=[SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
+    return sdpa_kernel(backs.get(choice, [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]))
+
+
+def maybe_compile(net, choice, device):
+    """--compile (default: on for CUDA): torch.compile of the encoder (dynamic shapes). Inductor builds C
+    extensions, so the Python headers must be installed; fail with a clear message instead of a compiler error."""
+    on = (torch.device(device).type == "cuda") if choice is None else bool(choice)
+    if not on:
+        return False
+    import sysconfig
+    inc = Path(sysconfig.get_paths().get("include", ""))
+    if not (inc / "Python.h").is_file():
+        raise RuntimeError(f"--compile needs the Python development headers ({inc}/Python.h is missing): install them "
+                           f"(Ubuntu: sudo apt-get install -y python3-dev, or python3.X-dev for this interpreter) "
+                           f"or run with --no-compile")
+    net.encode = torch.compile(net.encode, dynamic=True)
+    return True
+
+
 def train(a):
+    with sdpa_context(a.sdpa, a.device):
+        return _train(a)
+
+
+def _train(a):
     if a.share_fs and os.name != "nt":
         # many shared tensors per second: file-backed sharing avoids the fd passing / resource-sharer round trips
         torch.multiprocessing.set_sharing_strategy("file_system")
@@ -823,8 +859,9 @@ def train(a):
                       threat_skip=a.threat_skip and a.bullet_w > 0).to(device)
     decay = [p for n, p in net.named_parameters() if p.dim() >= 2 and "emb" not in n]
     other = [p for n, p in net.named_parameters() if not (p.dim() >= 2 and "emb" not in n)]
+    fused = a.fused_adam and device.type == "cuda"
     opt = torch.optim.AdamW([dict(params=decay, weight_decay=a.wd), dict(params=other, weight_decay=0.0)],
-                            lr=a.lr, betas=(0.9, 0.95))
+                            lr=a.lr, betas=(0.9, 0.95), **(dict(fused=True) if fused else {}))
     step = 0
     latest = out / "latest.pt"
     if a.resume and latest.is_file():
@@ -833,24 +870,40 @@ def train(a):
         torch.set_rng_state(ck["torch_rng"].cpu())   # loaded with map_location=device; the CPU generator needs a CPU tensor
         print(json.dumps(dict(resumed=step)), flush=True)
     AUX_W["bullet"] = a.bullet_w
+    compiled = maybe_compile(net, a.compile, a.device)
+    print(json.dumps(dict(compile=compiled, sdpa=a.sdpa if device.type == "cuda" else "cpu")), flush=True)
     sampling = dict(weather_w=(a.weather_hi, a.weather_other) if a.weather_hi > 0 else None,
                     bullet_w=a.bullet_oversample, cap=a.oversample_cap,
                     copycat=(a.copycat_cover, a.copycat_span) if a.copycat_cover > 0 else None,
                     h_zero=a.h_zero, ext_drop=a.ext_drop)
-    data = StepData(roots, a.chunk, a.batch, a.seed, cluster=a.cluster_blocks, sampling=sampling)
-    vdata = StepData(roots, a.chunk, a.val_batch, a.seed, val=True)
-    sampler = range(step, a.steps)
-    loader = torch.utils.data.DataLoader(data, batch_size=None, sampler=sampler, num_workers=a.workers,
-                                         persistent_workers=a.workers > 0, prefetch_factor=2 if a.workers else None,
-                                         pin_memory=device.type == "cuda")
+    vdata = StepData(roots, a.chunk, a.val_batch, a.seed, val=True, sampling=NATURAL)   # no training-weight scan
+    if a.pipeline == "gpu":
+        # device-resident columns + batched on-device assembly (gpu_pipe_v13); validation / calibration stay on the
+        # CPU StepData, so their metrics are unchanged
+        from .gpu_pipe_v13 import GpuData
+        if a.keyhold:
+            raise ValueError("--pipeline gpu does not load p_keys: keyhold models train with --pipeline cpu")
+        gdata = GpuData(roots, a.chunk, a.batch, a.seed, device, sampling, slots=a.gpu_slots or None,
+                        rotate_every=a.rotate_every, start_step=step)
+        print(json.dumps(dict(pipeline="gpu", resident_blocks=len(gdata.slot_of_block), blocks=len(gdata.bs.blocks),
+                              rotate_every=gdata.rotate_every, rotation=gdata.r, load_seconds=gdata.load_seconds,
+                              slot_gib=round(gdata.slot_gib, 1))), flush=True)
+        loader = (gdata.batch_at(s) for s in range(step, a.steps))
+    else:
+        data = StepData(roots, a.chunk, a.batch, a.seed, cluster=a.cluster_blocks, sampling=sampling)
+        sampler = range(step, a.steps)
+        loader = torch.utils.data.DataLoader(data, batch_size=None, sampler=sampler, num_workers=a.workers,
+                                             persistent_workers=a.workers > 0, prefetch_factor=2 if a.workers else None,
+                                             pin_memory=device.type == "cuda")
     t_save = time.time()
     t0 = time.time()
     log = (out / "metrics.jsonl").open("a", encoding="utf8")
     for item in loader:
-        x, tg = as_batch(item)
+        x, tg = item if a.pipeline == "gpu" else as_batch(item)
         for gp in opt.param_groups:
             gp["lr"] = lr_at(step, a.steps, a.lr, a.lr_final, a.warmup)
-        x, tg = to_torch(x, device), to_torch(tg, device)
+        if a.pipeline != "gpu":
+            x, tg = to_torch(x, device), to_torch(tg, device)
         B = tg["sup"].shape[1]
         g = torch.Generator().manual_seed(_h(a.seed, "hdrop", step))
         h_drop = (torch.rand(B, generator=g) < a.h_dropout).to(device)
@@ -863,6 +916,8 @@ def train(a):
         step += 1
         row = dict(step=step, loss=float(loss.detach()), gn=round(gn, 3), lr=opt.param_groups[0]["lr"],
                    sec=round(time.time() - t0, 2), **{k: round(v, 4) for k, v in parts.items()})
+        if a.pipeline == "gpu":
+            row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1))   # cumulative prefetch waits
         t0 = time.time()
         if step % a.log_every == 0 or step == a.steps:
             print(json.dumps(row), flush=True)
@@ -873,6 +928,8 @@ def train(a):
         if time.time() - t_save > a.save_minutes * 60 or step == a.steps:
             save(latest, net, opt, step, a)
             t_save = time.time()
+        if a.milestone_every and step % a.milestone_every == 0:
+            save(out / f"ckpt_{step:06d}.pt", net, opt, step, a)          # kept: latest.pt is overwritten
         if step >= a.steps:
             break
     save(out / "final.pt", net, opt, step, a)
@@ -928,6 +985,18 @@ def parser():
     p.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--calibrate-steps", type=int, default=50)
     p.add_argument("--cluster-blocks", type=int, default=0, help="blocks per batch (0: any)")
+    p.add_argument("--pipeline", choices=("cpu", "gpu"), default="cpu",
+                   help="training batches: CPU loader workers (default) or the device-resident pipeline (gpu_pipe_v13; "
+                        "needs the objfeat stores of tools/build_objfeat_v13.py)")
+    p.add_argument("--gpu-slots", type=int, default=0, help="--pipeline gpu: resident blocks (0: all)")
+    p.add_argument("--rotate-every", type=int, default=125,
+                   help="--pipeline gpu with fewer slots than blocks: swap one resident block every N steps")
+    p.add_argument("--milestone-every", type=int, default=30000, help="keep ckpt_<step>.pt every N steps (0: off)")
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
+                   help="torch.compile the encoder (default: on for CUDA; needs the Python headers)")
+    p.add_argument("--sdpa", choices=SDPA_CHOICES, default="no-cudnn",
+                   help="attention backends on CUDA (default: everything but cuDNN attention)")
+    p.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=True, help="fused AdamW on CUDA")
     p.add_argument("--share-fs", action=argparse.BooleanOptionalAction, default=True,
                    help="torch.multiprocessing sharing strategy file_system (Linux)")
     return p

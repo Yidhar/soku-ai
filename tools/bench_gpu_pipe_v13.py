@@ -1,0 +1,172 @@
+"""Throughput of the v13 BC input pipelines and the training step (run on the training machine).
+
+  python tools/bench_gpu_pipe_v13.py --blocks <block root> [--device cuda] [--batch 512] [--chunk 64]
+      [--steps 20] [--cpu-workers 14] [--compile] [--batches 512,1024,2048]
+
+Prints JSON lines: device pipeline frames/s (sampling + gather + assembly + labels, no training), the training step
+alone on a fixed pre-built batch (bf16 autocast, fused AdamW on CUDA; optional torch.compile of the encoder),
+both together, GPU memory, and (with --cpu-workers > 0) the CPU DataLoader path for comparison. Kernel-launch
+count of one pipeline batch from the profiler (the device pipeline is launch-bound on a big GPU).
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
+
+
+def sync(dev):
+    if dev.type == "cuda":
+        torch.cuda.synchronize(dev)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--blocks", required=True)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--batch", type=int, default=512)
+    p.add_argument("--batches", default="")
+    p.add_argument("--chunk", type=int, default=64)
+    p.add_argument("--steps", type=int, default=20)
+    p.add_argument("--slots", type=int, default=0)
+    p.add_argument("--cpu-workers", type=int, default=0)
+    p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
+                   help="torch.compile the encoder (default: on for CUDA, like bc_v13)")
+    p.add_argument("--sdpa", choices=("no-cudnn", "all", "math", "efficient"), default="no-cudnn")
+    p.add_argument("--threads", type=int, default=8)
+    a = p.parse_args()
+    with BC_sdpa(a):
+        run(a)
+
+
+def BC_sdpa(a):
+    from soku_ai import bc_v13 as BC
+    return BC.sdpa_context(a.sdpa, a.device)
+
+
+class UtilSampler:
+    """GPU utilization / memory sampled with nvidia-smi every 0.2 s while active (CUDA only)."""
+
+    def __init__(self, dev):
+        import subprocess
+        import threading
+        self.on = dev.type == "cuda"
+        self.samples, self.stop = [], threading.Event()
+        if self.on:
+            def loop():
+                while not self.stop.is_set():
+                    try:
+                        o = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used",
+                                            "--format=csv,noheader,nounits", "-i", str(dev.index or 0)],
+                                           capture_output=True, text=True, timeout=5).stdout.split(",")
+                        self.samples.append((float(o[0]), float(o[1])))
+                    except Exception:
+                        pass
+                    self.stop.wait(0.2)
+            self.th = threading.Thread(target=loop, daemon=True)
+            self.th.start()
+
+    def result(self):
+        self.stop.set()
+        if not self.samples:
+            return None
+        u = [v[0] for v in self.samples]
+        return dict(util_mean=round(sum(u) / len(u), 1), util_min=min(u), util_max=max(u),
+                    mem_used_gib=round(max(v[1] for v in self.samples) / 1024, 1), n=len(u))
+
+
+def run(a):
+    from soku_ai import bc_v13 as BC
+    from soku_ai import model_v13 as M
+    from soku_ai.blocks_v13 import find_blocks
+    from soku_ai.fast_gru import resolve_bf16
+    from soku_ai.gpu_pipe_v13 import GpuData
+    torch.set_num_threads(a.threads)
+    dev = torch.device(a.device)
+    roots = find_blocks(a.blocks)
+    args = BC.parser().parse_args(["--blocks", a.blocks, "--out", "-"])
+    sampling = dict(weather_w=(args.weather_hi, args.weather_other), bullet_w=args.bullet_oversample,
+                    cap=args.oversample_cap, copycat=(args.copycat_cover, args.copycat_span), h_zero=args.h_zero,
+                    ext_drop=args.ext_drop)
+    t0 = time.time()
+    gd = GpuData(roots, a.chunk, a.batch, 13, dev, sampling, slots=a.slots or None)
+    mem = torch.cuda.memory_allocated(dev) / 2 ** 30 if dev.type == "cuda" else None
+    print(json.dumps(dict(setup_s=round(time.time() - t0, 1), resident_blocks=len(gd.slot_of_block),
+                          store_gib=round(mem, 2) if mem else None)), flush=True)
+    for B in [a.batch] + [int(v) for v in a.batches.split(",") if v]:
+        gd.batch = B
+        x, tg = gd.batch_at(0)
+        sync(dev)
+        t0 = time.perf_counter()
+        for s in range(1, a.steps + 1):
+            x, tg = gd.batch_at(s)
+        sync(dev)
+        dt = (time.perf_counter() - t0) / a.steps
+        print(json.dumps(dict(stage="device_pipeline", batch=B, s_per_batch=round(dt, 4),
+                              frames_per_s=round(B * a.chunk / dt))), flush=True)
+        net = M.PolicyV13().to(dev)
+        compiled = BC.maybe_compile(net, a.compile, a.device)
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-4, **(dict(fused=True) if dev.type == "cuda" else {}))
+        amp = torch.bfloat16 if resolve_bf16("auto", feature_version=13, device=a.device) else None
+
+        def step(x, tg):
+            with torch.autocast(dev.type, dtype=amp, enabled=amp is not None):
+                loss, _ = BC.compute_loss(net, x, tg)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+        for _ in range(3):
+            step(x, tg)
+        sync(dev)
+        t0 = time.perf_counter()
+        for _ in range(a.steps):
+            step(x, tg)
+        sync(dev)
+        ts = (time.perf_counter() - t0) / a.steps
+        us = UtilSampler(dev)
+        t0 = time.perf_counter()
+        for s in range(a.steps):
+            step(*gd.batch_at(100 + s))
+        sync(dev)
+        tb = (time.perf_counter() - t0) / a.steps
+        util = us.result()
+        peak = torch.cuda.max_memory_allocated(dev) / 2 ** 30 if dev.type == "cuda" else None
+        print(json.dumps(dict(stage="train_step", batch=B, step_only_s=round(ts, 4), step_frames_per_s=round(B * a.chunk / ts),
+                              pipeline_plus_step_s=round(tb, 4), end_to_end_frames_per_s=round(B * a.chunk / tb),
+                              peak_gib=round(peak, 2) if peak else None, compile=compiled, sdpa=a.sdpa,
+                              gpu=util)), flush=True)
+        del net, opt
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+    # launch count of one pipeline batch
+    from torch.profiler import ProfilerActivity, profile
+    acts = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if dev.type == "cuda" else [])
+    with profile(activities=acts) as prof:
+        gd.batch = a.batch
+        gd.batch_at(999)
+        sync(dev)
+    ev = prof.key_averages()
+    n_ops = sum(e.count for e in ev if e.key.startswith("aten::"))
+    print(json.dumps(dict(stage="profile", aten_calls_per_batch=n_ops)), flush=True)
+    print(ev.table(sort_by="cuda_time_total" if dev.type == "cuda" else "self_cpu_time_total", row_limit=15))
+    if a.cpu_workers:
+        data = BC.StepData(roots, a.chunk, a.batch, 13, sampling=sampling)
+        loader = torch.utils.data.DataLoader(data, batch_size=None, sampler=range(a.steps + 4), num_workers=a.cpu_workers,
+                                             prefetch_factor=2, pin_memory=dev.type == "cuda")
+        it = iter(loader)
+        for _ in range(4):
+            next(it)
+        t0 = time.perf_counter()
+        for _ in range(a.steps):
+            next(it)
+        dt = (time.perf_counter() - t0) / a.steps
+        print(json.dumps(dict(stage="cpu_loader", workers=a.cpu_workers, s_per_batch=round(dt, 4),
+                              frames_per_s=round(a.batch * a.chunk / dt))), flush=True)
+
+
+if __name__ == "__main__":
+    main()
