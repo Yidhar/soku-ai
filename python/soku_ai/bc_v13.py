@@ -706,7 +706,10 @@ def compute_loss(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, ons
     pw[:, BTN_SPELL] = torch.where(t["legal_spell"], pos_weight, 1.0)
     bce = F.binary_cross_entropy_with_logits(bl, y, reduction="none") * torch.where(y > 0.5, pw, 1.0)
     out["btn"] = (bce * df[:, None]).sum() / (df.sum() * bl.shape[1]).clamp_min(1.0)
-    skill = sup & torch.isin(iy, torch.tensor(M.SKILL_INTENTS, device=sup.device))
+    skill = torch.zeros_like(sup)
+    for v in M.SKILL_INTENTS:                    # no host -> device tensor per step (torch.tensor(...) synced)
+        skill = skill | (iy == v)
+    skill = sup & skill
     sb = net.btn_logits(f, iyc, torch.zeros_like(iyc)).float()
     out["trig"] = _msum(F.cross_entropy(sb[:, 1:3], ((t["trig"] & 4) != 0).long(), reduction="none"), skill.float())
     hs = (t["h_sup"] & direct).float()
@@ -1001,6 +1004,13 @@ def _train(a):
         from .gpu_pipe_v13 import GpuData
         if a.keyhold:
             raise ValueError("--pipeline gpu does not load p_keys: keyhold models train with --pipeline cpu")
+    if a.pipeline == "gpu" and a.pipe_proc:
+        from .gpu_pipe_v13 import ProcPipe
+        gdata = ProcPipe(roots, a.chunk, a.batch, a.seed, device, sampling, step, a.steps, slots=a.gpu_slots or None,
+                         rotate_every=a.rotate_every, stage_threads=a.stage_threads or None)
+        print(json.dumps(dict(pipeline="gpu", pipe_proc=True, **gdata.info)), flush=True)
+        loader = iter(gdata)
+    elif a.pipeline == "gpu":
         gdata = GpuData(roots, a.chunk, a.batch, a.seed, device, sampling, slots=a.gpu_slots or None,
                         rotate_every=a.rotate_every, start_step=step, stage_threads=a.stage_threads or None,
                         verbose=True)
@@ -1055,6 +1065,8 @@ def _train(a):
                        sec=round(dt / len(acc), 4), **{k: round(float(vals[:, 2 + i].mean()), 4) for i, k in enumerate(keys)})
             if a.pipeline == "gpu":
                 row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1))   # cumulative prefetch waits
+                if a.pipe_proc:
+                    row["batch_wait_s"] = round(gdata.pipe_wait_seconds, 1)     # trainer waiting for the producer
             acc = []
             t0 = time.time()
             print(json.dumps(row), flush=True)
@@ -1143,6 +1155,8 @@ def parser():
     p.add_argument("--sdpa", choices=SDPA_CHOICES, default="no-cudnn",
                    help="attention backends on CUDA (default: everything but cuDNN attention)")
     p.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=True, help="fused AdamW on CUDA")
+    p.add_argument("--pipe-proc", action=argparse.BooleanOptionalAction, default=False,
+                   help="--pipeline gpu: run the pipeline (incl. block staging) in its own process (CUDA IPC ring)")
     p.add_argument("--share-fs", action=argparse.BooleanOptionalAction, default=True,
                    help="torch.multiprocessing sharing strategy file_system (Linux)")
     return p

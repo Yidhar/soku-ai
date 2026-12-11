@@ -248,17 +248,17 @@ class DeviceStore:
             jobs.append(("lab_" + name, "f", st[name], _SAFE[np.dtype(st[name].dtype)], None))
         _check_cast("habit", hb.dtype, torch.int32, block.root)
         jobs.append(("habit", "f", hb, torch.int32, None))
-        # phase 1: chunked reads (into the final buffer when no conversion is needed, else into a temp array)
-        bufs, temps, reads = {}, {}, []
+        # reads straight into host buffers of the STORED layout (unsigned types as their signed bit views, every
+        # column at full width): no host-side conversion; commit converts on the device
+        bufs, reads = {}, []
         CH = 32 << 20
         for k, kind, a, dt, sl in jobs:
-            shape = (a.shape[0],) + ((sl.stop - sl.start,) if sl is not None else tuple(a.shape[1:]))
-            out = self._buffer(k, kind, shape, dt)
-            bufs[k] = out
-            direct = sl is None and np.dtype(a.dtype) == np.dtype(_TORCH_NP[dt]) and _file_of(a) is not None
-            dst = out.numpy() if direct else np.empty(a.shape, dtype=a.dtype)
-            if not direct:
-                temps[k] = dst
+            raw_np = np.dtype(a.dtype)
+            view_np = {np.dtype(np.uint16): np.dtype(np.int16), np.dtype(np.uint32): np.dtype(np.int32)}.get(raw_np, raw_np)
+            mode = "u16" if raw_np == np.uint16 else "u32" if raw_np == np.uint32 else "same"
+            out = self._buffer(k, kind, tuple(a.shape), _SAFE[view_np])
+            bufs[k] = (out, dt, mode, sl)
+            dst = out.numpy()
             fn = _file_of(a)
             if fn is None:                               # in-memory array (tests): plain copy
                 reads.append((None, a, dst, 0, 0))
@@ -272,7 +272,7 @@ class DeviceStore:
         def do_read(job):
             fn, a, dst, o, n = job
             if fn is None:
-                np.copyto(dst, np.asarray(a))
+                np.copyto(dst, np.asarray(a).view(dst.dtype))
                 return
             with open(fn[0], "rb", buffering=0) as f:
                 f.seek(fn[1] + o)
@@ -286,23 +286,15 @@ class DeviceStore:
         with ThreadPoolExecutor(nthreads) as ex:
             list(ex.map(do_read, reads))
         t1 = _t.time()
-        # phase 2: conversions (numpy casts release the GIL)
-        def do_conv(k):
-            src = temps[k]
-            sl = [j for j in jobs if j[0] == k][0][4]
-            if sl is not None:
-                src = src[:, sl]
-            np.copyto(bufs[k].numpy(), src, casting="unsafe" if src.dtype == np.bool_ else "same_kind")
-        with ThreadPoolExecutor(nthreads) as ex:
-            list(ex.map(do_conv, list(temps)))
         mt = np.zeros(F, np.int32)
         for m in block.matches:
             mt[m["frame_start"]:m["frame_end"]] = np.arange(m["frame_end"] - m["frame_start"])
-        bufs["mt"] = self._buffer("mt", "f", (F,), torch.int32)
-        bufs["mt"].numpy()[:] = mt
+        mbuf = self._buffer("mt", "f", (F,), torch.int32)
+        mbuf.numpy()[:] = mt
+        bufs["mt"] = (mbuf, torch.int32, "same", None)
         t2 = _t.time()
         arrs = {k: (self._kind(k), v) for k, v in bufs.items()}
-        nb = sum(v.numel() * v.element_size() for v in bufs.values())
+        nb = sum(v[0].numel() * v[0].element_size() for v in bufs.values())
         staged = Staged(block, arrs, start_weights)
         staged.timing = dict(read_s=round(t1 - t0, 2), convert_s=round(t2 - t1, 2), gib=round(nb / 2 ** 30, 2),
                              read_gib_s=round(sum(j[4] for j in reads if j[0] is not None) / 2 ** 30 / max(t1 - t0, 1e-9), 2))
@@ -326,11 +318,22 @@ class DeviceStore:
 
     def commit(self, slot, staged):
         """Copy a staged block into a slot (fixes the object / box row offsets)."""
+        t0 = time.time()
         f0, o0, b0 = slot * self.cap_f, slot * self.cap_o, slot * self.cap_b
-        for key, (kind, src) in staged.arrays.items():
+        for key, (kind, (src, dt, mode, sl)) in staged.arrays.items():
             off, cap = {"f": (f0, self.cap_f), "o": (o0, self.cap_o), "b": (b0, self.cap_b)}[kind]
-            dst = self._alloc(key, (self.n_slots * cap,) + tuple(src.shape[1:]), src.dtype)
-            dst[off:off + len(src)].copy_(src, non_blocking=True)
+            shape = tuple(src.shape[1:]) if sl is None else (sl.stop - sl.start,)
+            dst = self._alloc(key, (self.n_slots * cap,) + shape, dt)
+            # host -> device in the stored layout, then the dtype conversion on the device (unsigned via bit masks)
+            d = src.to(self.device, non_blocking=True)
+            if mode == "u16":
+                d = d.to(torch.int32) & 0xFFFF
+            elif mode == "u32":
+                d = d.to(torch.int64) & 0xFFFFFFFF
+            if sl is not None:
+                d = d[:, sl]
+            dst[off:off + len(src)].copy_(d, non_blocking=True)
+            del d
         F = staged.block.n_frames
         E = len(staged.block.x.o_action)
         self.t["obj_start"][f0:f0 + F] += o0
@@ -338,6 +341,8 @@ class DeviceStore:
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         self.slot_block[slot] = staged.block
+        if getattr(staged, "timing", None) is not None:
+            staged.timing["commit_s"] = round(time.time() - t0, 2)
 
     def load(self, slot, block):
         self.commit(slot, self.stage(block))
@@ -1419,3 +1424,131 @@ class StreamPrefetch:
             yield cur
             if s + 1 < self.end:
                 nxt = self._build(s + 1)
+
+
+# ---- pipeline in its own process --------------------------------------------------------------------------------
+
+def _ring_alloc(chunk, batch, device, depth):
+    """`depth` batch slots ((x, tg) dicts of X_LAYOUT / T_LAYOUT shapes) on `device`; shared with the producer process
+    (CUDA IPC, or shared memory on CPU)."""
+    to_t = lambda dt: torch.from_numpy(np.zeros(1, np.dtype(dt))).dtype
+    ring = []
+    for _ in range(depth):
+        slot = []
+        for lay in (BC.X_LAYOUT, BC.T_LAYOUT):
+            d = {}
+            for name, dt, tail in lay:
+                t = torch.zeros((chunk, batch) + tuple(tail), dtype=to_t(dt), device=device)
+                if t.device.type == "cpu":
+                    t.share_memory_()
+                d[name] = t
+            slot.append(d)
+        ring.append(tuple(slot))
+    return ring
+
+
+def _producer_main(cfg, ring, ready_q, free_q):
+    """Producer process: GpuData + build_batch_t for steps [start, end), each batch copied into a free ring slot."""
+    import traceback
+    try:
+        torch.set_num_threads(cfg.pop("threads", 4))
+        start, end = cfg.pop("start"), cfg.pop("end")
+        gd = GpuData(**cfg, start_step=start, verbose=True)
+        ready_q.put(("init", dict(resident_blocks=len(gd.slot_of_block), blocks=len(gd.bs.blocks),
+                                  rotate_every=gd.rotate_every, rotation=gd.r, load_seconds=gd.load_seconds,
+                                  slot_gib=round(gd.slot_gib, 1), setup=gd.setup, stage=gd.stage_log)))
+        cuda = gd.S.device.type == "cuda"
+        for s in range(start, end):
+            x, tg = gd.batch_at(s)                         # built before waiting for a slot: runs ahead
+            slot = free_q.get()
+            if slot is None:
+                break
+            dx, dt = ring[slot]
+            for k, v in x.items():
+                dx[k].copy_(v, non_blocking=True)
+            for k, v in tg.items():
+                dt[k].copy_(v, non_blocking=True)
+            if cuda:
+                torch.cuda.current_stream().synchronize()
+            ready_q.put(("batch", s, slot, gd.r, round(gd.wait_seconds, 2)))
+        ready_q.put(("done",))
+    except BaseException:
+        ready_q.put(("error", traceback.format_exc()))
+
+
+class ProcPipe:
+    """bc_v13 --pipe-proc: the device pipeline (GpuData: sampling, assembly, block staging / rotation) runs in a
+    separate process with its own CPU core and CUDA context and fills a ring of `depth` batch slots in the trainer's
+    device memory (CUDA IPC); the trainer only launches the training step. Same batches as GpuData.batch_at(s) (same
+    code, same seeds). A slot goes back to the producer once a CUDA event recorded after the step that used it has
+    completed. Iterates (x, tg, cuts) for steps [start, end); r / wait_seconds mirror GpuData's, pipe_wait_seconds is
+    the time the trainer waited for a batch."""
+
+    def __init__(self, roots, chunk, batch, seed, device, sampling, start, end, slots=None, rotate_every=0,
+                 stage_threads=None, depth=4, threads=4, val_frac=0.05, player_cap=300):
+        ctx = torch.multiprocessing.get_context("spawn")
+        self.device = torch.device(device)
+        self.ring = _ring_alloc(chunk, batch, self.device, depth)
+        self.ready, self.free = ctx.Queue(), ctx.Queue()
+        for i in range(depth):
+            self.free.put(i)
+        self.start, self.end = start, end
+        self.chunk, self.seed = chunk, seed
+        self.reset_cut = sampling.get("reset_cut", BC.RESET_CUT)
+        cfg = dict(roots=list(roots), chunk=chunk, batch=batch, seed=seed, device=str(device), sampling=dict(sampling),
+                   val_frac=val_frac, player_cap=player_cap, slots=slots, rotate_every=rotate_every,
+                   stage_threads=stage_threads, start=start, end=end, threads=threads)
+        self.proc = ctx.Process(target=_producer_main, args=(cfg, self.ring, self.ready, self.free), daemon=True,
+                                name="gpu_pipe_producer")
+        self.proc.start()
+        msg = self._get()
+        assert msg[0] == "init", msg
+        self.info = msg[1]
+        self.r, self.wait_seconds, self.pipe_wait_seconds = self.info["rotation"], 0.0, 0.0
+        self.rotate_every = self.info["rotate_every"]
+
+    def _get(self):
+        msg = self.ready.get()
+        if msg[0] == "error":
+            raise RuntimeError("gpu pipeline producer failed:\n" + msg[1])
+        return msg
+
+    def cuts_for(self, step):
+        c = BC.step_reset_cut(self.reset_cut, self.chunk, self.seed, step)
+        return None if c is None else [c]
+
+    def __iter__(self):
+        pending = []
+        cuda = self.device.type == "cuda"
+        try:
+            for s in range(self.start, self.end):
+                t0 = time.time()
+                msg = self._get()
+                self.pipe_wait_seconds += time.time() - t0
+                _, step, slot, self.r, self.wait_seconds = msg
+                assert step == s, (step, s)
+                x, tg = self.ring[slot]
+                yield x, tg, self.cuts_for(s)
+                if cuda:
+                    ev = torch.cuda.Event()
+                    ev.record()
+                    pending.append((ev, slot))
+                    # hand slots back once their step is done on the GPU (at most one step in flight held back)
+                    while pending and (len(pending) > 1 or pending[0][0].query()):
+                        e, sl = pending.pop(0)
+                        e.synchronize()
+                        self.free.put(sl)
+                else:
+                    self.free.put(slot)
+        finally:
+            self.close()
+
+    def close(self):
+        if self.proc.is_alive():
+            try:
+                self.free.put(None)
+            except Exception:
+                pass
+            self.proc.join(timeout=30)
+            if self.proc.is_alive():
+                self.proc.terminate()

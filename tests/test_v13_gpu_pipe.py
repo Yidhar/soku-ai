@@ -249,3 +249,30 @@ def test_dtype_plan_widens_and_refuses_narrowing(tmp_path):
     st = S2.stage(wb)
     S2.commit(0, st)
     assert int(S2.t["p_hurt"][0, 0, 0, 0]) == 40000 and S2.t["p_hurt"].dtype == torch.int32
+
+
+def test_proc_pipe_same_batches_as_in_process():
+    """--pipe-proc: the producer process fills the shared ring with exactly GpuData.batch_at(s) for every step,
+    across a rotation, and the ring slots are recycled."""
+    from soku_ai import gpu_pipe_v13 as G
+    from soku_ai.blocks_v13 import find_blocks
+    dirs = (Path("D:/tmp/v13/blocks"), Path("D:/tmp/v13/blocks24"))
+    roots = [r for d in dirs if d.is_dir() for r in find_blocks(d)]
+    if len(roots) < 2:
+        pytest.skip("needs two test blocks")
+    sampling = dict(weather_w=(3.0, 1.75), bullet_w=2.5, cap=4.0, copycat=(0.275, 12.0), h_zero=0.2, ext_drop=0.05)
+    try:
+        ref = G.GpuData(roots, 32, 6, 13, "cpu", sampling, slots=1, rotate_every=4, start_step=2, prefetch=False)
+    except FileNotFoundError:
+        pytest.skip("stores not built")
+    pp = G.ProcPipe(roots, 32, 6, 13, "cpu", sampling, 2, 11, slots=1, rotate_every=4, depth=3, threads=2)
+    n = 0
+    for s, (x, tg, cuts) in zip(range(2, 11), pp):
+        xr, tr = ref.batch_at(s)
+        for a, b in ((xr, x), (tr, tg)):
+            for k in a:
+                assert torch.equal(a[k], b[k]), (s, k)
+        assert cuts == ref.cuts_for(s)
+        n += 1
+    assert n == 9 and pp.r == ref.r == 2
+    pp.close()

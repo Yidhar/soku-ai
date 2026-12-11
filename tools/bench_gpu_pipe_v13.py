@@ -41,6 +41,7 @@ def main():
     p.add_argument("--compile-mode", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"), default="default")
     p.add_argument("--reset-cut", choices=("shared", "grid", "independent"), default="shared")
     p.add_argument("--sync-debug", action="store_true", help="torch.cuda.set_sync_debug_mode('warn') in the step loop")
+    p.add_argument("--pipe-proc", action="store_true", help="also time the loop with the pipeline in its own process")
     p.add_argument("--threads", type=int, default=8)
     p.add_argument("--stage-threads", type=int, default=0)
     a = p.parse_args()
@@ -148,6 +149,18 @@ def run(a):
             torch.cuda.set_sync_debug_mode(0)
         ts = (time.perf_counter() - t0) / a.steps
         from soku_ai.gpu_pipe_v13 import StreamPrefetch
+        # warm-up over the cut shapes the timed window will see: with a compiled whole step every distinct reset
+        # cut is its own graph (grid: 3) and is compiled / captured the first time it appears - that is a one-off
+        # cost of the run, not a per-step one (it made pipeline_plus_step look like seconds per step)
+        seen = {tuple(gd.cuts_for(s) or ()) for s in range(100, 100 + a.steps)}
+        for c in sorted(seen):
+            step(x, tg, list(c) or None)
+        sync(dev)
+        try:
+            from torch._dynamo.utils import counters
+            n_graphs = dict(counters.get("stats", {})).get("unique_graphs")
+        except Exception:
+            n_graphs = None
         us = UtilSampler(dev)
         t0 = time.perf_counter()
         for xx, tt, cc in StreamPrefetch(gd, 100, 100 + a.steps):     # the training loop's overlapped pipeline
@@ -155,6 +168,26 @@ def run(a):
         sync(dev)
         tb = (time.perf_counter() - t0) / a.steps
         util = us.result()
+        tproc = None
+        if a.pipe_proc and B == a.batch:
+            # the same loop with the pipeline in its own process (its own store copy in the producer's context)
+            from soku_ai.gpu_pipe_v13 import ProcPipe
+            pp = ProcPipe(roots, a.chunk, B, 13, dev, sampling, 100, 100 + 2 * a.steps, slots=a.slots or None,
+                          rotate_every=10 ** 9, stage_threads=a.stage_threads or None)
+            it = iter(pp)
+            for _ in range(a.steps // 2):
+                step(*next(it))
+            sync(dev)
+            us2 = UtilSampler(dev)
+            t0 = time.perf_counter()
+            k = 0
+            for xx, tt, cc in it:
+                step(xx, tt, cc)
+                k += 1
+            sync(dev)
+            tproc = dict(s_per_step=round((time.perf_counter() - t0) / max(k, 1), 4), steps=k,
+                         batch_wait_s=round(pp.pipe_wait_seconds, 2), gpu=us2.result())
+            pp.close()
         peak = torch.cuda.max_memory_allocated(dev) / 2 ** 30 if dev.type == "cuda" else None
         if B == a.batch:
             step_s = tb
@@ -162,6 +195,7 @@ def run(a):
                               pipeline_plus_step_s=round(tb, 4), end_to_end_frames_per_s=round(B * a.chunk / tb),
                               peak_gib=round(peak, 2) if peak else None, compile=compiled, sdpa=a.sdpa,
                               compile_scope=a.compile_scope, compile_mode=a.compile_mode, reset_cut=a.reset_cut,
+                              cut_shapes=len(seen), dynamo_graphs=n_graphs, pipe_proc=tproc,
                               gpu=util)), flush=True)
         del net, opt
         if dev.type == "cuda":

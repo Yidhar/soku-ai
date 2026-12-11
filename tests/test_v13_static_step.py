@@ -10,15 +10,21 @@ import torch
 from soku_ai import bc_v13 as BC
 from soku_ai import model_v13 as M
 
-B24 = Path("D:/tmp/v13/blocks24")
+import os
+
+# a block with label / habit stores (seed 13); on another machine: SOKU_V13_TEST_BLOCK=<block dir or root>
+B24 = Path(os.environ.get("SOKU_V13_TEST_BLOCK", "D:/tmp/v13/blocks24"))
 
 
 def _bs():
     from soku_ai.blocks_v13 import BlockSet, find_blocks
-    roots = find_blocks(B24) if B24.is_dir() else []
+    roots = find_blocks(B24)[:1] if B24.is_dir() else []
     if not roots:
-        pytest.skip("no test block")
-    return BlockSet(roots)
+        pytest.skip("no test block (set SOKU_V13_TEST_BLOCK)")
+    bs = BlockSet(roots)
+    if BC.label_store(bs.blocks[0], 13) is None:
+        pytest.skip("test block without the seed-13 label store")
+    return bs
 
 
 def test_shared_reset_cut_keeps_other_draws_and_probability():
