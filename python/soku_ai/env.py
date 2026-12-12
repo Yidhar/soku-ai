@@ -216,6 +216,23 @@ def _has_close_live_enemy_proj(frame, side: int) -> bool:
     return False
 
 
+AIR_COMBO_DX = 200.0          # v13 air-combo frame control: horizontal distance limit (pixels)
+
+
+def air_combo_lock(view, side, dx_px=AIR_COMBO_DX) -> bool:
+    """v13 air-combo frame control (2026-12-12, locked variant "my air attack in my combo"): decide every frame (hold
+    forced to 1) while, as the observation `view` shows it, the opponent is in hit stun (actions 50..96), MY combo
+    counter runs (hits >= 1), I am off the ground (y > 0) in an attack (action 300..699) - never in hit / block stun -
+    and we are closer than dx_px horizontally. Measured (3 BO3 b9 vs COM): ~3.6 % of frames, whole-match decisions
+    +8 %, key changes outside it unchanged. The same predicate in training (env), evaluation and live (run_agent)."""
+    me, o = view.players[side], view.players[1 - side]
+    if o.face == 0 or not is_hitstun_v9(o.action) or me.hits < 1:
+        return False
+    if is_hitstun_v9(me.action) or 150 <= me.action <= 166:
+        return False
+    return me.y > 0 and 300 <= me.action < 700 and abs(o.x - me.x) < dx_px
+
+
 def should_interrupt(prev_view, cur_view, side: int) -> bool:
     """Deterministic Semi-MDP reflex interrupt predicate over two consecutive actor-side fair delayed views.
     Zero future/critic leakage; fires on ~3% of frames (~1.8 events/sec) to eliminate hold lockout on combat edges:
@@ -610,6 +627,7 @@ class HeadlessBattleEnv:
                  p1_v8_macro=False, p2_v8_macro=False, p1_deck=None, p2_deck=None,
                  p1_input_delay=0, p2_input_delay=0,
                  p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False,
+                 p1_air_frame_control=False, p2_air_frame_control=False,
                  p1_hold_lock_px=None, p2_hold_lock_px=None, p1_delay_process=None, p2_delay_process=None,
                  p1_input_delay_process=None, p2_input_delay_process=None):
         """delay-8 (v13, delay_v13): pN_delay_process = observation lag process of that side's Delay ("mix" / "net" /
@@ -659,6 +677,7 @@ class HeadlessBattleEnv:
         # netplay-like input delay, and single-frame decisions while the opponent is in hitstun / guard crush.
         self.input_delay = (int(p1_input_delay), int(p2_input_delay))
         self.combo_frame_control = (bool(p1_combo_frame_control), bool(p2_combo_frame_control))
+        self.air_frame_control = (bool(p1_air_frame_control), bool(p2_air_frame_control))
         # v12 hold lock: with combo frame control on, also decide every frame while the fighters are closer than
         # this many pixels (model_v12.hold_lock_on). None: the combo rule alone, as before.
         self.hold_lock_px = (p1_hold_lock_px, p2_hold_lock_px)
@@ -794,6 +813,9 @@ class HeadlessBattleEnv:
 
     def _apply_frame_control(self, views, at_reset=False):
         for i in self.sides:
+            if self.air_frame_control[i]:
+                self.macros[i].set_frame_control(air_combo_lock(views[i], i))
+                continue
             # (the combo-only experiment switch never looked at the first frame; the v12 hold lock does)
             if self.combo_frame_control[i] and not (at_reset and self.hold_lock_px[i] is None):
                 if self.hold_lock_px[i] is None:
@@ -927,7 +949,9 @@ class HeadlessBattleEnv:
         self.current = f
         return f
 
-    def close(self):
+    def close(self, abandon=False):
+        """abandon=True: the caller is done with this game (end of a training run) and drops an unfinished match on
+        purpose, so a game that Wine SIGKILLs (-9) on the way out loses nothing either."""
         self.done = True
         try:
             if self.sock:
@@ -951,7 +975,16 @@ class HeadlessBattleEnv:
                         print(f"[WARN] game on worker {self.worker} did not exit within 30 s; killing it",
                               file=sys.stderr, flush=True)
                         code = 0
-                    if code != 0:
+                    finished = max(self.current.p1_wins, self.current.p2_wins) >= 2
+                    if code == -9 and finished:
+                        # every frame of a finished match is in: a game killed while exiting (Wine terminates a
+                        # process whose exit stalls with SIGKILL, -9; seen on busy VMs) loses nothing - not an error
+                        print(f"[WARN] game on worker {self.worker} exited with {code} after its match ended",
+                              file=sys.stderr, flush=True)
+                    elif code == -9 and abandon:
+                        print(f"[WARN] game on worker {self.worker} exited with {code} while its unfinished match was "
+                              "abandoned at shutdown", file=sys.stderr, flush=True)
+                    elif code != 0:
                         raise RuntimeError(f"unclean game exit: {code}")
         finally:
             if self.stack:

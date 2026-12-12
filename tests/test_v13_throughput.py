@@ -133,3 +133,22 @@ def test_physical_core_split(monkeypatch, tmp_path):
     monkeypatch.setattr(train_ppo, "Path", lambda p: type("P", (), {"read_text": lambda self: sib[int(str(p).split("cpu")[2].split("/")[0])]})())
     learner, actors = train_ppo.physical_core_split(1)
     assert learner == [0, 4] and actors == [1, 2, 3, 5, 6, 7]
+
+
+def test_memory_guard_caps_workers(tmp_path):
+    from soku_ai.train_ppo import memory_capped_workers
+    mi = tmp_path / "meminfo"
+    mi.write_text("MemTotal:       181403648 kB\nMemFree: 1 kB\n")          # 173 GiB (vm1)
+    assert memory_capped_workers(64, 2.4, 8.0, meminfo=str(mi)) == (57, 181403648 / 2 ** 20)
+    assert memory_capped_workers(48, 2.4, 8.0, meminfo=str(mi))[0] == 48
+    assert memory_capped_workers(48, 2.4, 8.0, meminfo=str(tmp_path / "missing")) == (48, None)
+
+
+def test_killed_game_at_close_is_a_game_failure():
+    from soku_ai.rollout import _game_failure
+    assert _game_failure(RuntimeError("unclean game exit: -9"))
+    assert _game_failure(RuntimeError("game exited: 1"))
+    e = OSError("x")
+    e.add_note("worker=3 pid=1 exit=None")
+    assert _game_failure(e)
+    assert not _game_failure(RuntimeError("something else")) and not _game_failure(KeyboardInterrupt())

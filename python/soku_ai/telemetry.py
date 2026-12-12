@@ -395,7 +395,7 @@ def collapse_findings(comb, com_rep=None, probe_rep=None, *, hold_hist=None, ent
                 out.append(("TURTLE_COLLAPSE", f"guard_rate={grd:.4f} > 0.30"))
             elif passive > 0.45:
                 out.append(("TURTLE_COLLAPSE", f"passive_rate={passive:.3f} > 0.45"))
-            elif crush > 0.80:
+            elif crush > 0.80 and grd >= 0.20:
                 out.append(("TURTLE_COLLAPSE", f"guard crushes per round={crush:.2f} > 0.80 (pooled)"))
     elif grd > 0.24:
         out.append(("TURTLE_COLLAPSE", f"guard_rate={grd:.4f} > 0.24"))
@@ -661,7 +661,9 @@ def turtle_rule(w5, role):
         rounds = sum(round(float(r.get("self_true_crushes", 0) or 0) / float(r["self_crushes_per_round"]))
                      for r in w5 if float(r.get("self_crushes_per_round", 0) or 0) > 0)
     crush = sum(int(r.get("self_true_crushes", 0) or 0) for r in w5) / max(5, rounds)
-    return grd5 > 0.30 or passive5 > 0.45 or crush > 0.80
+    # the crush clause counts only while the learner also guards a lot (2026-12-12: league exploiters; Mains after
+    # Gen 1's fresh v4b Mains were crushed ~1x per round by the strong pool while guarding < .20 - a skill gap, not a turtle)
+    return grd5 > 0.30 or passive5 > 0.45 or (crush > 0.80 and grd5 >= 0.20)
 
 
 def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True, role=None) -> dict:
@@ -711,7 +713,10 @@ def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True, r
         kl = sum(float(latest.get(k) or 0.0) for k in ("kl_dir", "kl_btn", "kl_hold")
                  if latest.get(k) is not None and math.isfinite(float(latest.get(k))))
         warnings.append("KL_INF_FRAMES")
-    if kl > 1.00 or kl_dir > 0.45:
+    # Main exploiters deliberately diverge from BC to attack the specialists.
+    # Keep KL_HIGH visible and the independent behavioral collapse checks intact.
+    kl_limit, dir_limit = (2.00, 0.85) if role == "main_exploiter" else (1.00, 0.45)
+    if kl > kl_limit or kl_dir > dir_limit:
         alarms.append("KL_EXPLOSION")
     elif kl > 0.55 or kl_dir > 0.25:
         warnings.append("KL_HIGH")

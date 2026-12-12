@@ -51,3 +51,47 @@ def test_unclean_exit_code_still_fails():
         env.close()
     assert stack.closed == 1                      # the owner is released either way
     assert _env(lambda timeout: 0).close() is None
+
+
+def test_sigkill_after_a_finished_match_is_a_warning(capsys):
+    env = _env(lambda timeout: -9)                  # Wine killed the exiting game: every frame is already in
+    env.close()
+    assert "exited with -9 after its match ended" in capsys.readouterr().err
+    env = _env(lambda timeout: -9)
+    env.current = w.Frame(9, 0, (w.Fighter(), w.Fighter()), p1_wins=1)      # mid-match: a real failure
+    with pytest.raises(RuntimeError, match="unclean game exit: -9"):
+        env.close()
+
+
+def test_sigkill_of_a_match_abandoned_at_shutdown_is_a_warning(capsys):
+    # end of a training run (rollout.close_slot): the unfinished match is dropped on purpose - nothing is lost
+    env = _env(lambda timeout: -9)
+    env.current = w.Frame(9, 0, (w.Fighter(), w.Fighter()), p1_wins=1)
+    stack = env.stack
+    env.close(abandon=True)
+    assert stack.closed == 1 and "abandoned at shutdown" in capsys.readouterr().err
+    env = _env(lambda timeout: 3)                   # any other code still fails, abandoned or not
+    env.current = w.Frame(9, 0, (w.Fighter(), w.Fighter()), p1_wins=1)
+    with pytest.raises(RuntimeError, match="unclean game exit: 3"):
+        env.close(abandon=True)
+
+
+def test_close_slot_abandons_and_the_failure_path_stays_strict(monkeypatch):
+    from soku_ai import rollout
+    seen = []
+    fake = type("E", (), {"close": lambda self, abandon=False: seen.append(abandon)})()
+    class _Any:                                   # the sampler's trackers etc. (only reset() is called)
+        def __getattr__(self, k):
+            return lambda *a, **kw: None
+
+    class _S(rollout.Sampler):
+        def __getattr__(self, k):
+            return _Any()
+
+    s = _S.__new__(_S)
+    s.env, s._clear_standby = fake, lambda: None
+    monkeypatch.setattr(rollout, "_get_sampler", lambda: s)
+    rollout.close_slot()
+    s.env = fake
+    s.close()
+    assert seen == [True, False]

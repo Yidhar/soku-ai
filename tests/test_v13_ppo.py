@@ -263,3 +263,62 @@ def test_widen_vert_bit_identical_on_the_real_v3_anchor():
     # idempotent: a widened state is left alone
     st = M.widen_vert(dict(net.state_dict()))
     assert torch.equal(st["s_rel.0.lin.weight"], net.state_dict()["s_rel.0.lin.weight"])
+
+
+def test_combo_probe_monitor_and_alarm(tmp_path):
+    from soku_ai import probe_v13 as P
+    from soku_ai.ppo_v13 import FLAT_DIM
+    torch.manual_seed(3)
+    net = PPOAdapterV13().eval()
+    rng = np.random.default_rng(0)
+    pack = dict(flat=rng.standard_normal((6, 4, FLAT_DIM)).astype(np.float32) * 0.1, char=np.array([18, 18, 18, 5, 5, 5]),
+                dir=np.array([0, 5, 4, 0, 2, 5]))
+    v = P.probe_net(net, pack)
+    assert set(v) == {"5", "18", "all"} and v["all"]["n"] == 6
+    assert all(0 <= v["18"][k] <= 1 for k in ("p_skill", "p_spell", "p_b", "p_c")) and v["18"]["h_btn"] > 0
+    ratio, alarms = P.compare(v, v)
+    assert alarms == [] and abs(ratio["18"]["p_skill"] - 1) < 1e-9
+    low = {c: dict(x, p_spell=x["p_spell"] * 0.1) for c, x in v.items()}
+    assert {(a[0], a[1]) for a in P.compare(low, v)[1]} == {("18", "p_spell"), ("5", "p_spell")}
+    # train_ppo hook on checkpoint files (anchor cached)
+    from soku_ai import train_ppo
+    import argparse
+    ck = {"config": {"feature_version": 13, "v13": net.cfg}, "model_state_dict": net.state_dict()}
+    p_ck, p_pack = tmp_path / "latest.pt", tmp_path / "pack.npz"
+    torch.save(ck, p_ck)
+    np.savez(p_pack, **pack)
+    a = argparse.Namespace(probe_pack=str(p_pack), p1_chars=None, p1_char=18)
+    res = train_ppo.probe_block(a, tmp_path, p_ck, 7)
+    assert res and set(res["policy"]) == {"18", "all"} and res["alarms"] == [] and (tmp_path / "probe_anchor.json").is_file()
+    import json
+    assert json.loads((tmp_path / "metrics.jsonl").read_text().splitlines()[-1])["probe"]["alarms"] == []
+
+
+def test_vert_columns_frozen_and_saved_narrow_until_vert_train():
+    """Roll-out of the vertical code into a running league: a widened PPO net keeps the new columns at exactly zero
+    through updates and saves the old layout (loadable by pre-vertical code); trained columns are never narrowed."""
+    from soku_ai import model_v13 as M
+    from soku_ai import assemble_v13 as A
+    from soku_ai.train_ppo import freeze_vert_columns
+    b = _block()
+    torch.manual_seed(4)
+    net = PPOAdapterV13().eval()
+    with torch.no_grad():
+        net.s_rel[0].lin.weight[:, A.REL_DIM_OLD:] = 0
+    anchor = PPOAdapterV13().eval()
+    anchor.load_state_dict(net.state_dict())
+    assert freeze_vert_columns(net)
+    rolls = _rolls(net, b)
+    ppo.compute_hoisted_critic_and_anchor(net, anchor, torch.ones(9), rolls, infer_elo=2200., anchor_elo=2200.)
+    before = net.s_rel[0].lin.weight.detach().clone()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    ppo.update(net, torch.ones(9), opt, rolls, chunk=32, batch_chunks=4, epochs=1, infer_elo=2200.)
+    w = net.s_rel[0].lin.weight.detach()
+    assert not w[:, A.REL_DIM_OLD:].any() and not torch.equal(w[:, :A.REL_DIM_OLD], before[:, :A.REL_DIM_OLD])
+    sd = M.narrow_vert(net.state_dict())
+    assert sd["s_rel.0.lin.weight"].shape[1] == M._al(A.REL_DIM_OLD)
+    assert torch.equal(M.widen_vert(sd)["s_rel.0.lin.weight"], net.state_dict()["s_rel.0.lin.weight"])
+    with torch.no_grad():
+        net.s_rel[0].lin.weight[0, A.REL_DIM_OLD] = 0.1
+    assert M.narrow_vert(net.state_dict())["s_rel.0.lin.weight"].shape[1] == M._al(A.REL_DIM)
+    assert not freeze_vert_columns(net)

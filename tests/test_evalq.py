@@ -30,6 +30,18 @@ class FakeGCS:
     def delete(self, name):
         self.o.pop(name, None)
 
+    def size(self, name):
+        v = self.o.get(name)
+        return len(v[0]) if v else None
+
+    def upload(self, name, src):
+        from pathlib import Path
+        data = Path(src).read_bytes()
+        if self.size(name) == len(data):
+            return False
+        self.put(name, data)
+        return True
+
 
 def test_claim_lease_steal_and_results():
     g = FakeGCS()

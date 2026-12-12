@@ -101,3 +101,11 @@ def test_confirmed_view_takes_the_opponent_and_his_objects_from_the_confirmed_fr
     o = v.players[1]
     assert o.x == 580.0 and o.action == 10 and o.hp == 7000 and o.kx == 0
     assert [ob.x for ob in v.objects] == [1.0, 3.0]
+
+
+def test_view_passes_the_confirmed_frame_before_the_opponent_frame():
+    a = _agent()
+    _push(a, 100, 98, snaps=[_snap(t) for t in range(95, 99)])
+    v = a.v13_netplay_view(None)
+    assert v["opp"][0].seq == 98 and v["opp_prev"].seq == 97
+    assert a.v13_netplay_view(None, seg_start=98)["opp_prev"] is None     # the frame before is the previous round

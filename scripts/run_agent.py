@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from soku_ai import protocol as w
-from soku_ai.env import Delay, HOLD_DURATIONS, InputDelay, Macro, is_true_round_start
+from soku_ai.env import Delay, HOLD_DURATIONS, InputDelay, Macro, air_combo_lock, is_true_round_start
 from soku_ai.model_v12 import hold_lock_on
 from soku_ai.rewards import Detector
 from soku_ai.telemetry import Metrics
@@ -319,7 +319,11 @@ class Agent:
             return None           # a stall left the confirmed opponent older than any training lag: the old path
         # a truncated snapshot (objects cut to fit) keeps the opponent's fighter state but no object list
         opp = (snap.state, None if snap.truncated else snap.ext)
-        return dict(opp=opp, lag=F - int(snap.frame), k=int(e.net.local_delay), replace=(last_time == F))
+        # the confirmed frame before it (same round): its opponent vy is the vertical extrapolation's gravity term
+        prev = hist.get(int(snap.frame) - 1)
+        opp_prev = prev.state if prev is not None and (seg_start is None or prev.frame >= seg_start) else None
+        return dict(opp=opp, lag=F - int(snap.frame), k=int(e.net.local_delay), replace=(last_time == F),
+                    opp_prev=opp_prev)
 
     def finished(self):
         return bool(self.args.frames and self.total >= self.args.frames)
@@ -525,13 +529,18 @@ class Agent:
             if hold_lock:
                 # v12 hold lock, as in training: decide every frame in combos and at close range.
                 macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
+            elif getattr(predict, "air_frame_control", False):
+                # v13 trained with air-combo frame control: the same predicate on the fair view the model observes
+                # (netplay: the confirmed opponent snapshot; locally the delayed view)
+                macro.set_frame_control(air_combo_lock(iview, cur_side))
             use_defer = predict is not None and getattr(predict, "feature_version", 0) in (5, 7)
             if v13_live:
                 if nv is not None:
                     # netplay with confirmed snapshots: opponent from frame F - L of the confirmed history, K =
                     # giuroll's local delay this frame, a repeated frame number replaces the newest entry
                     act, h = predict(f, cur_side, h, ext=self.cur_ext, pending=tuple(decided), lag=nv["lag"],
-                                     k=nv["k"], opp=nv["opp"], replace_last=nv["replace"])
+                                     k=nv["k"], opp=nv["opp"], replace_last=nv["replace"],
+                                     **({"opp_prev": nv["opp_prev"]} if nv["opp_prev"] is not None else {}))
                     diag.v13_confirmed += 1
                 else:
                     # v13 applies the observation delay itself: true frame + packet, the delay's lag and fill state

@@ -11,6 +11,7 @@ Phase 9 (v8) anti-optimism upgrades:
   reporting `neural`, `com_lunatic`, `combined`, and optional <1s Tier C `probes` separately.
 """
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, nullcontext
 import importlib.util
 from math import isfinite
 from pathlib import Path
@@ -164,6 +165,10 @@ def _summarize_group(data):
     )
 
 
+class GameCancelled(Exception):
+    """One withdrawn resident game, not a failed BO3 or a partial result."""
+
+
 @torch.inference_mode()
 def eval_worker_jobs(
     checkpoint,
@@ -187,6 +192,11 @@ def eval_worker_jobs(
     launch_retries=LAUNCH_RETRIES,
     script_com=False,
     script_ext=False,
+    v13_infer="eager",
+    decider=None,
+    nets=None,
+    *,
+    cancel_requested=None,
 ):
     """Run an arbitrary mixed list of (index, kind, character, rival) BO3 jobs on one worker.
 
@@ -194,9 +204,22 @@ def eval_worker_jobs(
     the built-in COM and come back as kind "com_script"; a character whose script cannot be used here is played
     by the COM as before and its row carries `script_fallback` (the reason).
     script_ext (with script_com): those games also send the bridge's extension packets and the script reads the
-    game's real values from them instead of estimating (HeadlessBattleEnv(ext=True)). Off by default."""
+    game's real values from them instead of estimating (HeadlessBattleEnv(ext=True)). Off by default.
+    v13_infer: "eager" (encode_actor + actor_step + act per side and frame, as before), "fused" / "hub": every v13
+    decision is one traced + frozen graph (soku_ai.eval_fast; same sampling distribution, uniforms from a per-game,
+    per-side generator seeded by seed + index); `decider` (eval_fast.FusedDecider / HubDecider) batches the decisions
+    of several game threads. greedy play always uses the eager path. nets: a cached loader path -> (net, weights, ck)
+    (resident evaluators, soku_ai.eval_service); default load_policy.
+    Per-job options (5th item) also take script_com (bool), difficulty and tag (copied into the row).
+    cancel_requested: resident single-game workers only. A withdrawn fast v13 game raises GameCancelled
+    between frames; queued Hub requests and in-progress socket calls are never interrupted."""
     torch.set_num_threads(1)
-    net, weights, ck = load_policy(checkpoint)
+    load = nets or load_policy
+    fast = v13_infer in ("fused", "hub") and not greedy
+    if fast and decider is None:
+        from .eval_fast import FusedDecider
+        decider = FusedDecider()
+    net, weights, ck = load(checkpoint)
     p1_fv = net.feature_version
     p1_v8 = (p1_fv >= 8)
     p1_has_hold = net.has_hold
@@ -224,6 +247,8 @@ def eval_worker_jobs(
         # call's; p1_k / p2_k set a v13 player's own-input delay K for this match (ignored for older models).
         index, kind, character, rival = job[:4]
         opts = job[4] if len(job) > 4 and job[4] else {}
+        job_script = bool(opts.get("script_com", script_com))
+        job_difficulty = int(opts.get("difficulty", difficulty))
         p1_char = int(opts.get("p1_char", base_p1_char))
         target_char = opts.get("target_char", base_target_char)
         p1_input_delay = base_p1_input_delay
@@ -240,12 +265,12 @@ def eval_worker_jobs(
         opp_elo_t = torch.tensor([2200.0], dtype=torch.float32)
         opponent = ow = ock = None
         script = script_state = script_reason = None
-        if script_com and not rival:
+        if job_script and not rival:
             from . import script_ai
             script, script_reason = script_ai.script_com_predictor(character, seed=seed + index)
         if rival:
             if rival not in cached:
-                cached[rival] = load_policy(rival)
+                cached[rival] = load(rival)
             opponent, ow, ock = cached[rival]
             fixed = checkpoint_character(ock, default=None)
             character = (
@@ -266,8 +291,13 @@ def eval_worker_jobs(
                 opp_elo_t = torch.tensor([opp_spec.elo], dtype=torch.float32)
             else:
                 opp_elo_t = torch.tensor([checkpoint_infer_elo(ock)], dtype=torch.float32)
+            o_temp = opp_spec.temperature if opp_spec else opponent_temperature(ock)   # v13: direction / hold
 
         torch.manual_seed(seed + index)
+        if fast:
+            from .eval_fast import Request, side_generator
+            from .policy import direction_world
+            gen1, gen2 = side_generator(seed, index, 0), side_generator(seed, index, 1)
         m, h, oh = Metrics(), None, None
         hist, ohist = ActionHistory(), ActionHistory()
         tracker, otracker = FrameTracker(v12=bool(p1_v12)), FrameTracker(v12=bool(p2_v12))
@@ -305,16 +335,26 @@ def eval_worker_jobs(
             p2_input_delay = int(opts["p2_k"])    # V13Side reads the env's K itself
         # delay-8: v13 sides observe with their checkpoint's lag process; opts p1_kproc / p2_kproc = True gives a side
         # trained for it the per-frame K process (otherwise its K is fixed: the checkpoint's or p1_k / p2_k)
-        from .policy import checkpoint_delay8, checkpoint_delay_process
+        from .policy import checkpoint_air_frame_control, checkpoint_delay8, checkpoint_delay_process
         for k, ck_side, is13 in (("p1", ck, p1_v13), ("p2", ock, p2_v13)):
             if not is13 or ck_side is None:
                 continue
             if checkpoint_delay_process(ck_side):
                 script_kw[f"{k}_delay_process"] = checkpoint_delay_process(ck_side)
+            if checkpoint_air_frame_control(ck_side):
+                # a side trained with air-combo frame control (env.air_combo_lock) decides every frame in air combos
+                # here too, exactly as in its training (rollout.py); Gen 0 / v3 checkpoints do not carry the flag
+                script_kw[f"{k}_air_frame_control"] = True
             if opts.get(f"{k}_kproc") and checkpoint_delay8(ck_side):
                 script_kw[f"{k}_input_delay_process"] = True
         two = bool(rival) or script is not None
+        # Only resident v13 fast-path games use independent per-side uniform streams. Leave
+        # other opponents and callers (including the old multi-game API) entirely alone.
+        can_cancel = (cancel_requested is not None and fast and p1_v13 and (not rival or p2_v13)
+                      and len(jobs) == 1)
         for attempt in range(1, max_attempts + 1):
+            if can_cancel and cancel_requested():
+                raise GameCancelled
             cand = HeadlessBattleEnv(
                 "selfplay" if two else "vscom",
                 worker=worker,
@@ -324,7 +364,7 @@ def eval_worker_jobs(
                 p2_delay_min=p2_delay_min,
                 p1_char=p1_char,
                 p2_char=character,
-                difficulty=difficulty,
+                difficulty=job_difficulty,
                 p1_expose_opp_cards=p1_v8,
                 p2_expose_opp_cards=p2_expose,
                 p1_hold_durations=p1_holds,
@@ -338,7 +378,8 @@ def eval_worker_jobs(
                 **script_kw,
             )
             try:
-                view, info = cand.reset()
+                with (decider.blocked() if fast else nullcontext()):   # a booting game does not hold a batch back
+                    view, info = cand.reset()
                 env = cand
                 break
             except BaseException as exc:
@@ -358,13 +399,20 @@ def eval_worker_jobs(
                     continue
                 raise
 
-        with env:
+        with ExitStack() as cleanup, env:
             proc = env.proc
             lv13, lv_seq = None, None
             if p2_v13:
                 from .ppo_v13 import V13Side
                 o13 = V13Side(opponent, 1)
+            pre_reply = None
             while True:
+                if can_cancel and cancel_requested():
+                    # No outstanding request at this point. Keep this thread out of the Hub
+                    # while env.__exit__ closes only its own socket, game and worker lock.
+                    # After close, restore the registration for the worker's finally clause.
+                    cleanup.enter_context(decider.blocked())
+                    raise GameCancelled
                 me = view[0] if two else view
                 face0 = me.players[0].face
                 if p1_v13:
@@ -384,9 +432,23 @@ def eval_worker_jobs(
                     pend13 = tuple(env.pending_keys(0))[:k_now] if k_now else ()
                     xa = lv13.features(0, buf.lag, k_now, pend13)
                     fa = pack(xa, gru_extra(true_f, 0, xa["ext_ok"][0], k_now, eff_lag(buf)))
-                    enc_me = net.encode_actor([torch.from_numpy(fa)])
-                    h, feat_me = net.actor_step(enc_me, h=h)
-                    ego, command, _ = net.act(feat_me, face0, temperature=temperature, greedy=greedy)
+                    if fast:
+                        # one frozen graph per decision; a v13 opponent's decision of this frame goes in the same
+                        # call, so a HubDecider batches both sides of every game thread at once
+                        reqs = [Request(net, fa, h, temperature, gen1)]
+                        if p2_v13:
+                            reqs.append(Request(opponent, o13.features(env, info), oh, o_temp, gen2))
+                        outs = decider.decide(reqs)
+                        h, ego = outs[0]
+                        command = (direction_world(ego[0], face0), ego[1], ego[2], ego[3])
+                        if p2_v13:
+                            oh, oego = outs[1]
+                            f1 = view[1].players[1].face
+                            pre_reply = (direction_world(oego[0], f1), oego[1], oego[2], oego[3])
+                    else:
+                        enc_me = net.encode_actor([torch.from_numpy(fa)])
+                        h, feat_me = net.actor_step(enc_me, h=h)
+                        ego, command, _ = net.act(feat_me, face0, temperature=temperature, greedy=greedy)
                 elif p1_v8:
                     tracker.update(me, 0)
                     enc_me = net.encode_actor(features(
@@ -451,7 +513,12 @@ def eval_worker_jobs(
                 if rival:
                     them = view[1]
                     face1 = them.players[1].face
-                    if p2_v13:
+                    if p2_v13 and pre_reply is not None:
+                        reply, pre_reply = pre_reply, None          # decided with player 1 above (fast path)
+                    elif p2_v13 and fast:
+                        oh, oego = decider.decide([Request(opponent, o13.features(env, info), oh, o_temp, gen2)])[0]
+                        reply = (direction_world(oego[0], face1), oego[1], oego[2], oego[3])
+                    elif p2_v13:
                         # v13 opponent: its own live features on the true frames (V13Side), like player 1 above
                         oh, o_feat = o13.step(env, info, oh)
                         oego, reply, _ = opponent.act(
@@ -585,6 +652,10 @@ def eval_worker_jobs(
         )
         if p1_has_hold:
             row["hold_hist"] = hold_hist
+        if opts.get("tag") is not None:
+            row["tag"] = opts["tag"]
+        if p1_v13 or p2_v13:
+            row["infer"] = "eager" if not fast else v13_infer
         if script is not None:
             row["script_errors"] = len(script.errors)
         elif script_reason is not None:
@@ -799,12 +870,13 @@ def evaluate_jobs(
     infer_elo=None,
     script_com=False,
     script_ext=False,
+    v13_infer="eager",
 ):
     """Play an explicit list of BO3 jobs (index, kind, opponent character, rival path or None, options) with
     `checkpoint` as player 1 and return their rows sorted by index (the league evaluator, scripts/run_v13_league.py).
-    options: p1_char / target_char / p1_k / p2_k per job (eval_worker_jobs). No opponent vetting: the caller picks
-    its opponents (BC anchors included) on purpose. Rival-less jobs play the COM, or the scripted AI with
-    script_com."""
+    options: p1_char / target_char / p1_k / p2_k / script_com / difficulty / tag per job (eval_worker_jobs). No
+    opponent vetting: the caller picks its opponents (BC anchors included) on purpose. Rival-less jobs play the COM,
+    or the scripted AI with script_com. v13_infer: see eval_worker_jobs ("fused": one frozen graph per decision)."""
     jobs = [tuple(j) for j in jobs]
     if not jobs:
         return []
@@ -824,6 +896,7 @@ def evaluate_jobs(
                 temperature, 1., 0, None, 1., prod_opponent_parity, infer_elo, 0., 0., 0., k,
                 **(dict(script_com=True) if script_com else {}),
                 **(dict(script_ext=True) if script_ext else {}),
+                **(dict(v13_infer=v13_infer) if v13_infer != "eager" else {}),
             )
             for k in range(n)
         ]

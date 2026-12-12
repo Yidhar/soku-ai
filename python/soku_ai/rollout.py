@@ -14,6 +14,7 @@ Phase 9 (v8) upgrades:
 - Production-parity opponent inference via `InferenceSpec.from_checkpoint(ck)` (v4 T=0.7 +
   guard_gate=0.35 + far_a_floor; v8 native contract), while preserving legacy fv<=7 behavior.
 """
+import inspect
 import random
 import sys
 import threading
@@ -53,6 +54,7 @@ from .policy import (
     checkpoint_delay,
     checkpoint_delay8,
     checkpoint_delay_process,
+    checkpoint_air_frame_control,
     checkpoint_input_delay,
     load_policy,
     log_prob,
@@ -128,6 +130,15 @@ def pool_char_records(plan, path, chars):
     """PFSP records of (opponent path, opponent character), in the order of chars."""
     per = (plan.get("pool_chars") or {}).get(path) or {}
     return [per.get(str(c), per.get(c, (0, 0))) for c in chars]
+
+
+def _accepts_abandon(close):
+    """HeadlessBattleEnv.close(abandon=...) (end of a run: an unfinished match is dropped on purpose); other
+    games (test stand-ins, older envs) only have close()."""
+    try:
+        return "abandon" in inspect.signature(close).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class Sampler:
@@ -234,8 +245,9 @@ class Sampler:
         """Re-enable lazy standby pre-boot after concurrent validation finishes."""
         self._standby_paused = False
 
-    def close(self):
-        """Close BOTH active and standby environments safely (never leak a zombie th123.exe)."""
+    def close(self, abandon=False):
+        """Close BOTH active and standby environments safely (never leak a zombie th123.exe). abandon=True: the
+        end of a run (close_slot) - an unfinished match is dropped on purpose (HeadlessBattleEnv.close)."""
         err = None
         try:
             self._clear_standby()
@@ -244,7 +256,10 @@ class Sampler:
         finally:
             if self.env is not None:
                 try:
-                    self.env.close()
+                    if abandon and _accepts_abandon(self.env.close):
+                        self.env.close(abandon=True)
+                    else:                   # the plain close (stand-in games without the keyword)
+                        self.env.close()
                 finally:
                     self.env = None
             self.h = self.ah = self.oh = None
@@ -295,7 +310,11 @@ class Sampler:
             anchor = plan.get("anchor_path")
             mirror_keep = float(plan.get("mirror_keep", 1.0))
             for _try in range(8):
-                if anchor and anchor in plan["pool"] and self.rng.random() < float(plan.get("bc_anchor_frac", 0.)):
+                if plan.get("mx_draw"):
+                    # Already normalised by specialist, then by ladder. No second PFSP/BC/mirror draw.
+                    paths, weights = plan["mx_draw"]
+                    opp_path = self.rng.choices(paths, weights=weights)[0]
+                elif anchor and anchor in plan["pool"] and self.rng.random() < float(plan.get("bc_anchor_frac", 0.)):
                     # the human BC anchor keeps a fixed share of the matches whatever PFSP thinks of it
                     opp_path = anchor
                 else:
@@ -309,7 +328,7 @@ class Sampler:
                 # a single-character learner keeps only this share of the mirror opponents PFSP draws (its own
                 # lineage's snapshots play its character): the population league's Mains must not collapse into
                 # mirror matches
-                if mirror_keep >= 1.0 or char is None or char != p1_char or self.rng.random() < mirror_keep:
+                if plan.get("mx_draw") or mirror_keep >= 1.0 or char is None or char != p1_char or self.rng.random() < mirror_keep:
                     break
             if char is None:
                 chars = list(plan["opponents"])
@@ -391,6 +410,9 @@ class Sampler:
             proc = checkpoint_delay_process(ck_side)
             if proc:
                 env_kwargs[f"{k}_delay_process"] = proc
+            # air-combo frame control: the learner as the plan says (its run's switch), opponents as trained
+            if (plan.get("v13_air_fc") if k == "p1" else checkpoint_air_frame_control(ck_side)):
+                env_kwargs[f"{k}_air_frame_control"] = True
             if plan.get("v13_k_process") and checkpoint_delay8(ck_side):
                 env_kwargs[f"{k}_input_delay_process"] = dict(plan["v13_k_process"]) if isinstance(
                     plan["v13_k_process"], dict) else True
@@ -1165,8 +1187,26 @@ def _get_sampler():
     return _local.sampler
 
 
+def _die_with_parent(poll=5.0):
+    """Linux: this rollout worker exits when its trainer dies (an OOM-killed learner otherwise leaves workers that keep
+    their game trees locked): a daemon thread watches the parent pid (a parent-death signal would be tied to the
+    thread that spawned the worker, not to the trainer process)."""
+    import os
+    if not sys.platform.startswith("linux"):
+        return
+    parent = os.getppid()
+
+    def watch():
+        while True:
+            time.sleep(poll)
+            if os.getppid() != parent:
+                os._exit(1)
+    threading.Thread(target=watch, name="parent-watch", daemon=True).start()
+
+
 def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=None, anchor_fv=None,
                anchor_layout=None):
+    _die_with_parent()
     _local.sampler = Sampler(
         worker,
         anchor,
@@ -1179,14 +1219,23 @@ def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=N
 
 
 def _game_failure(exc):
-    return isinstance(exc, Exception) and any("worker=" in str(n) for n in getattr(exc, "__notes__", ()))
+    """A game that died under a rollout (annotated by env with worker= / pid=, or a killed game seen at close:
+    "unclean game exit: -9" / "game exited"): the worker collects a fresh rollout instead of failing the block."""
+    if not isinstance(exc, Exception):
+        return False
+    if any("worker=" in str(n) for n in getattr(exc, "__notes__", ())):
+        return True
+    return isinstance(exc, RuntimeError) and str(exc).startswith(("unclean game exit", "game exited"))
 
 
 def collect(*args):
     s = _get_sampler()
     for attempt in range(4):
         try:
-            return s.collect(*args)
+            out = s.collect(*args)
+            if attempt and isinstance(out, dict):
+                out["game_failures"] = attempt          # partial rollouts dropped (metrics: game_failures)
+            return out
         except BaseException as exc:
             s.close()
             if attempt < 3 and _game_failure(exc):
@@ -1206,4 +1255,4 @@ def resume_standby():
 
 
 def close_slot():
-    _get_sampler().close()
+    _get_sampler().close(abandon=True)

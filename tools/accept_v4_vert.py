@@ -51,7 +51,7 @@ def norms(nets):
         new = {c: round(float(n[A.REL_DIM_OLD + j]), 4) for j, c in enumerate(A.VERT_COLS)}
         out[name] = dict(new=new, old_dy=round(float(n[i_dy]), 4), old_median=round(float(n[:A.REL_DIM_OLD].median()), 4),
                          new_below_0_3=sum(v < 0.3 for v in new.values()))
-    out["flag_mostly_inactive"] = out.get("v4", {}).get("new_below_0_3", 0) > len(A.VERT_COLS) // 2
+        out[name]["flag_mostly_inactive"] = out[name]["new_below_0_3"] > len(A.VERT_COLS) // 2
     return out
 
 
@@ -229,8 +229,10 @@ def pick_states(bs, idx, lc, wins_meta, n, Tn):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--blocks", required=True)
-    p.add_argument("--v3", required=True)
-    p.add_argument("--v4", required=True)
+    p.add_argument("--v3", default=None)
+    p.add_argument("--v4", default=None)
+    p.add_argument("--model", action="append", default=[], metavar="NAME=PATH",
+                   help="checkpoints to compare (repeatable; --v3 / --v4 add v3= / v4=)")
     p.add_argument("--val-frac", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=13)
     p.add_argument("--chunk", type=int, default=64)
@@ -243,7 +245,8 @@ def main():
     a = p.parse_args()
     torch.set_num_threads(a.threads)
     dev = torch.device(a.device)
-    nets = {"v3": load(a.v3, dev), "v4": load(a.v4, dev)}
+    pairs = ([("v3", a.v3)] if a.v3 else []) + ([("v4", a.v4)] if a.v4 else []) + [m.split("=", 1) for m in a.model]
+    nets = {name: load(path, dev) for name, path in pairs}
     skip = set(a.skip.split(",")) - {""}
     res = {}
     if "norms" not in skip:

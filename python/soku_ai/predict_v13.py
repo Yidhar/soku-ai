@@ -83,11 +83,12 @@ def make_predictor_v13(ck, temperature=None, greedy=False, input_delay=None, **_
 
     @torch.inference_mode()
     def predict(f, side, h, *, ext=None, pending=None, lag=0, ready=None, defer_hist=False, k=None, opp=None,
-                replace_last=False):
+                replace_last=False, opp_prev=None):
         """k: this frame's own input delay (netplay: giuroll's local delay, read every frame; None = the configured
         K). opp: (frame, ext) of the opponent's source - netplay: the confirmed snapshot of frame F - lag; then `lag`
         is that snapshot's age. replace_last: this packet repeats the previous frame number with a corrected state
-        (it replaces the newest history entry; the GRU still steps: the game asks for an input)."""
+        (it replaces the newest history entry; the GRU still steps: the game asks for an input). opp_prev: with `opp`,
+        the confirmed frame before it (its opponent vy gives the vertical extrapolation's gravity term)."""
         lv = lives.get(side)
         if h is None:
             if lv is None or (f.p1_wins == 0 and f.p2_wins == 0 and getattr(f, "current_round", 0) == 0):
@@ -102,7 +103,7 @@ def make_predictor_v13(ck, temperature=None, greedy=False, input_delay=None, **_
         Kf = K if k is None else min(max(int(k), 0), M.K_MAX)
         pend = tuple(pending or ())[-Kf:] if Kf else ()
         if opp is not None:
-            x = lv.features(side, lag, Kf, pend, opp=opp)
+            x = lv.features(side, lag, Kf, pend, opp=opp, opp_prev=opp_prev)
             lag_in = lag
         else:
             x = lv.features(side, lag, Kf, pend)
@@ -140,6 +141,8 @@ def make_predictor_v13(ck, temperature=None, greedy=False, input_delay=None, **_
     predict.v8_mode = True
     predict.expose_opp_cards = True
     predict.hold_lock = False
+    from .policy import checkpoint_air_frame_control
+    predict.air_frame_control = checkpoint_air_frame_control(ck)   # run_agent: env.air_combo_lock each frame
     predict.hold_lock_px = None
     predict.wants_ext = True
     predict.aggression = 1.0

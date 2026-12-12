@@ -103,6 +103,20 @@ def widen_vert(state):
     return out
 
 
+def narrow_vert(state):
+    """Inverse of widen_vert while the vertical columns are still all zero: the rel stem's first layer back to the
+    pre-vertical width, so code from before the columns can load the checkpoint (the league during the roll-out of the
+    code). Returns the state unchanged when any vertical weight is non-zero (it has been trained)."""
+    from .assemble_v13 import REL_DIM, REL_DIM_OLD
+    k = "s_rel.0.lin.weight"
+    w = state.get(k)
+    if w is None or w.shape[1] != _al(REL_DIM) or bool(w[:, REL_DIM_OLD:].any()):
+        return state
+    out = dict(state)
+    out[k] = w[:, :_al(REL_DIM_OLD)].clone()
+    return out
+
+
 def arch_from_cfg(cfg):
     """PolicyV13 keyword arguments of a saved cfg (net.cfg / config['v13']); missing switches = the v13.0 model."""
     cfg = cfg or {}

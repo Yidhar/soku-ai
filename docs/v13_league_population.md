@@ -200,3 +200,68 @@ the ids stay below 128 (0-39, 40-79); keep `--workers-per-vm` <= 48 with standby
   k2_dir_nll <= 1.10 (not a ratio to the anchor). Best selection: head-to-head mirror games vs the character's current
   best (20-game screen, 40 at >= 50 %, promote at >= 55 %), per character for the universal Main; a per-character L4
   finding blocks only with >= 20 rounds of that character; `control/reeval.json` queues re-evaluations (one per pass).
+
+## 8. Evaluation speed-up (user plan, 2026-12-12)
+
+* **Inference.** v13 sides of evaluation games decide through one traced + frozen graph per decision
+  (`soku_ai.eval_fast`: `batched_actor_v13.BatchedStep`, no ar_heads). `HubDecider` batches the decisions of all game
+  threads of a process per net, i.e. all P1s (the candidate) and all P2s (one rival). Uniforms come from a per-game,
+  per-side generator `(seed + index) * 2 + side`, so batching never changes a game. Tests (`tests/test_eval_fast.py`):
+  * on recorded live states, the frozen logits / GRU state equal the eager encode_actor + actor_step + ar_heads
+    (probabilities within 2e-5), at T 1.0 and 0.6;
+  * actions equal the eager logits' under the same uniforms, at any batch size and net mix;
+  * the sampler matches `PPOAdapterV13.act` statistically;
+  * every mode builds identical environments (K / delay processes, decks, ext, difficulty);
+  * fused and hub replay identical games.
+  `eval_worker_jobs(v13_infer="eager" | "fused" | "hub")`; eager stays the default of the function.
+* **Resident evaluators.** `soku_ai.eval_service`: P processes × T game threads, one job per thread at a time.
+  Checkpoints are loaded and traced once per process (LRU by path / size / mtime). `ChunkRunner` claims chunks in
+  priority order and keeps ~1.5 × workers games queued. Used by `scripts/league_evaluator.py --mode resident` (the
+  default) and by the coordinator's own eval workers.
+  * T = 2: one process is GIL-bound at ~1 core.
+  * Measured on the 7950X, 4 BO3 on 4 trees, CPU per frame including the games:
+    * old chunk subprocess (eager) 16.7 ms;
+    * fused 4×1 12.5 ms;
+    * hub 2×2 9.7 ms;
+    * hub 1×4 8.7 ms, but its wall time is 1.6× longer.
+  * On the coordinator VM the python workers are at 85-100 % of a vCPU and the Wine games at 8-40 %, so python
+    dominates there too.
+* **Queue version 2** (`league/evalq2`). Chunks of 4 (originally 8, still the seed grouping) may mix L1 / script / legacy / COM jobs (per-job `script_com`,
+  `difficulty`, `tag`) and carry `infer`. Batch ids start `p<priority>-`, so Mains are claimed first. Stale batches are
+  purged at coordinator start. Old evaluators, which ignore per-job `script_com`, keep polling `evalq`.
+* **Coordinator.** Every evaluation is a generator of requests (Games / Diag / Wait).
+  * On a plain runner the tasks run one after the other, as before.
+  * On the queue, a pass starts every queued milestone at once.
+  * L1 + all L2 form one batch, split back by tag. The L3 diag runs alongside.
+  * Barriers keep the serial semantics:
+    * a Main's L1 is drawn after the previous Main's L1 result is in the pool (Elo rounds in order);
+    * main exploiters wait for every Main's L1 (targets);
+    * league exploiters wait for the main exploiters (freezes);
+    * promotions of the same characters run in order.
+  * Random draws are per task (seed | milestone), so a pipelined pass gives exactly the serial pass's pool, freezes,
+    bests, Elo games and events (`test_pipelined_pass_keeps_the_serial_results`).
+  * `add_entry` ignores a path already in the pool.
+* **Legacy yardsticks.** They are copied to `store/legacy/` and uploaded to `league/legacy/`, so no chunk is
+  `local_only`. They are evaluation only and never enter `pool.json`.
+* **Sequential tests** (`soku_ai.seqtest`, config `seq_design`). Default `exact` is the 20 + 20 rule curtailed: it
+  stops once the old decision can no longer change. P(pass) is identical at every p, with fewer games. Exact DP,
+  confirmed by 50 000-run Monte Carlo, P(pass) / E[games]:
+
+  | p | 0.40 | 0.45 | 0.50 | 0.55 | 0.60 | 0.65 | 0.70 |
+  |---|---|---|---|---|---|---|---|
+  | 20 + 20 | .034 / 24.9 | .119 / 28.2 | .288 / 31.8 | .523 / 35.0 | .751 / 37.4 | .903 / 38.9 | .973 / 39.7 |
+  | exact (default) | .034 / 22.8 | .119 / 26.5 | .288 / 30.2 | .523 / 33.0 | .751 / 34.2 | .903 / 33.9 | .973 / 32.5 |
+  | eps005 (needs OK) | .038 / 20.0 | .123 / 23.7 | .292 / 27.2 | .525 / 29.0 | .749 / 28.5 | .900 / 25.8 | .971 / 22.0 |
+
+  * No table with looks every 4 from 8 and max 40 is ≤ the old P(pass) at p ≤ .50 and ≥ it at p ≥ .60, except
+    curtailment (exact DP local search). By Neyman-Pearson, 20 + 20 is within ~1 point of the best any ≤ 40-game test
+    can do.
+  * eps005 checks from 8 games: −24 % games, each P(pass) within 0.005 of the old rule.
+  * Groups (characters) stop independently. The coordinator publishes at most 8 games beyond the ordered prefix per group, bounded by the next possible decision, and withdraws
+    the rest once its test decided. Games are read in job-index order, never finishing order.
+* **Frequency.**
+  * main_universal plays the head-to-head only for gated characters whose L1 win rate went up (vs the L1 record of
+    the character's best, else the learner's previous evaluation), plus a full sweep every `h2h_full_every` (3)
+    evaluations.
+  * Lunatic COM is a `l2_com_spot_games` (4) game spot check every `l2_com_every` (3) evaluations. `l2_com_every 1`
+    with `l2_com_spot_games 12` restores the old L2.

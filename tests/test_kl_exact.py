@@ -118,3 +118,60 @@ def test_ppo_update_reports_rare_rates():
     out = ppo._policy_terms(heads, [t.clone() for t in heads], acts, old, torch.zeros(8), torch.ones(8, dtype=torch.bool),
                             .2, v8_mode=True, rare=rare)
     assert "rates" in rare and abs(rare["extra"]) < 1e-6 and torch.allclose(out[2], out[1], atol=1e-6)
+
+
+def test_reverse_kl_zero_at_anchor_pushes_up_and_finite():
+    from soku_ai.policy import reverse_kl_terms
+    n = 32
+    prior = _heads(n, 5)
+    intent = torch.tensor([0, 1, 6, 8] * 8)
+    ri, rb = reverse_kl_terms([t.clone() for t in prior], prior, intent)
+    assert torch.allclose(ri, torch.zeros(n), atol=1e-6) and torch.allclose(rb, torch.zeros(n), atol=1e-6)
+    pol = [t.clone() for t in prior]
+    pol[2][:, 1] = -200.0                                  # policy wiped out skill intent 1 (anchor keeps it)
+    pol[1][:, 5] = -200.0                                  # and the spell bit
+    pol = [t.requires_grad_(True) for t in pol]
+    ri, rb = reverse_kl_terms(pol, prior, intent)
+    (ri.sum() + rb.sum()).backward()
+    assert torch.isfinite(ri).all() and torch.isfinite(rb).all()
+    assert all(torch.isfinite(t.grad).all() for t in pol if t.grad is not None)
+    assert (pol[2].grad[:, 1] < 0).all()                   # descent raises the wiped-out intent
+    assert (pol[1].grad[intent == 0, 5] < 0).all() and (pol[1].grad[intent != 0, 5] == 0).all()
+    assert (ri > 0).all()
+    # the forward KL is nearly blind to it (the reason for the reverse term)
+    from soku_ai.policy import _cat_kl_ent, _cat_rkl
+    q = torch.tensor([[0.0, -3.0]])
+    p = torch.tensor([[0.0, -30.0]])
+    assert _cat_kl_ent(p, q)[0] < 0.06 < _cat_rkl(p, q)
+
+
+def test_policy_terms_reverse_kl_reported_and_zero_at_anchor():
+    from soku_ai import ppo
+    from soku_ai.policy import log_prob
+    heads = _heads(8, 9)
+    acts = torch.zeros(8, 4, dtype=torch.long)
+    old = log_prob(heads, acts, v8_mode=True).detach()
+    out = {}
+    r = ppo._policy_terms(heads, [t.clone() for t in heads], acts, old, torch.zeros(8), torch.ones(8, dtype=torch.bool),
+                          .2, v8_mode=True, reverse_kl=0.125, rev_out=out)
+    assert abs(out["intent"]) < 1e-6 and abs(out["btn"]) < 1e-6 and torch.allclose(r[2], r[1], atol=1e-6)
+
+
+def test_reverse_kl_split_intent_and_buttons():
+    """reverse_kl_intent weighs the intent term separately from the buttons (the loss KL kl_w components)."""
+    from soku_ai import ppo
+    from soku_ai.policy import log_prob, reverse_kl_terms
+    heads = _heads(8, 11)
+    prior = _heads(8, 12)
+    acts = torch.zeros(8, 4, dtype=torch.long)
+    old = log_prob(heads, acts, v8_mode=True).detach()
+    act = torch.ones(8, dtype=torch.bool)
+    base = ppo._policy_terms(heads, prior, acts, old, torch.zeros(8), act, .2, v8_mode=True)
+    out = ppo._policy_terms(heads, prior, acts, old, torch.zeros(8), act, .2, v8_mode=True, reverse_kl=0.125,
+                            reverse_kl_intent=0.5)
+    ri, rb = reverse_kl_terms(heads, prior, acts[:, 2])
+    d = out[2] - base[2]
+    assert torch.allclose(d[2], 0.5 * ri.mean(), atol=1e-6) and torch.allclose(d[1], 0.125 * rb.mean(), atol=1e-6)
+    assert d[0] == 0 and d[3] == 0
+    same = ppo._policy_terms(heads, prior, acts, old, torch.zeros(8), act, .2, v8_mode=True, reverse_kl=0.125)
+    assert torch.allclose(same[2][2] - base[2][2], 0.125 * ri.mean(), atol=1e-6)        # unset: as before

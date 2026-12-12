@@ -252,13 +252,15 @@ class FakeRunner:
     def games(self, ckpt, jobs, *, script_com=False, difficulty=3):
         rows, seen = [], Counter()
         s1 = self.s(ckpt)
+        tag = lambda j: (j[4] or {}).get("tag") if len(j) > 4 else None
         for j in jobs:
             rival = j[3]
             s2 = self.s(rival) if rival else -1.0
             p = 1 / (1 + _math.exp(s2 - s1))
-            seen[rival] += 1
-            n = sum(1 for x in jobs if x[3] == rival)
-            win = (seen[rival] - .5) / n < p
+            key = (rival, tag(j))              # wins spread per rival and tag (L1 + L2 share one batch since 12-12)
+            seen[key] += 1
+            i = seen[key]                      # wins spread evenly over the sequence (sequential tests read it in order)
+            win = _math.floor(i * p + .5) > _math.floor((i - 1) * p + .5)
             rows.append(dict(index=j[0], target=str(rival) if rival else None, score=(2, 0) if win else (0, 2),
                              p1_char=j[4].get("p1_char"), avg_hp_diff=1000.0 if win else -1000.0))
         return rows
@@ -453,7 +455,7 @@ def test_role_aware_turtle_rule():
     one = _rows(5, rounds_played=1)
     one[-1].update(self_true_crushes=1, self_crushes_per_round=1.0)
     assert not turtle(one, "main")
-    many = _rows(5, self_true_crushes=3, rounds_played=3, self_crushes_per_round=1.0)
+    many = _rows(5, self_true_crushes=3, rounds_played=3, self_crushes_per_round=1.0, guard_rate=0.22)
     assert turtle(many, "main")
     # the stop decision: a main exploiter stops for passive / KL / spam / hold only
     from soku_ai.telemetry import should_early_stop
@@ -531,12 +533,12 @@ def test_coordinator_pass_is_prioritised_persisted_and_time_boxed(tmp_path, no_l
     order = [it[2] for it in coord.queue()]
     assert order[0] == "main_universal" and order.index("mx_zoning") < order.index("mx_pressure") < order.index("lx_2")
     # every item is persisted at once: a crash in a later item loses nothing before it
-    real = coord.process
-    def boom(name, spec, m, pool):
+    real = coord._process_g
+    def boom(name, spec, m, pool, *a, **kw):            # the evaluation generator of one item (2026-12-12 pipeline)
         if name == "lx_2":
             raise RuntimeError("killed")
-        return real(name, spec, m, pool)
-    monkeypatch.setattr(coord, "process", boom)
+        return (yield from real(name, spec, m, pool, *a, **kw))
+    monkeypatch.setattr(coord, "_process_g", boom)
     with pytest.raises(RuntimeError):
         coord.step()
     saved = st.read_json("coordinator.json")
@@ -566,7 +568,11 @@ def test_exploiter_freeze_check_screens_with_20_games(tmp_path, no_l4):
     learners["main_utsuho"].step(); learners["main_youmu"].step(); coord.step()
     learners["mx_zoning"].step(); learners["mx_pressure"].step()     # weak (-2) / strong (3 + block)
     ev = {e["learner"]: e for e in coord.step() if e["event"] == "exploiter_check"}
-    assert ev["mx_zoning"]["games"] == 20 and ev["mx_pressure"]["games"] == 40
+    # the 20 + 20 rule as a curtailed sequential test (soku_ai.seqtest "exact"): a lost screen stops as soon as 10
+    # wins in 20 are out of reach, a pass as soon as 22 wins are in
+    assert ev["mx_zoning"]["games"] <= 20 and ev["mx_zoning"]["wr"] < .5
+    assert 22 <= ev["mx_pressure"]["games"] <= 40 and ev["mx_pressure"]["wr"] >= .55
+    assert "mx_pressure" in coord.s["frozen"][-1] and not any("mx_zoning" in f for f in coord.s["frozen"])
 
 
 def test_best_by_head_to_head_not_elo(tmp_path, no_l4):
@@ -579,10 +585,10 @@ def test_best_by_head_to_head_not_elo(tmp_path, no_l4):
     lr.step(); coord.step()
     assert coord.s["best"]["18"]["path"].endswith("g0r0_b1.pt") and coord.s["best"]["18"]["h2h_wr"] is None
     lr.step(); ev = [e for e in coord.step() if e["event"] == "main_milestone"][0]
-    assert ev["best_for"] == [] and ev["h2h"]["18"]["n"] == 20            # lost the 20-game screen: no 40
+    assert ev["best_for"] == [] and ev["h2h"]["18"]["n"] <= 20            # lost the 20-game screen: no 40
     assert coord.s["best"]["18"]["path"].endswith("g0r0_b1.pt")
     lr.step(); ev = [e for e in coord.step() if e["event"] == "main_milestone"][0]
-    assert ev["best_for"] == [18] and ev["h2h"]["18"]["n"] == 40 and ev["h2h"]["18"]["wr"] >= .55
+    assert ev["best_for"] == [18] and 22 <= ev["h2h"]["18"]["n"] <= 40 and ev["h2h"]["18"]["wr"] >= .55
     rec = st.read_json("best/18.json")
     assert rec["path"].endswith("g0r0_b3.pt") and rec["replaced"].endswith("g0r0_b1.pt")
 
@@ -629,41 +635,394 @@ def test_l3_gate_is_an_absolute_cap(tmp_path, no_l4):
     assert coord.gates(spec, ev(val_dir_nll=None))[0] == []
 
 
-def test_coordinator_shared_evaluation_queue(tmp_path, monkeypatch):
-    """Runner.games through soku_ai.evalq: chunks published, one played by a 'remote' evaluator, the rest by the
-    coordinator's own subprocesses; rows come back with the local target paths, in chunk order."""
-    from soku_ai import evalq
-    import tests.test_evalq as T
-    g = T.FakeGCS()
-    monkeypatch.setattr(evalq, "GCS", lambda bucket: g)
-    monkeypatch.setattr(evalq, "EVAL_CODE", (
-        "import json,sys; a=json.load(open(sys.argv[1]));"
-        "json.dump([dict(index=j[0], target=j[3], score=[2,0], p1_char=j[4]['p1_char'], w=a['worker_ids'][0],"
-        " seed=a['seed']) for j in a['jobs']], open(sys.argv[2],'w'))"))
-    real_publish = evalq.Queue.publish
+def _fake_gcs():
+    try:
+        from test_evalq import FakeGCS
+    except ImportError:                                  # run from the repository root
+        from tests.test_evalq import FakeGCS
+    return FakeGCS()
 
-    def publish(self, batch, chunks):
-        real_publish(self, batch, chunks)
-        remote = evalq.Queue(g, self.p, "ws", 300)
-        name = remote.open_chunks(batch)[1]
-        ch, gen, lease = remote.claim(name)
-        remote.complete(ch, [dict(index=j[0], target=j[3], score=[0, 2], p1_char=18, w=-1) for j in ch["jobs"]], 1.0)
-    monkeypatch.setattr(evalq.Queue, "publish", publish)
+
+def _serve_all(g, prefix, play):
+    """A remote evaluator: claims every open chunk and completes it with play(job) rows."""
+    from soku_ai import evalq
+    q = evalq.Queue(g, prefix, "ws", 300)
+    for name in q.open_chunks():
+        c = q.claim(name)
+        if c:
+            q.complete(c[0], [play(j) for j in c[0]["jobs"]], 1.0)
+
+
+def test_coordinator_shared_evaluation_queue(tmp_path, monkeypatch):
+    """Queue version 2 (evalq2): Runner.games publishes priority-named chunks that another evaluator plays; rows
+    come back with the local target paths, by index; sequential-test batches open a window of games per group and
+    withdraw the rest once a group's test decided; the legacy yardsticks are uploaded under league/legacy/."""
+    from soku_ai import evalq
+    from soku_ai.seqtest import SeqTest
+    g = _fake_gcs()
+    monkeypatch.setattr(evalq, "GCS", lambda bucket: g)
     store = L.Store(tmp_path / "store")
     (store.root / "control").mkdir(parents=True)
-    (store.root / "control" / "evalq.json").write_text(json.dumps(dict(enabled=True, chunk=3, remote="gs://b/league/evalq")))
+    (store.root / "control" / "evalq.json").write_text(json.dumps(dict(enabled=True, chunk=3, local=False)))
     snap = store.root / "snapshots" / "main_utsuho" / "g0r0_b1.pt"
     snap.parent.mkdir(parents=True)
     snap.write_bytes(b"x")
     r = L.Runner(dict(eval_workers=6, eval_worker_base=40, data_root=str(tmp_path), below_normal=False), tmp_path / "w")
     r.store_root = str(store.root)
-    jobs = [[i, "neural", 18, str(snap), {"p1_char": 18}] for i in range(8)]
+    assert r.is_async()
+    prefix = "league/" + evalq.PREFIX_V2
+    seen_chunks = []
+    real_tick = L.Runner.tick
+
+    def tick(self, batches):
+        for name in evalq.Queue(g, prefix, "x").open_chunks():
+            ch = g.get_json(name)[0]
+            seen_chunks.append((name, ch))
+        _serve_all(g, prefix, lambda j: dict(index=j[0], target=j[3], score=[2, 0] if j[0] % 2 else [0, 2],
+                                             p1_char=j[4]["p1_char"], tag=j[4].get("tag")))
+        return real_tick(self, batches)
+    monkeypatch.setattr(L.Runner, "tick", tick)
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
+    jobs = [[i, "neural", 18, str(snap), {"p1_char": 18, "tag": "l1"}] for i in range(8)]
     rows = r.games(store.root / "snapshots" / "main_utsuho" / "g0r0_b2.pt", jobs)
-    assert [x["index"] for x in rows] == list(range(8))
+    assert [x["index"] for x in rows] == list(range(8)) and {x["tag"] for x in rows} == {"l1"}
     assert all(x["target"] == str(snap) for x in rows)                       # decoded back to the local path
-    assert [x["score"] for x in rows[3:6]] == [[0, 2]] * 3 and {x["w"] for x in rows[3:6]} == {-1}
-    assert {x["w"] for x in rows[:3] + rows[6:]} <= {40, 43}                 # coordinator slots of 3 workers
-    assert not [k for k in g.o if "/jobs/" in k]                             # batch dropped
+    names = {n for n, _ in seen_chunks}
+    assert len(names) == 3 and all(n.split("/jobs/")[1].startswith("p0-") for n in names)
+    assert all(ch["v"] == 2 and not ch["local_only"] and ch["jobs"][0][3] == "league:snapshots/main_utsuho/g0r0_b1.pt"
+               for _, ch in seen_chunks)
+    assert not [k for k in g.o if "/jobs/" in k or "/results/" in k]          # batch dropped
+    # sequential test: char 5 loses every game (stops at 12), char 18 wins every game (stops at 24 = 22 wins)
+    test = SeqTest.from_rule()
+    jobs = []
+    for c in (5, 18):
+        for k in range(40):
+            jobs.append([len(jobs), "neural", c, str(snap), {"p1_char": c}])
+    monkeypatch.setattr(L.Runner, "tick", lambda self, batches: (
+        _serve_all(g, prefix, lambda j: dict(index=j[0], target=j[3], score=[2, 0] if j[4]["p1_char"] == 18 else [0, 2],
+                                            p1_char=j[4]["p1_char"])), real_tick(self, batches)))
+    published = []
+    real_pub = evalq.Queue.publish_chunk
+    monkeypatch.setattr(evalq.Queue, "publish_chunk", lambda self, b, i, ch: (published.append(i), real_pub(self, b, i, ch)))
+    b = r.submit(store.root / "snapshots" / "main_utsuho" / "g0r0_b2.pt", jobs, prio=1, seq=(lambda j: j[4]["p1_char"], test))
+    assert b.batch.startswith("p1-") and b.window == 16
+    while not b.ready():
+        r.tick([b])
+    res = b.result()
+    assert res[5]["decision"] == "reject" and res[5]["n"] == 12 and len(res[5]["rows"]) == 12
+    assert res[18]["decision"] == "accept" and res[18]["n"] == 24
+    assert [x["index"] for x in res[18]["rows"]] == list(range(40, 64))
+    assert len(published) < len(b.chunks)                                    # the rest was never published
+    b.drop()
+    # legacy yardsticks: copied into the store under legacy/ and uploaded to the league bucket
+    leg = tmp_path / "p10f_utsuho_18.pt"
+    leg.write_bytes(b"legacy")
+    st = L.Store(tmp_path / "store")
+    rel = "legacy/p10f_utsuho_18.pt"
+    st.put_file(leg, rel)
+    assert r.publish_file(rel) and g.o["league/" + rel][0] == b"legacy"
+    assert not r.publish_file(rel)                                            # same size there: not again
     # disabled: the plain local call
     (store.root / "control" / "evalq.json").write_text(json.dumps(dict(enabled=False)))
-    assert r.evalq_settings() is None
+    assert r.evalq_settings() is None and not r.is_async()
+
+
+# ------------------------------------------------------------------- evaluation speed-up (2026-12-12)
+class AsyncFakeRunner(FakeRunner):
+    """FakeRunner behind the asynchronous queue interface: each request is answered after 1-4 ticks (random), so
+    the coordinator's tasks finish in a scrambled order; records the requests and the in-flight overlap."""
+
+    def __init__(self, strength, fail=None, seed=0):
+        super().__init__(strength, fail)
+        self.r = random.Random(seed)
+        self.requests, self.inflight, self.max_inflight = [], set(), 0
+
+    def is_async(self):
+        return True
+
+    def submit(self, ckpt, jobs, *, script_com=False, difficulty=3, prio=0, seq=None, item=None):
+        from types import SimpleNamespace
+        rows = self.games(ckpt, jobs, script_com=script_com, difficulty=difficulty)
+        req = SimpleNamespace(seq=seq, jobs=jobs)
+        out = L.seq_result(req, rows) if seq else rows
+        b = SimpleNamespace(left=self.r.randint(1, 4), prio=prio, out=out)
+        b.ready = lambda: b.left <= 0
+        b.result = lambda: b.out
+        b.drop = lambda: self.inflight.discard(id(b))
+        self.requests.append((prio, len(jobs), [j[4].get("tag") for j in jobs]))
+        self.inflight.add(id(b))
+        self.max_inflight = max(self.max_inflight, len(self.inflight))
+        return b
+
+    def tick(self, batches):
+        for b in batches:
+            b.left -= 1
+
+
+def _outcome(st, coord):
+    pool = st.read_json("pool.json")
+    ev = st.read_json("eval/events.json") or []
+    return dict(pool=sorted((e["kind"], e["path"]) for e in pool["entries"]),
+                best={k: v["path"] for k, v in coord.s["best"].items()}, frozen=sorted(coord.s["frozen"]),
+                generation=coord.s["generation"], elo_rounds=coord.s["elo_rounds"],
+                events=sorted((e["event"], e.get("learner", ""), e.get("milestone", "")) for e in ev),
+                elo=sorted((g[0], g[1], g[2], g[4]) for g in st.read_json("eval/elo_games.json")))
+
+
+def test_pipelined_pass_keeps_the_serial_results(tmp_path, no_l4):
+    """Every milestone of a pass in flight at once (shared queue) gives the same pool, freezes, bests, Elo games /
+    rounds and events as the serial pass; requests overlap; Mains go first."""
+    outs = []
+    for kind in ("sync", "async"):
+        runner = FakeRunner(_strength) if kind == "sync" else AsyncFakeRunner(_strength, seed=3)
+        (tmp_path / kind).mkdir()
+        st, cfg, learners, coord = _pop(tmp_path / kind, runner)
+        coord.poll_s = 0
+        for tick in range(4):
+            for name, lr in learners.items():
+                lr.step()
+            coord.step()
+        outs.append(_outcome(st, coord))
+        if kind == "async":
+            assert runner.max_inflight >= 4
+    assert outs[0] == outs[1]
+
+
+def test_l1_and_l2_are_one_batch_with_the_diag_alongside(tmp_path, no_l4, monkeypatch):
+    runner = AsyncFakeRunner(_strength)
+    diag_calls = []
+    runner.diag = lambda ck: diag_calls.append(str(ck)) or {"new": {}}
+    st, cfg, learners, coord = _pop(tmp_path, runner, diag_blocks="valblk", l2_legacy_games=4,
+                                    legacy_pool=[str(tmp_path / "leg" / "p10f_utsuho_18.pt")])
+    (tmp_path / "leg").mkdir()
+    torch.save({"config": {}}, tmp_path / "leg" / "p10f_utsuho_18.pt")
+    coord.poll_s = 0
+    lr = learners["main_utsuho"]
+    for b in range(4):
+        lr.step()
+        coord.step()
+        main_reqs = [r for r in runner.requests if "l1" in r[2]]
+        assert len(main_reqs) == b + 1                     # L1 + L2 in ONE request per milestone
+        tags = Counter(main_reqs[-1][2])
+        assert tags["l1"] == 24 and tags["script_k0"] == tags["script_k2"] == 2 and tags["legacy_k0"] == 2
+        assert tags["com"] == (4 if b % 3 == 0 else 0)     # COM: a 4-game spot check every 3rd evaluation
+        ev = st.read_json(f"eval/main_utsuho/g0r0_b{b + 1}.json")
+        assert ev["l2"]["script_k0"]["n"] == 2 and ev["l2"]["legacy_k2"]["n"] == 2
+        assert (ev["l2"]["com"] is None) == (b % 3 != 0)
+    assert len(diag_calls) == 4
+    # the legacy yardstick is a store file now (fetchable by every evaluator), never a training pool entry
+    assert st.path("legacy/p10f_utsuho_18.pt").is_file()
+    assert not any("legacy" in e["path"] for e in st.read_json("pool.json")["entries"])
+
+
+def test_universal_h2h_on_signal_with_a_periodic_sweep(tmp_path, no_l4):
+    # main_universal gets stronger every block: every character's L1 rate climbs, but the H2H runs only for the
+    # characters whose L1 rate went up, and for all of them every 3rd evaluation
+    runner = FakeRunner(_strength)
+    st, cfg, learners, coord = _pop(tmp_path, runner, l1_games=72)
+    lr = learners["main_universal"]
+    modes = []
+    for b in range(4):
+        lr.step()
+        ev = [e for e in coord.step() if e["event"] == "main_milestone"][0]
+        modes.append((ev["h2h_mode"], len(ev["h2h"])))
+    assert [m for m, _ in modes] == ["sweep", "signal", "signal", "sweep"]
+    assert modes[0][1] == 0                                # the first milestone: every character's first best
+    assert modes[3][1] >= modes[1][1] and modes[3][1] >= modes[2][1]
+    # the sweep follows the block number (b1, b4, ...), so a pass re-run after a restart asks for the same games
+
+
+def test_queue_v2_never_shares_the_first_versions_prefix(tmp_path, monkeypatch):
+    from soku_ai import evalq
+    g = _fake_gcs()
+    monkeypatch.setattr(evalq, "GCS", lambda bucket: g)
+    store = L.Store(tmp_path / "store")
+    (store.root / "control").mkdir(parents=True)
+    (store.root / "control" / "evalq.json").write_text(json.dumps(dict(
+        enabled=True, chunk=4, local=False, remote="gs://soku-league-v13-as2/league/evalq")))   # written for v1
+    r = L.Runner(dict(eval_workers=0, eval_worker_base=40, data_root=str(tmp_path), below_normal=False), tmp_path / "w")
+    r.store_root = str(store.root)
+    qs, q, _ = r.queue_client()
+    assert q.p == "league/evalq2"
+
+
+def test_league_exploiter_crush_clause_needs_guard():
+    from soku_ai.telemetry import check_rollout_alarms as alarms
+    turtle = lambda rows, role: "TURTLE_COLLAPSE" in alarms(rows, role=role)["alarms"]
+    crushed_low_guard = _rows(5, self_true_crushes=8, rounds_played=3, guard_rate=0.12)
+    crushed_guarding = _rows(5, self_true_crushes=8, rounds_played=3, guard_rate=0.22)
+    assert not turtle(crushed_low_guard, "league_exploiter") and turtle(crushed_guarding, "league_exploiter")
+    assert not turtle(crushed_low_guard, "main") and turtle(crushed_guarding, "main")   # Mains: same rule (Gen 1)
+
+
+def _game(g_eps, h_eps, frames=6000, guard=0.08, rounds=2, crushes=0):
+    d = g_eps + h_eps
+    return dict(frames=frames, rounds_played=rounds, self_guard_eps=g_eps, self_clean_hit_eps=h_eps,
+                defensive_interactions=d, block_vs_hit_ratio=(g_eps / d) if d >= 5 else None, guard_rate=guard,
+                passive_rate=0.1, self_true_crushes=crushes, self_crushes_per_round=crushes / rounds, entropy=3.0,
+                top3=0.3, score=[2, 0], p1_char=18)
+
+
+def test_l4_aggregates_counts_over_chunked_rows_and_ignores_missing_metrics():
+    """main_utsuho b15 (2026-12-12): its first game had < 5 defensive interactions (block_vs_hit_ratio None), the old
+    aggregation took the keys from that row only, lost the ratio and reported GUARD_COLLAPSE with n = 1968."""
+    rnd = random.Random(3)
+    rows = [_game(1, 2)] + [_game(rnd.randint(10, 30), rnd.randint(10, 30), frames=rnd.randint(4000, 9000))
+                            for _ in range(60)]
+    assert L.l4_findings(rows) == []
+    comb = L.l4_combine(rows)
+    g, d = sum(r["self_guard_eps"] for r in rows), sum(r["defensive_interactions"] for r in rows)
+    assert comb["defensive_interactions"] == d and abs(comb["block_vs_hit_ratio"] - g / d) < 1e-12
+    fr = sum(r["frames"] for r in rows)
+    assert abs(comb["guard_rate"] - sum(r["guard_rate"] * r["frames"] for r in rows) / fr) < 1e-12
+    # any chunking / order of the same games gives the same report
+    for _ in range(5):
+        shuffled = rows[:]
+        rnd.shuffle(shuffled)
+        chunks = [shuffled[i:i + 8] for i in range(0, len(shuffled), 8)]
+        other = L.l4_combine([r for c in chunks for r in c])
+        assert all(abs(other[k] - comb[k]) < 1e-9 for k in comb if comb[k] is not None)
+    # a real guard collapse is still found
+    bad = [_game(1, 40) for _ in range(20)]
+    assert [f[0] for f in L.l4_findings(bad)] == ["GUARD_COLLAPSE"]
+    # a metric the rows do not carry is unknown, not a collapse (guard_rate would default to 0 = "collapse")
+    logs = []
+    nog = [{k: v for k, v in r.items() if k not in ("guard_rate", "block_vs_hit_ratio")} for r in rows]
+    assert L.l4_findings(nog, log=logs.append) == []
+    assert logs and "l4_unknown_metric" in logs[0] and "guard_rate" in logs[0]
+
+
+# ------------------------------------------------------------- non-destructive coordinator restarts (2026-12-12)
+class _Killed(BaseException):
+    pass
+
+
+def _queue_world(tmp_path, monkeypatch):
+    """A shared in-memory bucket, a fake evaluator that plays a few chunks per coordinator tick (deterministic
+    per-job outcomes from the FakeRunner strengths, whatever the batch / chunking), plays counted per (batch, chunk)."""
+    import hashlib
+    from soku_ai import evalq
+    g = _fake_gcs()
+    monkeypatch.setattr(evalq, "GCS", lambda bucket: g)
+    fake = FakeRunner(_strength)
+    world = dict(g=g, played=[], ticks=0, kill_at=None, drain_at=None, store=None)
+
+    def outcome(ckpt, j):
+        dec = lambda x: x[len("league:"):] if isinstance(x, str) and x.startswith("league:") else x
+        s1, s2 = fake.s(dec(ckpt)), (fake.s(dec(j[3])) if j[3] else -1.0)
+        p = 1 / (1 + _math.exp(s2 - s1))
+        u = int(hashlib.sha1(json.dumps([ckpt, j[0], j[3], j[4].get("p1_char")]).encode()).hexdigest()[:8], 16) / 2 ** 32
+        return dict(index=j[0], target=j[3], score=[2, 0] if u < p else [0, 2], p1_char=j[4].get("p1_char"),
+                    tag=j[4].get("tag"), avg_hp_diff=0.0)
+
+    class QRunner(L.Runner):
+        poll_every = 0.0
+
+        def train(self, args, log):
+            return fake.train(args, log)
+
+        def diag(self, ckpt):
+            return None
+
+        def tick(self, batches):
+            world["ticks"] += 1
+            if world["kill_at"] is not None and world["ticks"] >= world["kill_at"]:
+                world["kill_at"] = None
+                raise _Killed()
+            if world["drain_at"] is not None and world["ticks"] >= world["drain_at"]:
+                world["drain_at"] = None
+                world["store"].write_json("control/coord.json", dict(drain=True))
+            q = evalq.Queue(g, "league/evalq2", "ws", 300)
+            for name in q.open_chunks()[:3]:                 # a few chunks per tick: work stays in flight
+                c = q.claim(name)
+                if c:
+                    world["played"].append((c[0]["batch"], c[0]["chunk"]))
+                    world.setdefault("content", []).append(json.dumps([c[0]["ckpt"], c[0]["jobs"]]))
+                    q.complete(c[0], [outcome(c[0]["ckpt"], j) for j in c[0]["jobs"]], 1.0)
+            return super().tick(batches)
+
+    def runner():
+        return QRunner(dict(eval_workers=0, eval_worker_base=40, data_root=str(tmp_path), below_normal=False),
+                       tmp_path / "w")
+    monkeypatch.setattr(L.time, "sleep", lambda s: None)
+    return world, runner
+
+
+def _queue_league(tmp_path, monkeypatch, kill=None, drain=None):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    world, runner = _queue_world(tmp_path, monkeypatch)
+    st, cfg, learners, coord = _pop(tmp_path, runner())
+    world["store"] = st
+    st.write_json("control/evalq.json", dict(enabled=True, chunk=4, local=False, window=8))
+    coord.poll_s = 0
+    for tick in range(3):
+        for lr in learners.values():
+            lr.step()
+        if tick == 1 and (kill or drain):
+            world["ticks"] = 0
+            world["kill_at"], world["drain_at"] = kill, drain
+            exc = _Killed if kill else L.Drained
+            with pytest.raises(exc):
+                coord.step()
+            assert st.read_json("coordinator.json")["batches"]                  # in-flight batches recorded
+            assert [k for k in world["g"].o if "/jobs/" in k]                   # ... and still queued
+            st.write_json("control/coord.json", dict(drain=False))
+            coord = L.Coordinator(st, tmp_path / "work", runner(), log=lambda s: None)   # a fresh process
+            coord.poll_s = 0
+        coord.step()
+    assert not coord.s["batches"] and not [k for k in world["g"].o if "/jobs/" in k]
+    return _outcome(st, coord), world
+
+
+def test_coordinator_restart_adopts_in_flight_batches(tmp_path, monkeypatch, no_l4):
+    """Killed (or drained) mid-pass at several points and restarted as a fresh process: the same final pool, bests,
+    freezes, Elo games / rounds and events as an uninterrupted run; no chunk and no game content played twice."""
+    ref, w0 = _queue_league(tmp_path / "ref", monkeypatch)
+    for kw in (dict(kill=3), dict(kill=6), dict(kill=15), dict(drain=4), dict(drain=12)):
+        tag = "_".join(f"{k}{v}" for k, v in kw.items())
+        out, w1 = _queue_league(tmp_path / tag, monkeypatch, **kw)
+        assert out == ref, tag
+        assert len(w1["played"]) == len(set(w1["played"])), tag                 # no chunk played twice
+        assert len(w1["content"]) == len(set(w1["content"])), tag               # nor re-published under a new batch
+        assert len(w1["played"]) <= len(w0["played"]) + 4, tag                  # at most a window's stragglers more
+
+
+def test_league_exploiter_warmup_leaves_out_older_main_generations(tmp_path, no_l4):
+    runner = FakeRunner(_strength)
+    st, cfg, learners, coord = _pop(tmp_path, runner, lx_warmup_blocks=4)
+    rels = {"anchor": cfg["anchor_rel"], "u0": "snapshots/main_utsuho/g0r0_b5.pt",
+            "y0": "snapshots/main_youmu/g0r0_b17.pt", "u1": "snapshots/main_utsuho/g1r0_b4.pt",
+            "y1": "snapshots/main_youmu/g1r0_b1.pt", "f0": "frozen/gen0_main_youmu_g0r0_b17.pt",
+            "mx": "frozen/mx_zoning_g0r0_b2.pt", "lx": "frozen/lx_1_g1r0_b3.pt"}
+    for rel in rels.values():
+        if not st.path(rel).is_file():
+            st.path(rel).parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"config": {}}, st.path(rel))
+    pool = {"entries": [
+        dict(name="anchor", path=rels["anchor"], kind="anchor"),
+        dict(name="u0", path=rels["u0"], kind="main", owner="main_utsuho"),
+        dict(name="y0", path=rels["y0"], kind="main", owner="main_youmu"),
+        dict(name="u1", path=rels["u1"], kind="main", owner="main_utsuho"),
+        dict(name="y1", path=rels["y1"], kind="main", owner="main_youmu"),
+        dict(name="f0", path=rels["f0"], kind="frozen_exploiter", owner="gen0_main_youmu"),
+        dict(name="mx", path=rels["mx"], kind="frozen_exploiter", owner="mx_zoning"),
+        dict(name="lx", path=rels["lx"], kind="frozen_exploiter", owner="lx_1"),
+        dict(name="late", path="snapshots/main_youmu/g1r0_b9.pt", kind="main", owner="main_youmu")]}  # not synced yet
+    names = lambda es: sorted(e["name"] for e in es)
+    every = ["f0", "lx", "mx", "u0", "u1", "y0", "y1"]
+    lx, main = learners["lx_1"], learners["main_utsuho"]
+    for block in range(4):          # the first 4 blocks of a run: Gen 1 Mains, exploiters only
+        lx.s["block"] = block
+        assert names(lx.pool_for_me(pool)) == ["lx", "mx", "u1", "y1"]
+    lx.s["block"] = 4               # from the 5th block on: everything
+    assert names(lx.pool_for_me(pool)) == every
+    main.s["block"] = 0             # Mains are never warmed up
+    assert names(main.pool_for_me(pool)) == every
+    # off by default (config without the key), and a pool of one Main generation is left as it is
+    lx.cfg.pop("lx_warmup_blocks")
+    lx.s["block"] = 0
+    assert names(lx.pool_for_me(pool)) == every
+    lx.cfg["lx_warmup_blocks"] = 4
+    one_gen = {"entries": [e for e in pool["entries"] if e["name"] not in ("u1", "y1")]}
+    assert names(lx.pool_for_me(one_gen)) == every[:4] + ["y0"]
+    assert L.main_generation(dict(kind="main", path="snapshots/x/odd.pt")) is None

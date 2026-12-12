@@ -65,6 +65,13 @@ def checkpoint_delay_process(ck):
     return v if v in ("walk", "net", "mix") else None
 
 
+def checkpoint_air_frame_control(ck):
+    """True for v13 checkpoints trained with air-combo frame control (env.air_combo_lock; config v13
+    air_frame_control): evaluation and live must decide every frame in air combos for them too."""
+    cfg = ck.get("config") or {}
+    return cfg.get("feature_version") == 13 and bool((cfg.get("v13") or {}).get("air_frame_control"))
+
+
 def checkpoint_delay8(ck):
     """True for v13 checkpoints trained with the delay-8 processes (K 0..8 per frame, explicit lag input)."""
     cfg = ck.get("config") or {}
@@ -687,6 +694,36 @@ def _bin_kl_logspace(lp, lnp, lq, lnq):
     return lp.exp() * (lp - lq) + lnp.exp() * (lnp - lnq)
 
 
+def _cat_rkl(p_logits, q_logits):
+    """Reverse KL(q || p) of categorical logits: sum q (log q - log p). Finite for any finite logits (log_softmax),
+    gradient d/dz_p = p - q: strongest exactly where p << q (no clamp needed, a floor would zero that gradient)."""
+    lp = F.log_softmax(p_logits, -1)
+    lq = F.log_softmax(q_logits, -1)
+    return (lq.exp() * (lq - lp)).sum(-1)
+
+
+def _bern_rkl(p_logits, q_logits):
+    """Reverse KL(q || p) of independent Bernoullis (summed over the last dim), from log-sigmoids."""
+    q, qm = torch.sigmoid(q_logits), torch.sigmoid(-q_logits)
+    return (q * (F.logsigmoid(q_logits) - F.logsigmoid(p_logits))
+            + qm * (F.logsigmoid(-q_logits) - F.logsigmoid(-p_logits))).sum(-1)
+
+
+def reverse_kl_terms(heads, prior, intent):
+    """KL(anchor || policy) of the intent head (valid intents) and of the buttons, masked like policy_stats' forward
+    terms (bits on direct frames, the B/C trigger pair on skill frames). heads / prior: v8+ 4-tuples of the active
+    frames. -> (intent [N], buttons [N])."""
+    d, b, i, _ = heads
+    pd, pb, pi, _ = prior
+    valid, _, skills = _intent_tables(i.shape[-1])
+    idx = torch.tensor(valid, device=i.device, dtype=torch.long)
+    r_int = _cat_rkl(i.index_select(-1, idx).float(), pi.index_select(-1, idx).float())
+    m0 = intent == 0
+    m_sk = _skill_mask(intent, skills)
+    r_btn = _keep(m0, _bern_rkl(b.float(), pb.float())) + _keep(m_sk, _cat_rkl(b[..., 1:3].float(), pb[..., 1:3].float()))
+    return r_int, r_btn
+
+
 def _marginal_logs(logits, cls):
     """log P(class in cls), log P(class not in cls) of a categorical over the last dim."""
     lsm = F.log_softmax(logits, -1)
@@ -697,9 +734,10 @@ def _marginal_logs(logits, cls):
 
 
 def rare_action_terms(heads, prior, intent, *, card_bits_scale=1.0, skill_scale=0.0, up_scale=0.0):
-    """Extra anchor KL protecting rare actions from collapse (user directive 2026-12-12; KL, not a reward):
-    (card_bits_scale - 1) x the Bernoulli KL of button bits 4 / 5 on direct frames (intent 0), skill_scale x the binary
-    KL of P(intent in skill intents) and up_scale x the binary KL of P(direction in UP_DIRS) on direct frames.
+    """Extra anchor KL protecting rare actions from collapse (user directive 2026-12-12; KL, not a reward), all in the
+    reverse direction KL(anchor || policy): (card_bits_scale - 1) x that of button bits 4 / 5 on direct frames
+    (intent 0), skill_scale x the binary one of P(intent in skill intents) and up_scale x the binary one of
+    P(direction in UP_DIRS) on direct frames.
     heads / prior: v8+ 4-tuples (dir, btn, intent, hold) of the active frames. -> (extra KL per frame [N], rates dict
     of policy / anchor probabilities for telemetry)."""
     d, b, i, _ = heads
@@ -709,7 +747,9 @@ def rare_action_terms(heads, prior, intent, *, card_bits_scale=1.0, skill_scale=
     sk = [valid.index(s) for s in skills if s in valid]
     m0 = intent == 0
     extra = torch.zeros(d.shape[0], dtype=torch.float32, device=d.device)
-    kl_card, _ = _bern_kl_ent(b[..., list(CARD_BITS)].float(), pb[..., list(CARD_BITS)].float())
+    # reverse direction KL(anchor || policy) (2026-12-12): the forward KL(pi || anchor) is ~ q, i.e. nearly free, as
+    # pi -> 0 on a class the anchor uses; the reverse grows like q log(q / pi)
+    kl_card = _bern_rkl(b[..., list(CARD_BITS)].float(), pb[..., list(CARD_BITS)].float())
     if card_bits_scale != 1.0:
         extra = extra + (card_bits_scale - 1.0) * _keep(m0, kl_card)
     ls, lns = _marginal_logs(i.index_select(-1, idx).float(), sk)
@@ -717,9 +757,9 @@ def rare_action_terms(heads, prior, intent, *, card_bits_scale=1.0, skill_scale=
     lu, lnu = _marginal_logs(d.float(), UP_DIRS)
     qu, qnu = _marginal_logs(pd.float(), UP_DIRS)
     if skill_scale:
-        extra = extra + skill_scale * _bin_kl_logspace(ls, lns, qs, qns)
+        extra = extra + skill_scale * _bin_kl_logspace(qs, qns, ls, lns)          # KL(anchor || policy)
     if up_scale:
-        extra = extra + up_scale * _keep(m0, _bin_kl_logspace(lu, lnu, qu, qnu))
+        extra = extra + up_scale * _keep(m0, _bin_kl_logspace(qu, qnu, lu, lnu))
     with torch.no_grad():
         n0 = m0.float().sum().clamp_min(1.0)
         pb_pi, pb_q = torch.sigmoid(b.float()), torch.sigmoid(pb.float())

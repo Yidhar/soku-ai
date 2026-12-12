@@ -222,7 +222,7 @@ def _as_fp32(x):
 
 
 def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=False, threat=None, kl_threat_scale=1.0,
-                  rare=None):
+                  rare=None, reverse_kl=0.0, rev_out=None, reverse_kl_intent=None):
     """rare: dict(card_bits_scale, skill_scale, up_scale) -> policy.rare_action_terms added to the button / intent
     KL that enters the loss (kl_w; the reported kl_m stays the plain KL); its rates are written back into the dict."""
     # Index BEFORE reductions. No surrogate, entropy or KL for forced macro/hold ticks.
@@ -249,6 +249,15 @@ def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=
         kl_w = (kl * tw).mean(0)
     else:
         kl_w = kl_m
+    rk_int = reverse_kl if reverse_kl_intent is None else reverse_kl_intent
+    if (reverse_kl or rk_int) and len(heads) == 4:
+        # light Jeffreys (2026-12-12): + reverse_kl x KL(anchor || policy) on intent and buttons, in the loss only
+        from .policy import reverse_kl_terms
+        r_int, r_btn = reverse_kl_terms(policy, prior, act_a[..., 2])
+        z = r_int.new_zeros(())
+        kl_w = kl_w + torch.stack((z, reverse_kl * r_btn.mean(), rk_int * r_int.mean(), z))
+        if rev_out is not None:
+            rev_out.update(intent=float(r_int.detach().mean()), btn=float(r_btn.detach().mean()))
     if rare is not None and len(heads) == 4:
         from .policy import rare_action_terms
         extra, rates = rare_action_terms(policy, prior, act_a[..., 2], card_bits_scale=rare.get("card_bits_scale", 1.0),
@@ -303,6 +312,8 @@ def update(
     kl_dir_scale=1.,
     kl_threat_scale=1.,
     rare_kl=None,
+    reverse_kl=0.,
+    reverse_kl_intent=None,
     entropy_btn_scale=1.,
     critic_only=False,
     infer_elo=None,
@@ -403,6 +414,7 @@ def update(
     # policy's mass there; the intent the policy sampled on such frames; the anchor's smallest log-prob
     kl_inf = dict(frames=0, cls=torch.zeros(9), mass=torch.zeros(9), sampled=torch.zeros(9), q_logp_min=0.0)
     rare_sum, rare_n = {}, 0        # policy / anchor rare-action rates (rare_kl), frame-weighted over minibatches
+    rev_sum = [0.0, 0.0, 0]         # reverse KL(anchor || policy) of intent / buttons
     direct_total = 0.0  # active frames on the direct (intent==0) path, for un-diluted dir/hold stats
     hold_total = 0.0    # of those, frames whose hold was a choice (v12: not under the hold lock)
     has_hold = net.has_hold
@@ -487,7 +499,13 @@ def update(
                     threat=threat_flat[flat] if threat_flat is not None else None,
                     kl_threat_scale=kl_threat_scale,
                     rare=(rare_mb := dict(rare_kl)) if (rare_kl and train_policy and (is_v8 or is_v12)) else None,
+                    reverse_kl=reverse_kl if train_policy else 0.0, rev_out=(rev_mb := {}),
+                    reverse_kl_intent=(reverse_kl_intent if train_policy else 0.0) if reverse_kl_intent is not None else None,
                 )
+                if rev_mb:
+                    rev_sum[0] += rev_mb["intent"] * count
+                    rev_sum[1] += rev_mb["btn"] * count
+                    rev_sum[2] += count
                 if rare_kl and train_policy and (is_v8 or is_v12) and "rates" in rare_mb:
                     r_, w_ = rare_mb["rates"], rare_mb["rates"]["n"]
                     for k_, v_ in r_.items():
@@ -576,6 +594,7 @@ def update(
         **{f"rare_{k}": v / max(1e-9, rare_sum["w_" + k]) for k, v in rare_sum.items()
            if not k.startswith("w_") and k != "extra"},
         **({"rare_kl_extra": rare_sum["extra"] / rare_n} if rare_n else {}),
+        **({"rev_kl_intent": rev_sum[0] / rev_sum[2], "rev_kl_btn": rev_sum[1] / rev_sum[2]} if rev_sum[2] else {}),
         kl_inf_frames=kl_inf["frames"],
         kl_inf_intent_cls=[int(x) for x in kl_inf["cls"]],
         kl_inf_intent_mass=[round(float(x), 4) for x in kl_inf["mass"]],

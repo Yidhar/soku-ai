@@ -21,6 +21,46 @@ def _lock_holders(path):
         return []
 
 
+def _start_ticks(pid):
+    """Process start time (clock ticks since boot, /proc/<pid>/stat field 22) or None."""
+    try:
+        return int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _ancestors():
+    out, pid = set(), os.getpid()
+    while pid > 1:
+        out.add(pid)
+        try:
+            pid = int(open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def reap_orphan_holders(path, log=print):
+    """Kill the holders of `path`'s lock that are leftovers of an earlier run: started before this process and not
+    one of its ancestors. /proc/locks lists pids of this pid namespace only, i.e. of this container, so another
+    learner's processes are never seen. -> killed pids."""
+    me = _start_ticks(os.getpid())
+    anc = _ancestors()
+    killed = []
+    for pid in _lock_holders(path):
+        st = _start_ticks(pid)
+        if pid in anc or st is None or me is None or st >= me:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except ProcessLookupError:
+            pass
+    if killed:
+        log(f"worker_lock: killed leftover holder(s) {killed} of {path}")
+    return killed
+
+
 @contextmanager
 def worker_lock(root, wait=None):
     """One managed environment per game tree, as on Windows. A tree still held by the previous block's game (its
@@ -32,12 +72,16 @@ def worker_lock(root, wait=None):
         raise ValueError("linked worker lock")
     wait = float(os.environ.get("SOKU_WORKER_LOCK_WAIT", 90)) if wait is None else wait
     deadline = time.monotonic() + wait
+    reap_after = time.monotonic() + min(20.0, wait / 2)       # a normal predecessor exits well within this
     with path.open("a+b") as f:
         while True:
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as exc:
+                if time.monotonic() >= reap_after:
+                    reap_orphan_holders(path)                 # leftovers of a killed earlier run (same container)
+                    reap_after = float("inf")
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"worker already in use: {root} (held by pid {_lock_holders(path)})") from exc
                 time.sleep(1.0)
