@@ -152,3 +152,41 @@ def test_v4_recipe_from_the_v3_anchor_lr_mult_and_vertical_slice(tmp_path):
     import json
     rows = [json.loads(l) for l in open(tmp_path / "a" / "metrics.jsonl") if '"val"' in l]
     assert rows and any(k.startswith("vslice_") for k in rows[-1]["val"])
+
+
+def test_air_oversample_weights_cpu_equal_gpu_and_vert_lr_mult(tmp_path):
+    _bs()
+    import numpy as np
+    from soku_ai import bc_v13 as BC
+    from soku_ai import gpu_pipe_v13 as G
+    from soku_ai.blocks_v13 import BlockSet, find_blocks
+    bs = BlockSet(find_blocks(BLOCKS))
+    idx = BC.Index(bs, 16, val_frac=0.0, seed=13, weather_w=None, bullet_w=None, air_w=4.0)
+    assert idx.air_w == 4.0
+    any_hit = False
+    for ri in idx.train[:12]:
+        w = idx._start_weights(ri)
+        any_hit |= bool((w > 1).any())
+    assert any_hit
+    pipe = G.GpuData.__new__(G.GpuData)
+    pipe.idx, pipe.bs, pipe.seed = idx, bs, 13
+    pipe._rows_of = {}
+    for ri in idx.train:
+        pipe._rows_of.setdefault(idx.rows[ri][0], []).append(ri)
+    got = G.GpuData.block_weights(pipe, 0)
+    for ri in idx.train[:12]:
+        assert np.allclose(got[ri], idx._start_weights(ri) * idx.rows[ri][7])
+    # --lr-mult-vert: the vertical columns move further from the v3 init than with 1
+    from pathlib import Path
+    v3 = Path("D:/thsoku/soku-ai/data/v13/bc_v3_d8/final_calibrated_v3.pt")
+    if not v3.is_file():
+        return
+    args = ["--blocks", str(BLOCKS), "--batch", "2", "--chunk", "16", "--workers", "0", "--threads", "2",
+            "--save-minutes", "0", "--log-every", "100", "--warmup", "1", "--calibrate-steps", "0", "--bf16", "off",
+            "--init-from", str(v3), "--lr", "1e-4", "--lr-final", "1e-4", "--val-every", "0", "--steps", "3",
+            "--no-resume", "--air-oversample", "4"]
+    BC.train(BC.parser().parse_args(args + ["--out", str(tmp_path / "a")]))
+    BC.train(BC.parser().parse_args(args + ["--out", str(tmp_path / "b"), "--lr-mult-vert", "10"]))
+    na = torch.load(tmp_path / "a" / "final.pt", weights_only=False)["model"]["s_rel.0.lin.weight"][:, 56:66].norm()
+    nb = torch.load(tmp_path / "b" / "final.pt", weights_only=False)["model"]["s_rel.0.lin.weight"][:, 56:66].norm()
+    assert nb > 5 * na > 0

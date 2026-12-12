@@ -101,6 +101,17 @@ def bullet_classes(contact, ok, horizon=BULLET_EDGES[-1]):
     return np.where(known, out, -1).astype(np.int64)
 
 
+def air_combo_q(block, g, side):
+    """bool per frame g of `side`: an air-combo hit frame - the opponent in hit stun (action 50..96), either fighter
+    off the ground, |dx| < 260 (the v4 acceptance slice without its decision-frame condition)."""
+    c = block.cache
+    opp = 1 - side
+    oa = np.asarray(c.p_u16[g, opp, 0], np.int64)
+    my, oy = np.asarray(c.p_f32[g, side, 1]), np.asarray(c.p_f32[g, opp, 1])
+    dx = np.abs(np.asarray(c.p_f32[g, side, 0], np.float64) - np.asarray(c.p_f32[g, opp, 0], np.float64))
+    return (oa >= 50) & (oa <= 96) & ((my > 0) | (oy > 0)) & (dx < 260)
+
+
 def weather_weight(applied, hi=WEATHER_HI, other=WEATHER_OTHER):
     """Sampling weight per frame from the applied weather (frame_meta[:, 0])."""
     applied = np.asarray(applied, np.int64)
@@ -119,7 +130,8 @@ class Index:
 
     def __init__(self, bs: BlockSet, chunk, val_frac=0.05, seed=0, player_cap=300, min_len=None,
                  weather_w=(WEATHER_HI, WEATHER_OTHER), copycat=(COPYCAT_COVER, COPYCAT_SPAN), h_zero=H_ZERO,
-                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP, reset_cut=RESET_CUT, delay8=None):
+                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP, reset_cut=RESET_CUT, delay8=None,
+                 air_w=None):
         """Training-window knobs (validation windows ignore them): weather_w = (hi, other) oversampling of the
         window's middle-frame weather (None: off), bullet_w = oversampling of windows with a true enemy-object
         contact within 12 frames while the opponent's body is not attacking (None / 1: off), the product capped at
@@ -131,6 +143,8 @@ class Index:
         self.seed = seed
         self.weather_w = tuple(weather_w) if weather_w else None
         self.bullet_w = float(bullet_w) if bullet_w and bullet_w != 1 else None
+        # air_w: oversampling of windows with an air-combo hit frame (air_combo_q; v4 follow-up, None / 1: off)
+        self.air_w = float(air_w) if air_w and air_w != 1 else None
         self.cap = float(cap)
         self.copycat = tuple(copycat) if copycat else None
         self.h_zero, self.ext_drop = float(h_zero), float(ext_drop)
@@ -167,7 +181,7 @@ class Index:
         self.val = [i for i, r in enumerate(rows) if r[8]]
         self.need = need
         L = np.asarray([r[6] - r[5] - need for r in rows], np.float64)
-        if (self.weather_w or self.bullet_w) and rows:
+        if (self.weather_w or self.bullet_w or self.air_w) and rows:
             L = np.asarray([self._start_weights(i).sum() if not rows[i][8] else L[i] for i in range(len(rows))])
         W = np.asarray([r[7] for r in rows])
         self.p_train = L[self.train] * W[self.train]
@@ -207,11 +221,17 @@ class Index:
             cs = np.r_[0, np.cumsum(self._bullet_q(ri))]
             hit = cs[np.arange(n) + self.chunk] - cs[np.arange(n)] > 0
             wt *= np.where(hit, self.bullet_w, 1.0)
+        if self.air_w:
+            block = self.bs.blocks[k]
+            q = air_combo_q(block, np.arange(f0 + ss, f0 + se), s)
+            cs = np.r_[0, np.cumsum(q)]
+            hit = cs[np.arange(n) + self.chunk] - cs[np.arange(n)] > 0
+            wt *= np.where(hit, self.air_w, 1.0)
         return np.minimum(wt, self.cap)
 
     def _pick_start(self, ri, rng):
         k, stem, f0, f1, s, ss, se, w, v = self.rows[ri]
-        if not (self.weather_w or self.bullet_w):
+        if not (self.weather_w or self.bullet_w or self.air_w):
             return ss + int(rng.integers(0, se - ss - self.need + 1))
         cs = np.cumsum(self._start_weights(ri))
         j = int(np.searchsorted(cs, rng.random() * cs[-1], side="right"))
@@ -773,7 +793,7 @@ def to_torch(d, device):
 
 # ---- data loader ----------------------------------------------------------------------------------------------
 
-NATURAL = dict(weather_w=None, bullet_w=None, copycat=None, h_zero=0.0, ext_drop=0.0)
+NATURAL = dict(weather_w=None, bullet_w=None, copycat=None, h_zero=0.0, ext_drop=0.0, air_w=None)
 
 
 class StepData(torch.utils.data.Dataset):
@@ -1152,7 +1172,7 @@ def _train(a):
     print(json.dumps(dict(compile=compiled, compile_scope=a.compile_scope, compile_mode=a.compile_mode,
                           reset_cut=a.reset_cut, sdpa=a.sdpa if device.type == "cuda" else "cpu")), flush=True)
     sampling = dict(weather_w=(a.weather_hi, a.weather_other) if a.weather_hi > 0 else None,
-                    bullet_w=a.bullet_oversample, cap=a.oversample_cap,
+                    bullet_w=a.bullet_oversample, cap=a.oversample_cap, air_w=a.air_oversample,
                     copycat=(a.copycat_cover, a.copycat_span) if a.copycat_cover > 0 else None,
                     h_zero=a.h_zero, ext_drop=a.ext_drop, reset_cut=a.reset_cut,
                     delay8=tuple(a.delay8) if a.delay8 else None)
@@ -1210,7 +1230,14 @@ def _train(a):
         opt.zero_grad(set_to_none=True)
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        if a.lr_mult_vert != 1.0:
+            w_rel = net.s_rel[0].lin.weight
+            v_before = w_rel.detach()[:, A.REL_DIM_OLD:A.REL_DIM].clone()
         opt.step()
+        if a.lr_mult_vert != 1.0:
+            with torch.no_grad():                      # per-column lr: the vertical columns move lr_mult_vert x as far
+                cur = w_rel[:, A.REL_DIM_OLD:A.REL_DIM]
+                cur.copy_(v_before + a.lr_mult_vert * (cur - v_before))
         step += 1
         acc.append((loss.detach().clone(), gn.detach(), parts))
         if step % a.log_every == 0 or step == a.steps or (a.val_every and step % a.val_every == 0):
@@ -1280,6 +1307,11 @@ def parser():
     p.add_argument("--copycat-span", type=float, default=COPYCAT_SPAN, help="mean copycat span length (frames)")
     p.add_argument("--onset-weight", type=float, default=ONSET_W,
                    help="direction-loss weight of direction-change frames (1: none; never on buttons / intent / hold)")
+    p.add_argument("--air-oversample", type=float, default=1.0,
+                   help="oversampling of windows with an air-combo hit frame (air_combo_q; 1 = off)")
+    p.add_argument("--lr-mult-vert", type=float, default=1.0,
+                   help="extra lr factor for the vertical-aim input columns only (s_rel first layer, VERT_COLS): their "
+                        "per-step change is scaled by this after every optimizer step (on top of --lr-mult)")
     p.add_argument("--bullet-oversample", type=float, default=BULLET_OVERSAMPLE,
                    help="windows with a true enemy-object contact within 12 f, opponent body not attacking (1: off)")
     p.add_argument("--oversample-cap", type=float, default=OVERSAMPLE_CAP, help="cap of the weather x bullet weight")

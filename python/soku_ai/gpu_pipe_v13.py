@@ -1148,7 +1148,8 @@ class DeviceRows:
                 if weights is not None and ri in weights:
                     w.append(weights[ri])
                 else:
-                    sw = idx._start_weights(ri) if (idx.weather_w or idx.bullet_w) else np.ones(b - a - idx.need + 1)
+                    sw = idx._start_weights(ri) if (idx.weather_w or idx.bullet_w or getattr(idx, "air_w", None)) \
+                        else np.ones(b - a - idx.need + 1)
                     w.append(sw * pw)
         self.g0 = torch.tensor(g0, dtype=I64, device=dev)
         self.side = torch.tensor(side, dtype=I64, device=dev)
@@ -1390,9 +1391,11 @@ class GpuData:
         # is staged, with the same knobs
         knobs = dict(sampling)
         ww, bw, cap = knobs.pop("weather_w", None), knobs.pop("bullet_w", None), knobs.pop("cap", BC.OVERSAMPLE_CAP)
+        aw = knobs.pop("air_w", None)
         self.idx = BC.Index(self.bs, chunk, val_frac, seed, player_cap, weather_w=None, bullet_w=None, **knobs)
         self.idx.weather_w = tuple(ww) if ww else None
         self.idx.bullet_w = float(bw) if bw and bw != 1 else None
+        self.idx.air_w = float(aw) if aw and aw != 1 else None
         self.idx.cap = float(cap)
         self.setup["index_s"] = round(time.time() - t_idx, 1)
         self.chunk, self.batch, self.seed = chunk, batch, seed
@@ -1452,6 +1455,10 @@ class GpuData:
             att = (att >= 300) & (att < 700)
             yok = (y >= 0) & (y <= 1)
             q = np.stack((yok[:, 0] & ~att[:, 1], yok[:, 1] & ~att[:, 0]), 1)
+        qa = None
+        if idx.air_w:                                       # air-combo hit frames (bc_v13.air_combo_q), both sides
+            g = np.arange(b.n_frames)
+            qa = np.stack((BC.air_combo_q(b, g, 0), BC.air_combo_q(b, g, 1)), 1)
         mid = idx.chunk // 2
         out = {}
         for ri in rows:
@@ -1464,12 +1471,16 @@ class GpuData:
                 cs = np.r_[0, np.cumsum(q[f0 + ss:f0 + se, s])]
                 hit = cs[np.arange(n) + idx.chunk] - cs[np.arange(n)] > 0
                 wt = wt * np.where(hit, idx.bullet_w, 1.0)
+            if qa is not None:
+                cs = np.r_[0, np.cumsum(qa[f0 + ss:f0 + se, s])]
+                hit = cs[np.arange(n) + idx.chunk] - cs[np.arange(n)] > 0
+                wt = wt * np.where(hit, idx.air_w, 1.0)
             out[ri] = np.minimum(wt, idx.cap) * pw
         return out
 
     def _stage(self, k):
         t0 = time.time()
-        if self.idx.weather_w or self.idx.bullet_w:
+        if self.idx.weather_w or self.idx.bullet_w or self.idx.air_w:
             w = self.block_weights(k)
         else:
             w = {ri: np.ones(self.idx.rows[ri][6] - self.idx.rows[ri][5] - self.idx.need + 1) * self.idx.rows[ri][7]
