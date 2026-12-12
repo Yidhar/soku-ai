@@ -123,3 +123,25 @@ def test_transfer_overlap_provenance(bc,tmp_path,monkeypatch):
     assert ck["config"]["character"]==4
     assert ck["stats"]==dict(train_ids=["new","seen"],val_ids=["seen"],
                              finetune_train_ids=["new"],transfer_overlap_ids=["seen"])
+
+
+def test_exploiter_targets_may_be_several_and_change_on_resume(bc,tmp_path,monkeypatch):
+    """population league: a main exploiter draws one of several targets per match and is pointed at newer Main
+    snapshots between blocks (resume with other --target paths)."""
+    a_,b_,c_=(tmp_path/f"{n}.pt" for n in "abc")
+    for p,ch in ((a_,8),(b_,4),(c_,2)):
+        ck=torch.load(bc,weights_only=True); ck["config"]["character"]=ch; ck["training"]={}; torch.save(ck,p)
+    seen=[]
+    def match(mode,**kw):
+        env=DualMatch(mode,**kw); seen.append(env.chars); return env
+    monkeypatch.setattr(rollout,"HeadlessBattleEnv",match)
+    monkeypatch.setattr(train_ppo,"ProcessPoolExecutor",ThreadPoolExecutor)
+    out=tmp_path/"x"
+    base=["--out-dir",str(out),"--updates","2","--workers","1","--rollout-steps","2","--chunk","1","--epochs","1",
+          "--eval-every","0","--seed","3"]
+    train_ppo.train(train_ppo.parser().parse_args(base+["--init-from",str(bc),"--kl-anchor",str(bc),"--schedule",
+        "exploiter","--target",str(a_),str(b_),"--p1-char","0"]))
+    saved=torch.load(out/"latest.pt",weights_only=True)["training"]["settings"]["target"]
+    assert isinstance(saved,list) and len(saved)==2
+    train_ppo.train(train_ppo.parser().parse_args(base+["--init-from",str(out/"latest.pt"),"--target",str(c_)]))
+    assert seen[-1][1]==2 and {c[1] for c in seen[:2]}<={8,4}

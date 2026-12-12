@@ -7,7 +7,7 @@ import json, subprocess, sys, datetime as dt
 USD_PER_VCPU_HOUR, JPY_PER_USD = 1.0 / 56, 152.0
 tot = 0.0
 rate = 0.0
-for proj in ("daddt-499004", "noob-508102"):
+for proj in ("<gcp-project-a>", "<gcp-project-b>"):
     r = subprocess.run(f'gcloud compute instances list --project {proj} --format=json', shell=True, capture_output=True, text=True)
     for i in json.loads(r.stdout or "[]"):
         vcpu = int(i["machineType"].rsplit("-", 1)[-1]); start = i.get("lastStartTimestamp") or i["creationTimestamp"]

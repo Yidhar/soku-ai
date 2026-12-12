@@ -202,7 +202,7 @@ def test_critic_does_not_train_the_actor_and_eval_is_unweighted(monkeypatch):
     bs = _bs(B8)
     data = BC.StepData([str(r.root) for r in bs.blocks], 16, 2, 1, val=True)
     BC.evaluate(net, data, range(1), torch.device("cpu"), None)
-    assert seen == [1.0]
+    assert seen and all(v == 1.0 for v in seen)          # (+ the vertical-slice pass)
 
 
 # bf16 auto / threads (C3 AMX benchmark decision) ---------------------------------------------------------------------

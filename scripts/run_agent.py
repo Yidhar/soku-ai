@@ -168,6 +168,53 @@ class MatchDiag:
         self.char = -1
         self.trace = []   # netplay only: (wall time, frame packet as received, input in effect)
         self.side_fixes = 0   # times the input echo contradicted the side implied by the scene
+        self.net_pauses = 0   # netplay waits > 0.5 s with a continuous game clock (kept the state, no reset)
+        self.v13_confirmed = 0  # v13 decisions made from the confirmed history (netplay with the kind-7 bridge)
+        # netplay block of the extension packets (protocol.ExtNet), one sample per simulated frame
+        self.net_frames = 0
+        self.net_hist = {k: collections.Counter() for k in ("delay", "spec", "rb_depth", "rb_per_frame", "stall_run")}
+        self.net_giuroll = self.net_host = None
+        self.net_rollbacks = self.net_stall_ticks = 0
+
+    def observe_net(self, ext):
+        n = getattr(ext, "net", None) if ext is not None else None
+        if n is None:
+            return
+        self.net_frames += 1
+        self.net_giuroll, self.net_host = int(n.giuroll), int(n.is_host)
+        h = self.net_hist
+        h["delay"][int(n.local_delay)] += 1
+        h["spec"][int(n.spec_frames)] += 1
+        h["rb_per_frame"][int(n.rollbacks)] += 1
+        if n.rollbacks:
+            h["rb_depth"][int(n.rollback_depth)] += 1
+        if n.stall_ticks:
+            h["stall_run"][int(n.stall_ticks)] += 1
+        self.net_rollbacks += int(n.rollbacks)
+        self.net_stall_ticks += int(n.stall_ticks)
+
+    def net_summary(self):
+        """Per-match summary of the netplay block (None: no block seen, e.g. a local game or an older bridge).
+        Histograms are {value: frames}; rb_depth counts frames with a rollback by their deepest one."""
+        if not self.net_frames:
+            return None
+
+        def stats(c):
+            tot = sum(c.values())
+            if not tot:
+                return None
+            vals = sorted(c.elements())
+            return dict(mean=round(sum(vals) / tot, 3), p50=vals[tot // 2], p95=vals[min(tot - 1, int(.95 * tot))],
+                        max=vals[-1])
+
+        return dict(
+            frames=self.net_frames, giuroll=self.net_giuroll, is_host=self.net_host,
+            rollbacks=self.net_rollbacks, rollback_frames=sum(v for k, v in self.net_hist["rb_per_frame"].items() if k),
+            stall_ticks=self.net_stall_ticks,
+            delay=stats(self.net_hist["delay"]), spec=stats(self.net_hist["spec"]),
+            rb_depth=stats(self.net_hist["rb_depth"]),
+            hist={k: {str(a): b for a, b in sorted(v.items())} for k, v in self.net_hist.items()},
+        )
 
     def observe(self, f, now, sent):
         """Keep what the agent was shown in a netplay match (giuroll predictions included), so it can be
@@ -213,11 +260,27 @@ class MatchDiag:
             score=[int(f.p1_wins), int(f.p2_wins)] if f is not None else None,
             frames=self.frames, stall_ticks=self.stalls, stall_share=round(self.stalls / max(1, self.packets), 4),
             packet_hz=round(self.packets / wall, 1), frame_hz=round(self.frames / wall, 1),
-            side_fixes=self.side_fixes,
-            resets=dict(self.resets), decision_ms_p50=round(pick(.5), 2), decision_ms_p99=round(pick(.99), 2),
+            side_fixes=self.side_fixes, v13_confirmed=self.v13_confirmed,
+            resets=dict(self.resets), net_pauses=self.net_pauses, decision_ms_p50=round(pick(.5), 2), decision_ms_p99=round(pick(.99), 2),
             decision_ms_max=round(d[-1], 1) if d else 0.0, slow_decisions=sum(x > 12.0 for x in d),
+            net=self.net_summary(),
         )
 
+
+# v13 training lags never exceed the delay process's history cap (delay_v13: 9 frames); online, a confirmed
+# opponent older than that (a network stall) is not shown to the model: the speculative view is used instead.
+V13_NET_LAG_CAP = 9
+
+
+def confirmed_view(f, side, old):
+    """The actor-side view of `f` with the opponent (and his objects) from the confirmed frame `old`, composed like
+    env.Delay.push composes the delayed view (own part current, opponent hp/spirit current, no opponent inputs)."""
+    p = list(f.players)
+    p[1 - side] = dataclasses.replace(old.players[1 - side], hp=f.players[1 - side].hp,
+                                      spirit=f.players[1 - side].spirit, cards=(65535,) * 5,
+                                      kx=0, ky=0, buttons=0, flight=0, sub=0)
+    objects = tuple(o for o in f.objects if o.owner == side) + tuple(o for o in old.objects if o.owner != side)
+    return dataclasses.replace(f, players=tuple(p), objects=objects)
 
 class Agent:
     def __init__(self, args, router=None, predict=None):
@@ -227,12 +290,36 @@ class Agent:
         self.total = 0  # --frames bounds the invocation, including reconnects.
         self.net_side = {}  # netplay scene id -> side our inputs were seen to drive (kept for rematches)
         self.cur_ext = None  # protocol.Ext of the last frame (--ext: the bridge sends one after every frame)
+        # netplay: the confirmed snapshots (kind 7) the bridge sends after the frame packets, by frame number
+        self.confirmed = w.ConfirmedHistory() if hasattr(w, "ConfirmedHistory") else None
 
     def read_frame(self, reader):
         if getattr(self.args, "ext", False):
-            f, self.cur_ext = w.frame_ext(reader)
+            if self.confirmed is not None:
+                f, self.cur_ext = w.frame_ext(reader, history=self.confirmed)
+            else:
+                f, self.cur_ext = w.frame_ext(reader)
             return f
         return w.frame(reader)
+
+    def v13_netplay_view(self, last_time, seg_start=None):
+        """v13 online view from the confirmed history (docs/v13_delay_netplay_proposal.md 4.1): with F = this
+        packet's frame number and C = giuroll's confirmed frame, the opponent (+ his objects) comes from the confirmed
+        snapshot of F - L, L = max(F - C, 2), self from the newest frame. -> dict(opp, lag, k, replace) or None
+        (no net block / no confirmed snapshot yet: the old path)."""
+        e, hist = self.cur_ext, self.confirmed
+        if e is None or e.net is None or hist is None or hist.confirmed is None:
+            return None
+        F = int(e.time)
+        L = max(F - int(hist.confirmed), 2)
+        snap = hist.get(F - L) or hist.at_most(F - L)
+        if snap is None or (seg_start is not None and snap.frame < seg_start):
+            return None           # nothing confirmed yet / still the previous round: the old path (opponent unknown)
+        if F - int(snap.frame) > V13_NET_LAG_CAP:
+            return None           # a stall left the confirmed opponent older than any training lag: the old path
+        # a truncated snapshot (objects cut to fit) keeps the opponent's fighter state but no object list
+        opp = (snap.state, None if snap.truncated else snap.ext)
+        return dict(opp=opp, lag=F - int(snap.frame), k=int(e.net.local_delay), replace=(last_time == F))
 
     def finished(self):
         return bool(self.args.frames and self.total >= self.args.frames)
@@ -270,6 +357,7 @@ class Agent:
         prev_side = None
         prev_view = None
         prev_wall = None
+        prev_time = None   # game frame counter (ext time) of the previous frame
         sent = None
         echo = SideEcho()
         metrics = Metrics()
@@ -283,7 +371,8 @@ class Agent:
             if not _controllable_frame(f):
                 if a.loop and mode == 1:
                     break
-                prev, prev_view, prev_wall, last_seq, f = None, None, None, None, self.read_frame(reader)
+                prev, prev_view, prev_wall, last_seq, prev_time = None, None, None, None, None
+                f = self.read_frame(reader)
                 continue
             now = time.perf_counter()
             diag.packet(now)
@@ -298,6 +387,7 @@ class Agent:
                 prev_wall = time.perf_counter()
                 f = self.read_frame(reader)
                 continue
+            diag.observe_net(self.cur_ext)
             cur_side = _effective_side(f, side)
             if f.scene_id in (13, 14):
                 cur_side = self.net_side.get(f.scene_id, cur_side)
@@ -335,6 +425,13 @@ class Agent:
             # P0 #3 + P2 #11: reset on true round start (never mid-KO ms==3!), rematch/pause (>0.5s),
             # match_state regression, seq gap, scene/side change, or character reroute.
             wall_gap = prev_wall is not None and (now - prev_wall) > 0.5
+            cur_time = int(self.cur_ext.time) if self.cur_ext is not None else None
+            if (wall_gap and f.scene_id in (13, 14) and prev is not None and prev_time is not None
+                    and cur_time is not None and 0 <= cur_time - prev_time <= 1):
+                # a netplay stall (giuroll waiting for the peer, the bridge silent): the game clock went on from
+                # where it was, so this is the same round - keep the GRU state, delay line, macro and history
+                wall_gap = False
+                diag.net_pauses += 1
             ms_regress = prev is not None and int(f.match_state) < int(prev.match_state)
             round_reset = (
                 is_true_round_start(prev, f)
@@ -364,15 +461,19 @@ class Agent:
                 v8_mode = bool(getattr(predict, "v8_mode", False))
                 delay_kw = {"expose_opp_cards": True} if expose_opp_cards else {}
                 net_delay = getattr(a, "netplay_delay", 0)
-                if f.scene_id in (13, 14) and net_delay >= 0:
+                # v13 was trained only with an observation delay of 2..4+ frames (env.Delay(4, min 2)); online it keeps
+                # its checkpoint delay instead of --netplay-delay (0), which would show it lag-0 opponents it never saw
+                v13 = getattr(predict, "feature_version", 0) >= 13
+                if f.scene_id in (13, 14) and net_delay >= 0 and not v13:
                     delay = Delay(net_delay, cur_side, min_delay=net_delay, **delay_kw)
                 else:
-                    delay = Delay(
-                        getattr(predict, "delay", 14),
-                        cur_side,
-                        min_delay=getattr(predict, "delay_min", None),
-                        **delay_kw,
-                    )
+                    d_cap, d_min = getattr(predict, "delay", 14), getattr(predict, "delay_min", None)
+                    if v13 and d_cap > 4:
+                        # delay-8 checkpoints store the history cap (9); their training lags are the walk/net mix,
+                        # mostly 2-4. A plain random walk over [2, 9] would over-lag local games (and the netplay
+                        # fallback before confirmed frames arrive), so use the v13.2 walk (4, min 2) here.
+                        d_cap, d_min = 4, 2
+                    delay = Delay(d_cap, cur_side, min_delay=d_min, **delay_kw)
                 macro = Macro(
                     hold_durations=hold_durations,
                     interruptible=interruptible,
@@ -384,8 +485,12 @@ class Agent:
                 model_lag = int(getattr(predict, "input_delay", 0) or 0)
                 own_lag = max(0, model_lag - getattr(a, "net_input_lag", 2)) if f.scene_id in (13, 14) else model_lag
                 pad = InputDelay(own_lag)
-                # v12 sees its own pending inputs (decided, not yet executed): the last model_lag decisions.
-                decided = collections.deque(maxlen=model_lag) if model_lag else None
+                # v12 sees its own pending inputs (decided, not yet executed): the last model_lag decisions. v13 keeps
+                # the last 8 (its K can change every frame online: giuroll's local delay)
+                v13_any = getattr(predict, "feature_version", 0) >= 13
+                decided = collections.deque(maxlen=8 if v13_any else model_lag) if (model_lag or v13_any) else None
+                last_time = None
+                seg_start = int(self.cur_ext.time) if self.cur_ext is not None else None
                 hold_lock = bool(getattr(predict, "hold_lock", False))
                 det = Detector(cur_side)
                 h = None
@@ -411,16 +516,30 @@ class Agent:
 
             # The packet that goes with the delayed view (opponent part as old as the opponent in it).
             view = delay.push(f, self.cur_ext)
-            macro.maybe_interrupt(prev_view, view, cur_side)
+            v13_live = bool(predict) and getattr(predict, "feature_version", 0) >= 13
+            nv = self.v13_netplay_view(last_time, seg_start) if (v13_live and f.scene_id in (13, 14)) else None
+            # the reflex interrupt reads the same opponent the model sees: online the confirmed snapshot (not the
+            # speculative frames giuroll may still roll back), locally the delayed view
+            iview = confirmed_view(f, cur_side, nv["opp"][0]) if nv is not None else view
+            macro.maybe_interrupt(prev_view, iview, cur_side)
             if hold_lock:
                 # v12 hold lock, as in training: decide every frame in combos and at close range.
                 macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
             use_defer = predict is not None and getattr(predict, "feature_version", 0) in (5, 7)
-            if predict and getattr(predict, "feature_version", 0) >= 13:
-                # v13 applies the observation delay itself: true frame + packet, the delay's lag and fill state
-                act, h = predict(f, cur_side, h, ext=self.cur_ext,
-                                 pending=tuple(decided) if decided is not None else None,
-                                 lag=delay.lag, ready=len(delay.history) > delay.lag)
+            if v13_live:
+                if nv is not None:
+                    # netplay with confirmed snapshots: opponent from frame F - L of the confirmed history, K =
+                    # giuroll's local delay this frame, a repeated frame number replaces the newest entry
+                    act, h = predict(f, cur_side, h, ext=self.cur_ext, pending=tuple(decided), lag=nv["lag"],
+                                     k=nv["k"], opp=nv["opp"], replace_last=nv["replace"])
+                    diag.v13_confirmed += 1
+                else:
+                    # v13 applies the observation delay itself: true frame + packet, the delay's lag and fill state
+                    k_cfg = int(getattr(predict, "input_delay", 0) or 0)
+                    act, h = predict(f, cur_side, h, ext=self.cur_ext,
+                                     pending=tuple(decided)[-k_cfg:] if (decided is not None and k_cfg) else None,
+                                     lag=delay.lag, ready=len(delay.history) > delay.lag)
+                last_time = int(self.cur_ext.time) if self.cur_ext is not None else None
             elif predict and getattr(predict, "feature_version", 0) >= 12:
                 act, h = predict(view, cur_side, h, ext=delay.view_ext,
                                  pending=tuple(decided) if decided is not None else None)
@@ -459,7 +578,8 @@ class Agent:
                     sock.shutdown(socket.SHUT_WR)
                 break
             prev_wall = time.perf_counter()
-            prev, prev_side, prev_view, f = f, cur_side, view, self.read_frame(reader)
+            prev_time = int(self.cur_ext.time) if self.cur_ext is not None else None
+            prev, prev_side, prev_view, f = f, cur_side, iview, self.read_frame(reader)
         summary = diag.summary(f if f is not None else prev)
         diag.dump_trace()
         if summary:

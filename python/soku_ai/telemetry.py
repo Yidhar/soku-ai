@@ -170,6 +170,7 @@ class Metrics:
             opp_true_crushes=self.opp_true_crushes,
             self_true_crushes=self.self_true_crushes,
             self_crushes_per_round=self.self_true_crushes / max(1, self.rounds),
+            rounds_played=self.rounds,
             opp_border_escapes=self.opp_border_escapes,
             self_border_escapes=self.self_border_escapes,
             guard_crush_hit_rate=(self.crush_hits / self.opp_true_crushes) if self.opp_true_crushes else None,
@@ -369,7 +370,7 @@ def probe_collapse_findings(probe_rep) -> list[tuple[str, str]]:
 
 
 def collapse_findings(comb, com_rep=None, probe_rep=None, *, hold_hist=None, entropy_hold=None,
-                      include_com=False) -> list[tuple[str, str]]:
+                      include_com=False, role=None) -> list[tuple[str, str]]:
     """The only hard failures: (alarm_class, detail) for degenerate policies. Shared by the best gate
     (blocks promotion) and `check_val_alarms` (two in a row abort training), so they cannot drift."""
     out: list[tuple[str, str]] = []
@@ -381,7 +382,22 @@ def collapse_findings(comb, com_rep=None, probe_rep=None, *, hold_hist=None, ent
     elif def_int >= 15 and (bvh is None or bvh < 0.15):
         out.append(("GUARD_COLLAPSE", f"block_vs_hit_ratio={bvh} < 0.15 (n={def_int})"))
     scpr = float(comb.get("self_crushes_per_round", 0.0))
-    if grd > 0.24:
+    if role is not None:
+        # role-aware TURTLE (see turtle_rule): pooled crushes per round over >= 5 rounds, passive play
+        passive = float(comb.get("passive_rate", 0.0))
+        if role == "main_exploiter":
+            if passive > 0.50:
+                out.append(("TURTLE_COLLAPSE", f"passive_rate={passive:.3f} > 0.50"))
+        else:
+            rounds = comb.get("rounds_played", comb.get("rounds"))
+            crush = (float(comb.get("self_true_crushes", 0)) / max(5, float(rounds))) if rounds is not None else scpr
+            if grd > 0.30:
+                out.append(("TURTLE_COLLAPSE", f"guard_rate={grd:.4f} > 0.30"))
+            elif passive > 0.45:
+                out.append(("TURTLE_COLLAPSE", f"passive_rate={passive:.3f} > 0.45"))
+            elif crush > 0.80:
+                out.append(("TURTLE_COLLAPSE", f"guard crushes per round={crush:.2f} > 0.80 (pooled)"))
+    elif grd > 0.24:
         out.append(("TURTLE_COLLAPSE", f"guard_rate={grd:.4f} > 0.24"))
     elif scpr > 0.80:
         out.append(("TURTLE_COLLAPSE", f"self_crushes_per_round={scpr:.2f} > 0.80"))
@@ -620,8 +636,36 @@ def evaluate_ppo_best_gate(
     )
 
 
-def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True) -> dict:
-    """Evaluate rolling 5u/10u PPO training metrics for live [ALARM] and [WARN] flags."""
+COLLAPSE_ROLES = ("main", "main_exploiter", "league_exploiter")
+# role-aware stop rules (population league, user decision 2026-12-12): a main exploiter stops only for real idling
+# (TURTLE = passive) or these; Mains / league exploiters keep every critical alarm
+MAIN_EXPLOITER_STOPS = frozenset({"TURTLE_COLLAPSE", "KL_EXPLOSION", "SPAM_COLLAPSE", "HOLD_COLLAPSE"})
+
+
+def turtle_rule(w5, role):
+    """TURTLE_COLLAPSE over the last <= 5 updates. role None: the v8-v12 rule (guard rate > 0.24 or mean
+    self_crushes_per_round > 0.80). "main" / "league_exploiter": guard rate > 0.30, passive > 0.45, or guard crushes
+    per round > 0.80 pooled over the window (sum of crushes / max(5, sum of rounds): one unlucky round of few is no
+    collapse). "main_exploiter": only passive > 0.50 (real corner idling) - a guard-heavy exploiter is never stopped
+    for guarding (it is frozen into the pool when it beats the Mains)."""
+    mean = lambda k, d=0.0: sum(float(r.get(k, d) or 0.0) for r in w5) / len(w5)
+    grd5, passive5 = mean("guard_rate"), mean("passive_rate")
+    if role is None:
+        return grd5 > 0.24 or mean("self_crushes_per_round") > 0.80
+    if role == "main_exploiter":
+        return passive5 > 0.50
+    if role not in COLLAPSE_ROLES:
+        raise ValueError(f"collapse role {role!r}")
+    rounds = sum(int(r.get("rounds_played", r.get("rounds", 0)) or 0) for r in w5)
+    if not rounds:               # rows from before the counter existed: rounds from crushes / crushes per round
+        rounds = sum(round(float(r.get("self_true_crushes", 0) or 0) / float(r["self_crushes_per_round"]))
+                     for r in w5 if float(r.get("self_crushes_per_round", 0) or 0) > 0)
+    crush = sum(int(r.get("self_true_crushes", 0) or 0) for r in w5) / max(5, rounds)
+    return grd5 > 0.30 or passive5 > 0.45 or crush > 0.80
+
+
+def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True, role=None) -> dict:
+    """Evaluate rolling 5u/10u PPO training metrics for live [ALARM] and [WARN] flags. role: see turtle_rule."""
     alarms: list[str] = []
     warnings: list[str] = []
     if not window_rows:
@@ -637,8 +681,7 @@ def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True) -
         grd5 = sum(float(r.get("guard_rate", 0.0)) for r in w5) / len(w5)
         if (def_int >= 20 and (g_eps / def_int) < 0.15) or grd5 < 0.010:
             alarms.append("GUARD_COLLAPSE")
-        scpr5 = sum(float(r.get("self_crushes_per_round", 0.0)) for r in w5) / len(w5)
-        if grd5 > 0.24 or scpr5 > 0.80:
+        if turtle_rule(w5, role):
             alarms.append("TURTLE_COLLAPSE")
         ent5 = sum(float(r.get("entropy", 3.0)) for r in w5) / len(w5)
         top3_5 = sum(float(r.get("top3", 0.0)) for r in w5) / len(w5)
@@ -659,8 +702,15 @@ def check_rollout_alarms(window_rows: list[dict], *, post_warmup: bool = True) -
             if (hmax is not None and hmax > 0.92) or eh5 < 0.35:
                 alarms.append("HOLD_COLLAPSE")
 
-    kl = float(latest.get("kl", 0.0))
-    kl_dir = float(latest.get("kl_dir", 0.0))
+    kl = float(latest.get("kl", 0.0) if latest.get("kl") is not None else "inf")
+    kl_dir = float(latest.get("kl_dir", 0.0) or 0.0)
+    if not math.isfinite(kl):
+        # an anchor intent probability that underflowed to 0 where the policy has mass gives KL(intent) = inf
+        # (torch sets the term to a constant inf: no gradient, no effect on training) - not an explosion: judge the
+        # finite heads, flag it as a warning
+        kl = sum(float(latest.get(k) or 0.0) for k in ("kl_dir", "kl_btn", "kl_hold")
+                 if latest.get(k) is not None and math.isfinite(float(latest.get(k))))
+        warnings.append("KL_INF_FRAMES")
     if kl > 1.00 or kl_dir > 0.45:
         alarms.append("KL_EXPLOSION")
     elif kl > 0.55 or kl_dir > 0.25:
@@ -709,6 +759,9 @@ def should_early_stop(
     *,
     has_best: bool = False,
     best_score: float | None = None,
+    mode: str = "full",
+    exempt=(),
+    role=None,
 ) -> tuple[bool, str | None]:
     """Calibrated auto-early-stop rules (#13 + #20).
 
@@ -716,10 +769,16 @@ def should_early_stop(
       update: int, passed: bool, score: float, alarms: list[str],
       com_win_rate: float | None, neural_win_rate: float | None, combined_hp_diff: float | None
     """
+    # exempt: alarm classes that do not stop this run (population league: the main exploiters may turtle - it beat the
+    # Mains, so the Mains must learn to break guard; user decision 2026-12-12)
+    critical = CRITICAL_ABORT_ALARMS - frozenset(exempt or ())
+    if role == "main_exploiter":
+        critical &= MAIN_EXPLOITER_STOPS
+
     # 1. Sustained Collapse (2 consecutive validations with any critical alarm)
     if len(val_history) >= 2:
-        a1 = CRITICAL_ABORT_ALARMS.intersection(val_history[-1].get("alarms", ()))
-        a2 = CRITICAL_ABORT_ALARMS.intersection(val_history[-2].get("alarms", ()))
+        a1 = critical.intersection(val_history[-1].get("alarms", ()))
+        a2 = critical.intersection(val_history[-2].get("alarms", ()))
         if a1 and a2:
             shared = sorted(a1 & a2) or sorted(a1 | a2)
             return True, f"sustained_val_collapse:{','.join(shared)}"
@@ -727,9 +786,16 @@ def should_early_stop(
     # 1b. Sustained rollout collapse (15 consecutive updates after u >= 25)
     if len(rollout_history) >= 15 and int(rollout_history[-1].get("update", 0)) >= 25:
         tail15 = rollout_history[-15:]
-        if all(CRITICAL_ABORT_ALARMS.intersection(r.get("alarms", ())) for r in tail15):
-            last_a = sorted(CRITICAL_ABORT_ALARMS.intersection(tail15[-1].get("alarms", ())))
+        if all(critical.intersection(r.get("alarms", ())) for r in tail15):
+            last_a = sorted(critical.intersection(tail15[-1].get("alarms", ())))
             return True, f"sustained_rollout_collapse_15u:{','.join(last_a)}"
+
+    if mode == "collapse_only":
+        # long self-play league: progress, stagnation and regression are the league scheduler's call
+        # (scripts/run_v13_league.py); only sustained collapse stops the run here
+        return False, None
+    if mode != "full":
+        raise ValueError(f"auto-stop mode {mode!r}")
 
     # 2. Zero-Gate Stagnation (u >= 80 standard; u >= 60 catastrophic fast-exit)
     if val_history and not has_best:

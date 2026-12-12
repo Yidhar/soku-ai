@@ -20,12 +20,15 @@ outputs), for AMX / tensor-core bf16 tiles. Embedding tables (tables_v13) all ha
 """
 import math
 
+import numpy as np
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import tables_v13 as T
 from .assemble_v13 import FIGHTER_COLS, GROUP_DIMS, OBJ_DIM
+from .assemble_v13 import K_MAX, PEND_DIM as PEND_DIM_NEW, PEND_DIM_OLD as PEND_DIM_OLD_
 
 ALIGN = 32
 D = 320
@@ -35,6 +38,13 @@ D_ATT = 128
 D_BG = 128
 D_C = 256
 EXTRA = 32
+# GRU extra input columns: 0-8 executed ego direction, 9-14 its buttons, 15 ext packet flag, 16 + K own input delay
+# K one-hot (K 0..8: 16-24; v13.0-v13.2 used 16-19), 25 observation lag L / 8, 26 [L > 4] (delay-8; zero in older
+# models' data), 27-31 unused (zero weights). extra_vector() builds it.
+EXTRA_K0 = 16
+EXTRA_LAG = 25
+EXTRA_LAG_HI = 26
+LAG_SCALE = 8.0
 STEMS = dict(self=128, opp=128, rel=64, card=64, pend=32, weather=64)
 EMB = dict(act=16, char=16, obj_act=12, card=8, w_active=16, w_disp=12)
 N_INTENT, N_DIR, N_BTN, N_HOLD = 9, 9, 6, 4
@@ -50,6 +60,49 @@ SKIP_IN = D_SKIP + 4
 SKIP_HEADS = ("intent", "dir", "btn")
 
 
+def extra_lag(lag):
+    """(L / 8, [L > 4]) of observation lag L: the explicit lag inputs of the GRU extra (delay-8)."""
+    lag = np.asarray(lag, np.float32)
+    return lag / LAG_SCALE, (lag > 4).astype(np.float32)
+
+
+def widen_delay8(state, d):
+    """State dict of a v13.0-v13.2 policy -> the delay-8 layout, computing exactly the same function on old-range
+    inputs: s_pend's input grows from 49 to 129 columns (the old ones first, new ones zero), and the GRU input weights
+    of the extra columns 20-31 (never non-zero in v13.0-v13.2 data, but not zero after AdamW) are set to zero so the
+    new K one-hot 4..8 and lag inputs start without effect. Idempotent."""
+    out = dict(state)
+    w = out["s_pend.0.lin.weight"]
+    need = _al(PEND_DIM_NEW)
+    if w.shape[1] >= need:
+        return out              # already the delay-8 layout (its extra columns may be trained: left alone)
+    nw = torch.zeros(w.shape[0], need, dtype=w.dtype)
+    nw[:, :PEND_DIM_OLD_] = w[:, :PEND_DIM_OLD_]
+    out["s_pend.0.lin.weight"] = nw
+    wi = out["gru.weight_ih"].clone()
+    wi[:, d + EXTRA_K0 + 4:d + EXTRA] = 0.0
+    out["gru.weight_ih"] = wi
+    return out
+
+
+def widen_vert(state):
+    """State dict of a policy from before the vertical-aim columns (assemble_v13.VERT_COLS appended to the rel group)
+    -> the current layout, computing exactly the same function: the rel stem's first layer grows to the aligned new
+    width with every column from REL_DIM_OLD on zero (the new inputs, and the old alignment padding which only ever
+    saw zeros). Idempotent (a layer that already has the width is left alone, trained or not)."""
+    from .assemble_v13 import REL_DIM, REL_DIM_OLD
+    out = dict(state)
+    k = "s_rel.0.lin.weight"
+    w = out.get(k)
+    need = _al(REL_DIM)
+    if w is None or w.shape[1] >= need:
+        return out
+    nw = torch.zeros(w.shape[0], need, dtype=w.dtype)
+    nw[:, :REL_DIM_OLD] = w[:, :REL_DIM_OLD]
+    out[k] = nw
+    return out
+
+
 def arch_from_cfg(cfg):
     """PolicyV13 keyword arguments of a saved cfg (net.cfg / config['v13']); missing switches = the v13.0 model."""
     cfg = cfg or {}
@@ -62,7 +115,13 @@ def policy_from_checkpoint(ck, cls=None, **extra):
     """PolicyV13 (or subclass `cls`) built with the checkpoint's architecture and loaded with its weights."""
     cfg = (ck.get("config") or {}).get("v13") or ck.get("cfg") or {}
     net = (cls or PolicyV13)(**arch_from_cfg(cfg), **extra)
-    net.load_state_dict(ck.get("model") or ck["model_state_dict"])
+    state = ck.get("model") or ck["model_state_dict"]
+    if not cfg.get("delay8"):
+        # saved before delay-8 (K 0..3, lag 2..4 implicit): widened on load, same outputs on the old input range
+        state = widen_delay8(state, net.cfg["d"])
+    # saved before the vertical-aim columns: widened on load (zero columns), same outputs
+    state = widen_vert(state)
+    net.load_state_dict(state)
     return net
 SKILL_INTENTS = (1, 2, 3, 4, 8)
 INVALID_INTENT = 5
@@ -220,7 +279,8 @@ class PolicyV13(nn.Module):
         if threat_skip and not bullet_aux:
             raise ValueError("threat_skip needs the bullet head")
         self.cfg = dict(d=d, ff=ff, aux=aux, groups=dict(g), version=13, keyhold=bool(keyhold),
-                        film_rel=bool(film_rel), bullet_aux=bool(bullet_aux), threat_skip=bool(threat_skip))
+                        film_rel=bool(film_rel), bullet_aux=bool(bullet_aux), threat_skip=bool(threat_skip),
+                        delay8=True, vert=True)
         self.f_dim = 2 * d
         self.keyhold, self.film_rel = bool(keyhold), bool(film_rel)
         n_kh = 0 if keyhold else len(KEYHOLD_IDX)
@@ -285,8 +345,8 @@ class PolicyV13(nn.Module):
                                     AlignedLinear(D_C, D_C), nn.SiLU(), AlignedLinear(D_C, 1))
 
     # ---- encoder ----
-    def encode(self, x):
-        """x: dict of tensors [N, ...] (assemble_v13 keys, plus 'extra' [N, EXTRA]). Returns (trunk [N, d], stems)."""
+    def stems(self, x):
+        """The six base stems (self, opp, rel, card, pend, weather) of inputs x - all the light critic reads."""
         ids = x["ids"]
         xs, xo = x["self"], x["opp"]
         if not self.keyhold:
@@ -295,8 +355,12 @@ class PolicyV13(nn.Module):
         so = torch.cat((xo, self.act_emb(ids[:, 1]), self.char_emb(ids[:, 3])), -1)
         sc = torch.cat((x["card"], self.card_emb(x["card_idx"]).flatten(1)), -1)
         sw = torch.cat((x["weather"], self.wa_emb(x["weather_ids"][:, 0]), self.wd_emb(x["weather_ids"][:, 1])), -1)
-        st = dict(self=self.s_self(sa), opp=self.s_opp(so), rel=self.s_rel(x["rel"]), card=self.s_card(sc),
-                  pend=self.s_pend(x["pend"]), weather=self.s_weather(sw))
+        return dict(self=self.s_self(sa), opp=self.s_opp(so), rel=self.s_rel(x["rel"]), card=self.s_card(sc),
+                    pend=self.s_pend(x["pend"]), weather=self.s_weather(sw))
+
+    def encode(self, x):
+        """x: dict of tensors [N, ...] (assemble_v13 keys, plus 'extra' [N, EXTRA]). Returns (trunk [N, d], stems)."""
+        st = self.stems(x)
         q = self.query(torch.cat([st[k] for k in STEMS if k != "weather"], -1))
         film = self.film(self.film_input(st["weather"], x["weather"], x["weather_ids"])).view(-1, 3, 2, q.shape[-1])
 

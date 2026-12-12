@@ -160,3 +160,24 @@ def test_legacy_checkpoints_bit_exact_after_v132():
                        hold=net.hold_logits(f, t["dir"], t["bits"]), trunk=trunk)
         for k, v in got.items():
             assert np.array_equal(v.numpy(), ref[f"{name}_{k}"]), (name, k)
+
+
+def test_calibration_leaves_never_labelled_intents_alone():
+    """A class with zero human count (the retired intent 5) is masked while solving and keeps shift 0 (no unbounded
+    push); the other classes match their frequencies under that mask (as the live policy samples)."""
+    torch.manual_seed(1)
+    lg = torch.randn(5000, 9) * 2
+    lg[:, 5] -= 20                                           # the model never predicts it
+    cnt = torch.tensor([900., 20, 20, 10, 10, 0, 20, 10, 10])
+    freq = cnt / cnt.sum()
+    s = BC.solve_intent_shift(lg, freq)
+    assert float(s[5]) == 0.0
+    mask = torch.zeros(9)
+    mask[5] = float("-inf")
+    p = torch.softmax(lg.double() + s.double() + mask.double(), -1).mean(0)
+    keep = torch.arange(9) != 5
+    assert torch.allclose(p[keep], freq.double()[keep], atol=1e-6)
+    # the old Laplace target would have pushed class 5 far up
+    lap = (cnt + 1) / (cnt.sum() + 9)
+    s_old = BC.solve_intent_shift(lg, lap, valid=torch.ones(9, dtype=torch.bool))
+    assert float(s_old[5]) > 8

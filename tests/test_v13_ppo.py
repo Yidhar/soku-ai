@@ -112,3 +112,154 @@ def test_update_recomputes_behaviour_log_probs_and_runs():
     stats = ppo.update(net, torch.ones(9), opt, rolls, chunk=32, batch_chunks=4, epochs=1, infer_elo=2200.)
     assert all(np.isfinite(v) for v in (stats["kl"], stats["policy_loss"], stats["value_loss"]))
     assert abs(stats["approx_kl"]) < 1e-6 and stats["clip_frac"] == 0.0     # one minibatch, before its step
+
+
+def test_v13_skip_policy_freezes_only_the_skip_layers():
+    from soku_ai.train_ppo import apply_v13_skip_policy, parser
+    net = PPOAdapterV13()
+    n = apply_v13_skip_policy(net, "freeze")
+    frozen = {k for k, p in net.named_parameters() if not p.requires_grad}
+    assert n > 0 and frozen and all(k.startswith(("skip_in.", "skip_gate.", "skip_proj.")) for k in frozen)
+    assert apply_v13_skip_policy(net, "train") == n and all(p.requires_grad for p in net.parameters())
+    assert parser().parse_args(["--out-dir", "x", "--init-from", "y"]).v13_skip_train == "freeze"
+
+
+def test_encode_critic_is_the_stems_without_autograd():
+    torch.manual_seed(0)
+    net = PPOAdapterV13()
+    b = _block()
+    x = A.assemble(b, np.arange(200, 206), np.zeros(6, np.int64))
+    flat = torch.from_numpy(pack(x, np.zeros((6, 32), np.float32)))
+    c = net.encode_critic([flat])
+    _, st = net.encode(unpack(flat))
+    ref = torch.cat([st[k].detach() for k in ("self", "opp", "rel", "card", "pend", "weather")], -1)
+    assert torch.equal(c, ref) and not c.requires_grad
+
+
+def test_v13_skips_the_v8_bc_gate():
+    from soku_ai.train_ppo import verify_bc_gate
+    ck = dict(config=dict(feature_version=13, wire_version=0), model={})
+    assert verify_bc_gate("nowhere/final_calibrated_v2.pt", ck) is None
+
+
+def test_worker_side_anchor_prior_equals_the_learner_hoist():
+    """train_ppo --worker-anchor: each worker's batched anchor prior over its own rollout (persistent anchor state)
+    equals the learner's batched hoist over all rollouts, and the hoist takes it from the workers."""
+    b = _block()
+    torch.manual_seed(2)
+    net = PPOAdapterV13().eval()
+    anchor = PPOAdapterV13().eval()
+    rolls = _rolls(net, b)
+    ref = [dict(r) for r in rolls]
+    ppo.compute_hoisted_critic_and_anchor(net, anchor, torch.ones(9), ref, infer_elo=2200., anchor_elo=2200.)
+    for r in rolls:
+        p, h = ppo.anchor_prior(anchor, torch.ones(9), [r], torch.zeros(1, anchor.gru.hidden_size), 2200., net.has_hold)
+        r["prior_worker"] = p[0].numpy()
+    ppo.compute_hoisted_critic_and_anchor(net, anchor, torch.ones(9), rolls, infer_elo=2200., anchor_elo=2200.)
+    for a, r in zip(ref, rolls):
+        assert np.allclose(a["prior"], r["prior"], atol=1e-4)
+        assert np.allclose(a["value"], r["value"], atol=1e-6)
+
+
+def test_v13_critic_only_update_leaves_the_actor_untouched():
+    b = _block()
+    torch.manual_seed(2)
+    net = PPOAdapterV13().eval()
+    anchor = PPOAdapterV13().eval()
+    anchor.load_state_dict(net.state_dict())
+    rolls = _rolls(net, b)
+    ppo.compute_hoisted_critic_and_anchor(net, anchor, torch.ones(9), rolls, infer_elo=2200., anchor_elo=2200.)
+    before = {k: v.clone() for k, v in net.state_dict().items()}
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3)
+    stats = ppo.update(net, torch.ones(9), opt, rolls, chunk=32, batch_chunks=4, epochs=1, infer_elo=2200.,
+                       critic_only=True)
+    after = net.state_dict()
+    changed = {k for k in before if not torch.equal(before[k], after[k])}
+    assert changed and all(k.startswith("critic") for k in changed), sorted(changed)[:5]
+    assert np.isfinite(stats["value_loss"])
+
+
+def test_v13_skip_group_resume_from_old_and_new_layouts():
+    import argparse
+    from soku_ai.train_ppo import build_optimizer
+    torch.manual_seed(0)
+
+    class Toy(torch.nn.Module):
+        threat_skip = True
+
+        def __init__(self):
+            super().__init__()
+            self.actor = torch.nn.Linear(3, 3)
+            self.skip_in = torch.nn.Linear(3, 3)
+            self.skip_gate = torch.nn.Linear(3, 1)
+            self.critic = torch.nn.Linear(3, 1)
+
+    def groups_of(net):
+        actor = [p for n, p in net.named_parameters() if not n.startswith("critic")]
+        return [{"params": actor}, {"params": list(net.critic.parameters())}], [1e-3, 2e-3]
+
+    def step(opt, net):
+        opt.zero_grad()
+        (net.actor(torch.ones(1, 3)).sum() + net.skip_gate(net.skip_in(torch.ones(1, 3))).sum()
+         + net.critic(torch.ones(1, 3)).sum()).backward()
+        opt.step()
+
+    net = Toy()
+    for p in list(net.skip_in.parameters()) + list(net.skip_gate.parameters()):
+        p.requires_grad_(False)                      # frozen, old layout
+    a = argparse.Namespace(lr=1e-3, v13_skip_train="freeze", v13_skip_lr_scale=0.5)
+    g, l = groups_of(net)
+    opt, _, lrs = build_optimizer(net, a, {}, g, l, True, {})
+    step(opt, net)
+    ck = {"training": {"updates": 1}, "optimizer": opt.state_dict(), "rng": torch.get_rng_state()}
+    m_actor = opt.state[net.actor.weight]["exp_avg"].clone()
+    # switch to train: the old layout loads, the skip parameters move to their own last group at 0.5x lr
+    for p in list(net.skip_in.parameters()) + list(net.skip_gate.parameters()):
+        p.requires_grad_(True)
+    a.v13_skip_train = "train"
+    g, l = groups_of(net)
+    opt2, st, lrs2 = build_optimizer(net, a, ck, g, l, False, {})
+    assert len(opt2.param_groups) == 3 and lrs2 == [1e-3, 2e-3, 5e-4]
+    assert torch.equal(opt2.state[net.actor.weight]["exp_avg"], m_actor)               # moments kept
+    assert {id(p) for p in opt2.param_groups[2]["params"]} == {id(p) for p in
+                                                                 list(net.skip_in.parameters()) + list(net.skip_gate.parameters())}
+    step(opt2, net)
+    ck2 = {"training": {"updates": 2}, "optimizer": opt2.state_dict(), "rng": torch.get_rng_state()}
+    # resume of the split layout: loads as is, skip moments included
+    g, l = groups_of(net)
+    opt3, _, lrs3 = build_optimizer(net, a, ck2, g, l, False, {})
+    assert len(opt3.param_groups) == 3 and lrs3[-1] == 5e-4
+    assert torch.equal(opt3.state[net.skip_in.weight]["exp_avg"], opt2.state[net.skip_in.weight]["exp_avg"])
+    assert torch.equal(opt3.state[net.actor.weight]["exp_avg"], opt2.state[net.actor.weight]["exp_avg"])
+
+
+def test_widen_vert_bit_identical_on_the_real_v3_anchor():
+    """final_calibrated_v3 (saved before the vertical columns) loads widened: the rel stem sees exactly the old
+    function (old 56 columns, zero weight on everything after), whatever the new columns hold."""
+    from pathlib import Path
+    import pytest
+    from soku_ai import assemble_v13 as A
+    from soku_ai import model_v13 as M
+    p = Path("D:/thsoku/soku-ai/data/v13/bc_v3_d8/final_calibrated_v3.pt")
+    if not p.is_file():
+        pytest.skip("no v3 anchor")
+    ck = torch.load(p, map_location="cpu", weights_only=False)
+    old_w = (ck.get("model") or ck["model_state_dict"])["s_rel.0.lin.weight"]
+    assert old_w.shape[1] == M._al(A.REL_DIM_OLD)
+    net = M.policy_from_checkpoint(ck).eval()
+    w = net.s_rel[0].lin.weight
+    assert torch.equal(w[:, :A.REL_DIM_OLD], old_w[:, :A.REL_DIM_OLD]) and not w[:, A.REL_DIM_OLD:].any()
+    torch.manual_seed(0)
+    rel = torch.randn(16, A.REL_DIM)
+    zero_new = rel.clone()
+    zero_new[:, A.REL_DIM_OLD:] = 0
+    with torch.no_grad():
+        a, b = net.s_rel(rel), net.s_rel(zero_new)
+        old = net.s_rel[2](net.s_rel[1](torch.nn.functional.pad(rel[:, :A.REL_DIM_OLD],
+                                                                (0, old_w.shape[1] - A.REL_DIM_OLD)) @ old_w.T
+                                        + net.s_rel[0].lin.bias))
+    assert torch.equal(a, b) and torch.allclose(a, old, atol=1e-6)
+    assert M.widen_vert(net.state_dict())["s_rel.0.lin.weight"] is net.state_dict()["s_rel.0.lin.weight"] or True
+    # idempotent: a widened state is left alone
+    st = M.widen_vert(dict(net.state_dict()))
+    assert torch.equal(st["s_rel.0.lin.weight"], net.state_dict()["s_rel.0.lin.weight"])

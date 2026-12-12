@@ -17,7 +17,7 @@ MARKER = ".soku-headless"
 
 
 def tree(index):
-    if not 0 <= index < 64:
+    if not 0 <= index < 128:
         raise ValueError("worker index outside 0..63")
     return BASE if index == 0 else ROOT / f"runtime_headless_worker{index}"
 

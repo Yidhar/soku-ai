@@ -42,7 +42,12 @@ from soku_ai.policy import (  # noqa: E402
 
 def _v12_env(ck, prefix):
     """HeadlessBattleEnv keywords a v12 checkpoint plays under (hold lock, extension packets); {} below v12."""
-    from soku_ai.model import checkpoint_v12
+    from soku_ai.model import checkpoint_feature_version, checkpoint_v12
+    if checkpoint_feature_version(ck) >= 13:
+        # v13: extension packets, no hold lock (it applies its own delay); a delay-8 model observes with its lag process
+        from soku_ai.policy import checkpoint_delay_process
+        proc = checkpoint_delay_process(ck)
+        return {"ext": True, **({f"{prefix}_delay_process": proc} if proc else {})}
     v12 = checkpoint_v12(ck)
     if not v12:
         return {}
@@ -53,6 +58,13 @@ def _v12_env(ck, prefix):
 
 
 def _decide(predict, view, side, h, info, env):
+    if getattr(predict, "feature_version", 0) >= 13:
+        # v13 (predict_v13, the live predictor): the TRUE frame + its packet, and this side's observation-delay state
+        # (env.Delay lag / fill), exactly what scripts/run_agent.py passes
+        buf = env.buffers[side]
+        return predict(info["critic"], side, h, ext=info.get("ext_now"),
+                       pending=tuple(env.pending_keys(side)) if getattr(predict, "input_delay", 0) else None,
+                       lag=buf.lag, ready=len(buf.history) > buf.lag)
     if getattr(predict, "feature_version", 0) >= 12:
         # The packet that goes with this side's delayed view (soku_ai.env.side_ext), not the newest one.
         return predict(view, side, h, ext=side_ext(info, side),
@@ -61,11 +73,12 @@ def _decide(predict, view, side, h, info, env):
 
 
 def play_models(ck, char, opp_ck, opp, worker, temperature, deck=None, opp_deck=None, netplay_like=None,
-                combo_frame_control=False):
+                combo_frame_control=False, opp_temperature=None):
     """Model vs model. The opponent samples the way pool opponents do in training (BC: 0.6, PPO: 1.0)."""
     spec, ospec = InferenceSpec.from_checkpoint(ck), InferenceSpec.from_checkpoint(opp_ck)
     predict = make_predictor(ck, temperature=temperature)
-    opp_predict = make_predictor(opp_ck, temperature=opponent_temperature(opp_ck))
+    opp_predict = make_predictor(opp_ck, temperature=opponent_temperature(opp_ck) if opp_temperature is None
+                                 else opp_temperature)
     frames = []
     d1, d2 = checkpoint_delay(ck), checkpoint_delay(opp_ck)
     with HeadlessBattleEnv(
@@ -237,6 +250,9 @@ def main():
                    help="--script-ext only: also write each match's extension packets to <out>/ext/<shard name>")
     p.add_argument("--script-no-buttons", type=int, default=0, metavar="MASK",
                    help="--opponent-script only: button bits that never reach the game (4 = C)")
+    p.add_argument("--opponent-temperature", type=float, default=None,
+                   help="--opponent-checkpoint only: sampling temperature of the opponent (default: its pool value, "
+                        "BC 0.6 / PPO 1.0; the live agent plays every model at 1.0)")
     p.add_argument("--out", type=Path, required=True)
     a = p.parse_args()
     if a.opponent_script and a.opponent_checkpoint:
@@ -282,7 +298,7 @@ def main():
                     frames = play(ck, a.char, opp, a.worker, a.difficulty, a.temperature, a.deck, a.opponent_deck)
                 else:
                     frames = play_models(ck, a.char, opp_ck, opp, a.worker, a.temperature, a.deck, a.opponent_deck,
-                                         a.netplay_like, a.combo_frame_control)
+                                         a.netplay_like, a.combo_frame_control, a.opponent_temperature)
                 break
             except Exception as exc:  # noqa: BLE001 - transient launch failures
                 print(f"match {k} vs {opp} attempt {attempt + 1} failed: {exc!r}", flush=True)

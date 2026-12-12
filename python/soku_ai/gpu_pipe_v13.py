@@ -27,6 +27,7 @@ import torch
 
 from . import assemble_v13 as A
 from . import bc_v13 as BC
+from . import delay_v13
 from . import model_v13 as M
 from . import tables_v13 as T
 from .features_v13 import flags as FL
@@ -213,6 +214,8 @@ class DeviceStore:
         self.t = {}
         self.consts = DeviceConsts(self.device)
         self._pinned = {}
+        self._reserve = {}
+        self.host_allocs = 0                     # pinned allocations after reserve_host (should stay 0)
 
     def _alloc(self, key, shape, dtype):
         if key not in self.t:
@@ -301,16 +304,41 @@ class DeviceStore:
         return staged
 
     def _buffer(self, key, kind, shape, dtype):
-        """Host buffer for a column: a reusable pinned buffer per column on CUDA (one staged block at a time)."""
-        n = shape[0]
+        """Host buffer for a column: a typed view of ONE raw pinned byte buffer per column (CUDA), sized for the largest
+        block of the run up front (reserve_host), so staging never calls cudaHostAlloc while training runs (pinning
+        GBs takes seconds and holds the CUDA driver, which stalled the training thread for 8-30 s per rotation)."""
+        nbytes = int(np.prod(shape)) * torch.tensor([], dtype=dtype).element_size()
         if self.device.type != "cuda":
             return torch.empty(shape, dtype=dtype)
-        buf = self._pinned.get(key)
-        if buf is None or buf.shape[0] < n or tuple(buf.shape[1:]) != tuple(shape[1:]) or buf.dtype != dtype:
-            cap = {"o": self.cap_o, "b": self.cap_b}.get(kind, self.cap_f)
-            buf = torch.empty((cap,) + tuple(shape[1:]), dtype=dtype, pin_memory=True)
-            self._pinned[key] = buf
-        return buf[:n]
+        raw = self._pinned.get(key)
+        if raw is None or raw.numel() < nbytes:
+            self.host_allocs += 1
+            raw = torch.empty(max(nbytes, self._reserve.get(key, 0)), dtype=torch.uint8, pin_memory=True)
+            self._pinned[key] = raw
+        return raw[:nbytes].view(dtype).view(shape)
+
+    def reserve_host(self, blocks):
+        """Allocate every column's pinned staging buffer once, for the largest block among `blocks`."""
+        from .bc_v13 import label_store
+        need = {}
+        for b in blocks:
+            arrs = dict(_col_arrays(b))
+            st, hb, of = label_store(b, self.seed), A.habit_store(b), objfeat_store(b)
+            if st is not None:
+                arrs.update({"lab_" + n: st[n] for n in LABEL_COLS})
+            if hb is not None:
+                arrs["habit"] = hb
+            if of is not None:
+                arrs["o_phase"], arrs["o_kncode"] = of
+            for k, a in arrs.items():
+                need[k] = max(need.get(k, 0), int(np.prod(a.shape)) * np.dtype(a.dtype).itemsize)
+            need["mt"] = max(need.get("mt", 0), 4 * b.n_frames)
+        self._reserve = need
+        if self.device.type == "cuda":
+            for k, n in need.items():
+                if k not in self._pinned or self._pinned[k].numel() < n:
+                    self._pinned[k] = torch.empty(n, dtype=torch.uint8, pin_memory=True)
+        return sum(need.values())
 
     @staticmethod
     def _kind(key):
@@ -853,8 +881,37 @@ def pad_t(samp, key, tok, act, N, cap):
 
 # ---- whole samples --------------------------------------------------------------------------------------------
 
-def assemble_t(S, g_me, sides, g_opp, ready, K, pend, ext_drop):
-    """assemble_v13.assemble for global frame indices of the DeviceStore (no probes)."""
+def hurt_extent_t(hb, n, y):
+    """assemble_v13.hurt_extent on device."""
+    n = torch.clamp(n.long(), max=5)
+    on = torch.arange(5, device=hb.device)[None, :] < n[:, None]
+    has = n > 0
+    inf = torch.tensor(float("inf"), dtype=F64, device=hb.device)
+    top = torch.where(has, torch.where(on, -hb[:, :, 1].to(F64), -inf).amax(1), y + A.STAND_BOX_H)
+    bot = torch.where(has, torch.where(on, -hb[:, :, 3].to(F64), inf).amin(1), y)
+    return top, bot, (top + bot) / 2.0, has
+
+
+def vert_features_t(my, oy, ovy, ovy_prev, prev_ok, lag, me_hurt, opp_hurt, ext_both, kk):
+    """assemble_v13.vert_features on device (float64 [N, len(VERT_COLS)])."""
+    c = lambda v: torch.clamp(v / A.VERT_SCALE, -A.VERT_CLIP, A.VERT_CLIP)
+    g = torch.where(prev_ok, torch.clamp(ovy - ovy_prev, -1.0, 0.0), torch.zeros_like(ovy))
+    pred = lambda tt: torch.clamp(oy + tt * ovy + g * tt * (tt + 1) / 2.0, min=0.0)
+    dy = oy - my
+    mt, mb, mc, mh = me_hurt
+    ot, ob, oc, oh = opp_hurt
+    lag = lag.to(F64)
+    out = torch.stack((c(dy), torch.clamp(torch.abs(dy) / A.VERT_SCALE, max=A.VERT_CLIP), (my > 0).to(F64),
+                       (oy > 0).to(F64), c(oc - mc), c(ot - my), c(ob - my), (ext_both & mh & oh).to(F64),
+                       c(pred(lag) - my), c(pred(lag + A.VERT_HORIZON) - my)), 1)
+    keep_me = torch.zeros(len(A.VERT_COLS), dtype=torch.bool, device=my.device)
+    keep_me[A.VERT_COLS.index("v_me_air")] = True
+    return torch.where(keep_me[None, :], out, out * kk.to(F64)[:, None])
+
+
+def assemble_t(S, g_me, sides, g_opp, ready, K, pend, ext_drop, opp_prev_ok=None):
+    """assemble_v13.assemble for global frame indices of the DeviceStore (no probes). opp_prev_ok: bool [N], the
+    frame before the observed opponent frame is in the same segment (vertical height extrapolation)."""
     C, t = S.consts, S.t
     dev = g_me.device
     N = len(g_me)
@@ -989,7 +1046,14 @@ def assemble_t(S, g_me, sides, g_opp, ready, K, pend, ext_drop):
     obj_e, obj_e_act, obj_e_mask = pad_t(samp[threat], edge[threat], tok[threat], oact[threat], N, A.E_ENEMY)
     bg = ~threat & (t["o_active"][orow] != 0)
     obj_b, obj_b_act, obj_b_mask = pad_t(samp[bg], edge[bg], tok[bg], oact[bg], N, A.E_BACK)
-    rel = torch.cat((geo_rel, fb, radar_s), 1)
+    if opp_prev_ok is None:
+        opp_prev_ok = torch.zeros(N, dtype=torch.bool, device=dev)
+    ovy_prev = t["p_f32"][torch.clamp(g_opp - 1, min=0), opp, 3].to(F64)
+    hb_me, hb_op = fighter_boxes_t(S, g_me, sides)[:2], fighter_boxes_t(S, g_opp, opp)[:2]
+    vert = vert_features_t(my, oy, ovy, ovy_prev, opp_prev_ok, g_me - g_opp,
+                           hurt_extent_t(hb_me[0], torch.where(ext_me, hb_me[1], 0), my),
+                           hurt_extent_t(hb_op[0], torch.where(ext_op, hb_op[1], 0), oy), both, kk)
+    rel = torch.cat((geo_rel, fb, radar_s, vert), 1)
 
     # cards
     me_char, op_char = ch_me, t["p_i8"][g_me, opp, 1].long()
@@ -1041,13 +1105,17 @@ def assemble_t(S, g_me, sides, g_opp, ready, K, pend, ext_drop):
 
     # pending keys
     pd = torch.zeros((N, A.PEND_DIM), dtype=torch.float32, device=dev)
-    pd[rows, torch.clamp(K, 0, 3)] = 1.0
+    Kc = torch.clamp(K, 0, A.K_MAX)
+    pd[rows, torch.where(Kc <= A.K_MAX_OLD, Kc, A.PEND_DIM_OLD + Kc - (A.K_MAX_OLD + 1))] = 1.0
     for j in range(A.K_MAX):
         on = K > j
+        if j >= A.K_MAX_OLD and not bool(on.any()):
+            continue
         d, b = ego_key_t(C, pend[:, j, 0], pend[:, j, 1], pend[:, j, 2], face)
         idx = torch.nonzero(on)[:, 0]
-        pd[idx, 4 + 15 * j + d[idx]] = 1.0
-        pd[idx, 4 + 15 * j + 9:4 + 15 * (j + 1)] = b[idx]
+        col = A.pend_slot_col(j)
+        pd[idx, col + d[idx]] = 1.0
+        pd[idx, col + 9:col + 15] = b[idx]
     ids = torch.stack((_act_index(C, me_char, u_me[:, 0]),
                        torch.where(opp_known, _act_index(C, ch_op, opp_act), 0),
                        me_char + 1, torch.where(opp_known, op_char + 1, 0)), 1)
@@ -1120,6 +1188,9 @@ class DeviceSampler:
         cut = self.cut(step)
         hz = torch.where(reset, hz if cut is None else torch.full_like(hz, cut), -1)
         spans = copycat_spans_t(self.chunk, B, self.idx.copycat, g, dev) if self.idx.copycat else None
+        if getattr(self.idx, "delay8", None):
+            dp = delay_processes_t(np.random.default_rng([self.seed, int(step), 8]), B, self.chunk, self.idx.delay8, dev)
+            return r, start_local, dp, drop, hz, spans        # K slot carries the per-decision processes
         return r, start_local, K, drop, hz, spans
 
     def cut(self, step):
@@ -1147,18 +1218,32 @@ def copycat_spans_t(Tn, B, cfg, gen, dev, n_pairs=24):
     return m.t().contiguous()
 
 
+def delay_processes_t(rng, B, chunk, knobs, dev):
+    """delay_v13.window_processes as device tensors (K / off / lag [B, T], net [B])."""
+    dp = delay_v13.window_processes(rng, B, chunk, *knobs)
+    return {k: torch.as_tensor(np.asarray(v), device=dev) for k, v in dp.items()}
+
+
 def build_batch_t(S, rows, r, start_local, K, drop, hz, spans, chunk):
     """bc_v13.build_batch on device for windows given as row indices of `rows` (DeviceRows) and local starts
-    (frames after the segment start). Returns (x, tg) dicts of device tensors [T, B, ...]."""
+    (frames after the segment start). K: one K per window (v13.2, the stored lag walk) or the delay-8 processes
+    (dict K / off / lag [B, T], net [B]: delay_processes_t). Returns (x, tg) dicts of device tensors [T, B, ...]."""
+    dp = K if isinstance(K, dict) else None
     C, t = S.consts, S.t
     dev = S.device
     Tn, B = chunk, len(r)
     side = rows.side[r]
     gs = rows.g0[r] + start_local                                             # first observation frame (global)
     tt = torch.arange(Tn, device=dev)
-    g = gs[None, :] + tt[:, None]                                             # [T, B]
     sd = side[None, :].expand(Tn, B)
-    Kb = K[None, :].expand(Tn, B)
+    if dp is None:
+        g = gs[None, :] + tt[:, None]                                         # [T, B]
+        Kb = K[None, :].expand(Tn, B)
+        ptg = g[..., None] + 1 + torch.arange(A.K_MAX, device=dev)            # pending keys: frames t+1 .. t+K
+    else:
+        g = gs[None, :] + dp["off"].t()                                       # a -1 K step skips one frame
+        Kb = dp["K"].t().contiguous()
+        ptg = gs[None, :, None] + pending_targets_t(dp["K"], dp["off"]).transpose(0, 1)
     u = g + Kb                                                                # K = 0 label frames
     L = lambda n, gg: t["lab_" + n][gg, sd]
     tg = {}
@@ -1193,30 +1278,54 @@ def build_batch_t(S, rows, r, start_local, K, drop, hz, spans, chunk):
     tg["dchange"] = d_t != d_u
     # inputs
     back = L("back", g).long()
-    g_opp = g - back
     ready = L("ready", g)
+    if dp is not None and bool(dp["net"].any()):
+        # netplay-like lag windows: opponent frame t - L inside the segment (warm-up: its first frame)
+        tloc = g - rows.g0[r][None, :]
+        lag = dp["lag"].t()
+        net = dp["net"][None, :].expand(Tn, B)
+        back = torch.where(net, torch.minimum(lag, tloc), back)
+        ready = torch.where(net, tloc >= lag, ready)
+    g_opp = g - back
     pk = torch.zeros((Tn, B, A.K_MAX, 3), dtype=I64, device=dev)
     for q in range(A.K_MAX):
-        kx, ky, bt = key(g + 1 + q)
         on = Kb > q
+        if not bool(on.any()):
+            continue
+        kx, ky, bt = key(torch.where(on, ptg[..., q], g))
         pk[..., q, 0] = torch.where(on, kx, 0)
         pk[..., q, 1] = torch.where(on, ky, 0)
         pk[..., q, 2] = torch.where(on, bt, 0)
+    prev_ok = (g_opp - 1) >= rows.g0[r][None, :]
     xb = assemble_t(S, g.reshape(-1), sd.reshape(-1), g_opp.reshape(-1), ready.reshape(-1), Kb.reshape(-1),
-                    pk.reshape(-1, A.K_MAX, 3), drop[None, :].expand(Tn, B).reshape(-1))
+                    pk.reshape(-1, A.K_MAX, 3), drop[None, :].expand(Tn, B).reshape(-1), prev_ok.reshape(-1))
     x = {k: v.reshape(Tn, B, *v.shape[1:]) for k, v in xb.items()}
     dprev, bprev = ego_key_t(C, *key(g), face_t)
     ex = torch.zeros((Tn, B, M.EXTRA), dtype=torch.float32, device=dev)
     ex.scatter_(2, dprev[..., None], 1.0)
     ex[..., 9:15] = bprev
-    ex.scatter_(2, (16 + Kb)[..., None], 1.0)
+    ex.scatter_(2, (M.EXTRA_K0 + Kb)[..., None], 1.0)
     ex[..., 15] = x["ext_ok"]
+    bf = back.to(torch.float32)
+    ex[..., M.EXTRA_LAG] = bf / M.LAG_SCALE
+    ex[..., M.EXTRA_LAG_HI] = (bf > 4).to(torch.float32)
     if spans is not None:
         ex[..., :15] = torch.where(spans[..., None], 0.0, ex[..., :15])
         pz = spans & (Kb > 0)
-        x["pend"][..., 4:] = torch.where(pz[..., None], 0.0, x["pend"][..., 4:])
+        slot = torch.as_tensor(A.PEND_SLOT_MASK, device=dev)
+        x["pend"] = torch.where(pz[..., None] & slot, 0.0, x["pend"])
     x["extra"] = ex
     return x, tg
+
+
+def pending_targets_t(K, off):
+    """delay_v13.pending_targets on device: [B, T, K_MAX] label-frame offsets of the pending keys."""
+    B, T = K.shape
+    u = off + K
+    q = torch.arange(A.K_MAX, device=K.device)[None, None, :]
+    j = torch.arange(T, device=K.device)[None, :, None] - K[:, :, None] + q
+    uj = torch.gather(u[:, :, None].expand(B, T, A.K_MAX), 1, j.clamp(0, T - 1))
+    return torch.where(j >= 0, uj, u[:, :1, None] + j) + 1
 
 
 def windows_from_cpu(rows, wins, chunk, copycat, device):
@@ -1233,6 +1342,10 @@ def windows_from_cpu(rows, wins, chunk, copycat, device):
         m = np.stack([BC.copycat_spans(chunk, copycat, w[5]) if (len(w) > 5 and w[5] >= 0) else np.zeros(chunk, bool)
                       for w in wins], 1)
         spans = torch.as_tensor(m, device=device)
+    if any(len(w) > 6 and w[6] is not None for w in wins):
+        dp = {k: torch.as_tensor(np.stack([np.asarray(w[6][k]) for w in wins]), device=device) for k in ("K", "off", "lag")}
+        dp["net"] = torch.as_tensor(np.array([bool(w[6]["net"]) for w in wins]), device=device)
+        return r, start, dp, drop, hz, spans
     return r, start, K, drop, hz, spans
 
 
@@ -1283,6 +1396,9 @@ class GpuData:
         self.idx.cap = float(cap)
         self.setup["index_s"] = round(time.time() - t_idx, 1)
         self.chunk, self.batch, self.seed = chunk, batch, seed
+        self._rows_of = {}
+        for ri in self.idx.train:
+            self._rows_of.setdefault(self.idx.rows[ri][0], []).append(ri)
         blocks = self.bs.blocks
         self.plan = plan_dtypes(blocks)
         cap_f = max(b.n_frames for b in blocks)
@@ -1297,6 +1413,9 @@ class GpuData:
         self.rotate_every = (rotate_every or ROTATE_DEFAULT) if n < len(blocks) else 0
         self.order = block_order(len(blocks), seed)
         self.S = DeviceStore(device, n, cap_f, cap_o, cap_b, seed, self.plan)
+        t_res = time.time()
+        self.setup["pinned_gib"] = round(self.S.reserve_host(blocks) / 2 ** 30, 1)
+        self.setup["pinned_s"] = round(time.time() - t_res, 1)
         self.r = start_step // self.rotate_every if self.rotate_every else 0
         self.slot_of_block = resident_at(self.r, n, self.order)
         self.weights = {}
@@ -1311,16 +1430,50 @@ class GpuData:
         self._thread, self._staged, self._err = None, None, None
         self._threading = threading
         self.wait_seconds = 0.0
+        self.rotation_seconds = 0.0
         if self.prefetch:
             self._start_prefetch()
 
+    def block_weights(self, k):
+        """{row: start weights x player weight} of block k's training rows, = Index._start_weights per row, from one
+        sequential read of the block's weather / bullet / opponent-action columns (vectorized; the per-row memmap
+        slices were seconds of GIL-holding Python per block on a network disk)."""
+        idx, b = self.idx, self.bs.blocks[k]
+        rows = list(self._rows_of.get(k, ()))
+        from .bc_v13 import label_store
+        st = label_store(b, self.seed) if idx.bullet_w else None
+        if idx.bullet_w and st is None:                    # no store: the per-row reference path
+            return {ri: idx._start_weights(ri) * idx.rows[ri][7] for ri in rows}
+        wf = BC.weather_weight(np.asarray(b.cache.frame_meta[:, 0]), *idx.weather_w) if idx.weather_w else None
+        q = None
+        if idx.bullet_w:
+            y = np.asarray(st["bullet"], np.int8)
+            att = np.asarray(b.cache.p_u16[:, :, 0], np.int64)
+            att = (att >= 300) & (att < 700)
+            yok = (y >= 0) & (y <= 1)
+            q = np.stack((yok[:, 0] & ~att[:, 1], yok[:, 1] & ~att[:, 0]), 1)
+        mid = idx.chunk // 2
+        out = {}
+        for ri in rows:
+            _, _, f0, _, s, ss, se, pw, _ = idx.rows[ri]
+            n = se - ss - idx.need + 1
+            wt = np.ones(n)
+            if wf is not None:
+                wt = wt * wf[f0 + ss + mid:f0 + ss + mid + n]
+            if q is not None:
+                cs = np.r_[0, np.cumsum(q[f0 + ss:f0 + se, s])]
+                hit = cs[np.arange(n) + idx.chunk] - cs[np.arange(n)] > 0
+                wt = wt * np.where(hit, idx.bullet_w, 1.0)
+            out[ri] = np.minimum(wt, idx.cap) * pw
+        return out
+
     def _stage(self, k):
         t0 = time.time()
-        w = {}
-        for ri in self.idx.train:
-            if self.idx.rows[ri][0] == k:
-                w[ri] = self.idx._start_weights(ri) * self.idx.rows[ri][7] if (self.idx.weather_w or self.idx.bullet_w) \
-                    else np.ones(self.idx.rows[ri][6] - self.idx.rows[ri][5] - self.idx.need + 1) * self.idx.rows[ri][7]
+        if self.idx.weather_w or self.idx.bullet_w:
+            w = self.block_weights(k)
+        else:
+            w = {ri: np.ones(self.idx.rows[ri][6] - self.idx.rows[ri][5] - self.idx.need + 1) * self.idx.rows[ri][7]
+                 for ri in self._rows_of.get(k, ())}
         tw = time.time() - t0
         st = self.S.stage(self.bs.blocks[k], w, threads=self.stage_threads)
         st.timing.update(weights_s=round(tw, 2), total_s=round(time.time() - t0, 2), block=k)
@@ -1346,6 +1499,7 @@ class GpuData:
 
     def rotate(self):
         """Rotation r + 1: the block leaving the window gives its slot to the incoming one."""
+        t_rot = time.time()
         r = self.r + 1
         k, slot = self._incoming(r)
         staged = None
@@ -1373,9 +1527,16 @@ class GpuData:
             print(json.dumps(dict(rotation=r, block=k, slot=slot, stage=staged.timing, commit_s=round(time.time() - tc, 2),
                                   wait_total_s=round(self.wait_seconds, 1))), flush=True)
         assert self.slot_of_block == resident_at(r, self.S.n_slots, self.order)
+        t_rows = time.time()
         self.sampler = DeviceSampler(self.S, self.idx, self.slot_of_block, self.chunk, self.seed, self.weights)
+        rows_s = time.time() - t_rows
         if self.prefetch:
             self._start_prefetch()
+        dt = time.time() - t_rot
+        self.rotation_seconds += dt                       # everything the training thread spent on this rotation
+        if self.verbose:
+            print(json.dumps(dict(rotation_main_s=round(dt, 2), rows_s=round(rows_s, 2),
+                                  host_allocs=self.S.host_allocs)), flush=True)
 
     def cuts_for(self, step):
         """Host ints of the GRU reset steps of `step`'s batch (forward_chunk(cuts=...): no device sync), or None."""

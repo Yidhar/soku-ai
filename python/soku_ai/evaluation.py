@@ -218,13 +218,24 @@ def eval_worker_jobs(
     if is_real_env and stagger_rank > 0:
         sleep(min(int(stagger_rank), 15) * LAUNCH_STAGGER_SECONDS)
 
-    for index, kind, character, rival in jobs:
+    base_p1_char, base_target_char, base_p1_input_delay = p1_char, target_char, p1_input_delay
+    for job in jobs:
+        # A job may carry a 5th item, per-job options (the league evaluator): p1_char / target_char override the
+        # call's; p1_k / p2_k set a v13 player's own-input delay K for this match (ignored for older models).
+        index, kind, character, rival = job[:4]
+        opts = job[4] if len(job) > 4 and job[4] else {}
+        p1_char = int(opts.get("p1_char", base_p1_char))
+        target_char = opts.get("target_char", base_target_char)
+        p1_input_delay = base_p1_input_delay
+        if p1_v13 and opts.get("p1_k") is not None:
+            p1_input_delay = int(opts["p1_k"])
         p2_delay = p2_delay_min = None
         p2_input_delay = 0
         p2_expose = False
         p2_holds = (1, 2, 3, 6)
         p2_v8 = False
         p2_v12 = {}
+        p2_v13 = False
         opp_spec = None
         opp_elo_t = torch.tensor([2200.0], dtype=torch.float32)
         opponent = ow = ock = None
@@ -245,6 +256,7 @@ def eval_worker_jobs(
             p2_delay, p2_delay_min = checkpoint_delay(ock)
             p2_input_delay = checkpoint_input_delay(ock)
             opp_fv = opponent.feature_version
+            p2_v13 = opp_fv >= 13
             p2_v8 = (opp_fv >= 8)
             p2_expose = p2_v8
             p2_holds = checkpoint_hold_durations(ock)
@@ -283,10 +295,24 @@ def eval_worker_jobs(
             if v12:
                 if v12.get("ext"):
                     script_kw["ext"] = True
-        if p1_v13:
+        if p1_v13 or p2_v13:
             script_kw["ext"] = True
         p1_in_delay = int(p1_v12.get("input_delay", 0)) if p1_v12 else (int(getattr(net, "input_delay", 0)) if p1_v13 else 0)
         p2_in_delay = int(p2_v12.get("input_delay", 0)) if p2_v12 else 0
+        if p1_v13:
+            p1_in_delay = p1_input_delay          # the env's K (per-job override or the checkpoint's)
+        if p2_v13 and opts.get("p2_k") is not None:
+            p2_input_delay = int(opts["p2_k"])    # V13Side reads the env's K itself
+        # delay-8: v13 sides observe with their checkpoint's lag process; opts p1_kproc / p2_kproc = True gives a side
+        # trained for it the per-frame K process (otherwise its K is fixed: the checkpoint's or p1_k / p2_k)
+        from .policy import checkpoint_delay8, checkpoint_delay_process
+        for k, ck_side, is13 in (("p1", ck, p1_v13), ("p2", ock, p2_v13)):
+            if not is13 or ck_side is None:
+                continue
+            if checkpoint_delay_process(ck_side):
+                script_kw[f"{k}_delay_process"] = checkpoint_delay_process(ck_side)
+            if opts.get(f"{k}_kproc") and checkpoint_delay8(ck_side):
+                script_kw[f"{k}_input_delay_process"] = True
         two = bool(rival) or script is not None
         for attempt in range(1, max_attempts + 1):
             cand = HeadlessBattleEnv(
@@ -335,13 +361,16 @@ def eval_worker_jobs(
         with env:
             proc = env.proc
             lv13, lv_seq = None, None
+            if p2_v13:
+                from .ppo_v13 import V13Side
+                o13 = V13Side(opponent, 1)
             while True:
                 me = view[0] if two else view
                 face0 = me.players[0].face
                 if p1_v13:
                     # v13 applies the observation delay itself on the true frames (as in rollout.py)
                     from .live_v13 import LiveV13
-                    from .ppo_v13 import gru_extra, pack
+                    from .ppo_v13 import current_input_delay, eff_lag, gru_extra, pack
                     buf = env.buffers[0]
                     true_f = info["critic"]
                     if lv13 is None:
@@ -351,9 +380,10 @@ def eval_worker_jobs(
                             lv13.new_segment()
                         lv13.push(true_f, info.get("ext_now"))
                         lv_seq = true_f.seq
-                    pend13 = tuple(env.pending_keys(0))[:p1_in_delay] if p1_in_delay else ()
-                    xa = lv13.features(0, buf.lag, p1_in_delay, pend13)
-                    fa = pack(xa, gru_extra(true_f, 0, xa["ext_ok"][0], p1_in_delay))
+                    k_now = current_input_delay(env, 0, p1_in_delay)   # may change within a round
+                    pend13 = tuple(env.pending_keys(0))[:k_now] if k_now else ()
+                    xa = lv13.features(0, buf.lag, k_now, pend13)
+                    fa = pack(xa, gru_extra(true_f, 0, xa["ext_ok"][0], k_now, eff_lag(buf)))
                     enc_me = net.encode_actor([torch.from_numpy(fa)])
                     h, feat_me = net.actor_step(enc_me, h=h)
                     ego, command, _ = net.act(feat_me, face0, temperature=temperature, greedy=greedy)
@@ -421,7 +451,13 @@ def eval_worker_jobs(
                 if rival:
                     them = view[1]
                     face1 = them.players[1].face
-                    if p2_v8:
+                    if p2_v13:
+                        # v13 opponent: its own live features on the true frames (V13Side), like player 1 above
+                        oh, o_feat = o13.step(env, info, oh)
+                        oego, reply, _ = opponent.act(
+                            o_feat, face1, greedy=greedy,
+                            temperature=opp_spec.temperature if opp_spec else opponent_temperature(ock))
+                    elif p2_v8:
                         otracker.update(them, 1)
                         enc_opp = opponent.encode_actor(features(
                             them, 1, "cpu", opp_fv, tracker=otracker,
@@ -538,6 +574,9 @@ def eval_worker_jobs(
             kind=kind,
             opponent=character,
             target=str(rival) if rival else None,
+            p1_char=p1_char,
+            p1_k=p1_input_delay if p1_v13 else None,
+            p2_k=p2_input_delay if p2_v13 else None,
             score=score,
             frames=m.frames,
             pid=proc.pid,
@@ -653,8 +692,8 @@ def evaluate(
     start = perf_counter()
     if worker_ids is not None:
         wids = list(worker_ids)
-        if not wids or any(not 0 <= int(w) < 64 for w in wids):
-            raise ValueError("worker_ids must be non-empty ints in 0..63")
+        if not wids or any(not 0 <= int(w) < 128 for w in wids):
+            raise ValueError("worker_ids must be non-empty ints in 0..127")
         n = min(len(wids), matches)
         wids = wids[:n]
     else:
@@ -747,6 +786,51 @@ def evaluate(
     return out
 
 
+def evaluate_jobs(
+    checkpoint,
+    jobs,
+    workers=2,
+    *,
+    worker_ids=None,
+    difficulty=3,
+    seed=7,
+    temperature=1.,
+    prod_opponent_parity=None,
+    infer_elo=None,
+    script_com=False,
+    script_ext=False,
+):
+    """Play an explicit list of BO3 jobs (index, kind, opponent character, rival path or None, options) with
+    `checkpoint` as player 1 and return their rows sorted by index (the league evaluator, scripts/run_v13_league.py).
+    options: p1_char / target_char / p1_k / p2_k per job (eval_worker_jobs). No opponent vetting: the caller picks
+    its opponents (BC anchors included) on purpose. Rival-less jobs play the COM, or the scripted AI with
+    script_com."""
+    jobs = [tuple(j) for j in jobs]
+    if not jobs:
+        return []
+    if worker_ids is not None:
+        wids = [int(w) for w in worker_ids]
+        if not wids or any(not 0 <= w < 128 for w in wids):
+            raise ValueError("worker_ids must be non-empty ints in 0..127")
+    else:
+        if not 1 <= workers <= 64:
+            raise ValueError("workers must be in 1..64")
+        wids = list(range(workers))
+    n = min(len(wids), len(jobs))
+    with ProcessPoolExecutor(n) as pool:
+        futures = [
+            pool.submit(
+                eval_worker_jobs, str(checkpoint), wids[k], jobs[k::n], difficulty, False, False, seed,
+                temperature, 1., 0, None, 1., prod_opponent_parity, infer_elo, 0., 0., 0., k,
+                **(dict(script_com=True) if script_com else {}),
+                **(dict(script_ext=True) if script_ext else {}),
+            )
+            for k in range(n)
+        ]
+        data = sorted((item for fut in futures for item in fut.result()), key=lambda p: p[0]["index"])
+    return [row for row, _, _ in data]
+
+
 def evaluate_suite(
     checkpoint,
     *,
@@ -812,8 +896,8 @@ def evaluate_suite(
     total_matches = len(typed_jobs)
     if worker_ids is not None:
         wids = [int(w) for w in worker_ids]
-        if not wids or any(not 0 <= w < 64 for w in wids):
-            raise ValueError("worker_ids must be non-empty ints in 0..63")
+        if not wids or any(not 0 <= w < 128 for w in wids):
+            raise ValueError("worker_ids must be non-empty ints in 0..127")
         n = min(len(wids), total_matches)
         wids = wids[:n]
     else:

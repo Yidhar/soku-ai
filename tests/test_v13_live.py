@@ -60,9 +60,30 @@ def test_live_equals_batched(mi):
             pend = [tuple(int(v) for v in rng.integers(-1, 2, 3)) for _ in range(K)]
             drop = bool(rng.random() < 0.05)
             want = A.assemble(b, [g], [side], [go], [ready], [K],
-                              np.array([pend + [(0, 0, 0)] * (3 - K)], np.int64), [drop])
+                              np.array([pend + [(0, 0, 0)] * (3 - K)], np.int64), [drop],
+                              opp_prev_ok=[go - 1 >= f0 + cur[0]])
             got = lv.features(side, lag, K, pend, ext_drop=drop)
             for key, v in want.items():
                 assert np.array_equal(v, got[key]), (key, t, side, np.abs(np.asarray(v, float) - np.asarray(got[key], float)).max())
             checked += 1
         assert checked > 50
+
+
+def test_vertical_columns_world_up_on_real_frames():
+    """Opponent clearly airborne above me (real block frames): dy, hurt-center / top / bottom differences and both
+    extrapolated heights are all > 0 (world-up, box y converted from screen space); live == assemble checked above."""
+    b = _setup()
+    c, x = b.cache, b.x
+    g = np.arange(b.n_frames)
+    my = np.asarray(c.p_f32[g, 0, 1], np.float64)
+    oy = np.asarray(c.p_f32[g, 1, 1], np.float64)
+    nh = np.asarray(x.p_n_hurt[g], np.int64)
+    cand = np.nonzero((oy - my > 150) & (my == 0) & np.asarray(x.ok[g], bool) & (nh[:, 0] > 0) & (nh[:, 1] > 0))[0]
+    assert len(cand) > 10
+    pick = cand[:: max(1, len(cand) // 40)][:40]
+    xs = A.assemble(b, pick, np.zeros(len(pick), np.int64), pick, np.ones(len(pick), bool))
+    v = xs["rel"][:, A.REL_DIM_OLD:]
+    col = {n: i for i, n in enumerate(A.VERT_COLS)}
+    for n in ("v_dy", "v_hurt_center_d", "v_hurt_top_d", "v_hurt_bot_d", "v_opp_y_now_d"):
+        assert (v[:, col[n]] > 0).all(), n
+    assert (v[:, col["v_hurt_ok"]] == 1).all() and (v[:, col["v_opp_air"]] == 1).all() and (v[:, col["v_me_air"]] == 0).all()

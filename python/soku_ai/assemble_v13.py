@@ -10,7 +10,9 @@ Output (numpy; widths in GROUP_DIMS):
   rel             relative geometry, crush / combo window, fighter box distances (features_v13.geometry), 32-dim
                   enemy threat radar (features_v13.threat.threat_radar)
   card            5 slots x 10 (mine), 5 x 10 (opponent), 8 gauge dims
-  pend            input-delay one-hot (4) + K_MAX = 3 slots x 15 (ego direction 9 + buttons 6)
+  pend            input-delay K one-hot + K_MAX = 8 slots x 15 (ego direction 9 + buttons 6), laid out so that the
+                  v13.0-v13.2 layout (K 0..3: one-hot 4 + 3 slots) is its first 49 columns:
+                  [K=0..3 (4)] [slots 0..2 (45)] [K=4..8 (5)] [slots 3..7 (75)] = 129 (pend_k_col / pend_slot_col)
   weather         5 state dims of the spec + effects of the active weather (weather_table) + effects of the forecast
   ids             int64 [N, 4]: act row (me), act row (opp, 0 unknown), char + 1 (me), char + 1 (opp, 0 unknown)
   card_idx        int64 [N, 10]: card rows, my 5 slots then the opponent's
@@ -37,7 +39,8 @@ from .weather_table import AURORA, CLEAR, CLOUDY, EFFECT_TABLE, EFFECTS, N_WEATH
 
 E_ENEMY = 24
 E_BACK = 32
-K_MAX = 3
+K_MAX = 8                 # own input delay K 0..8 (delay-8; v13.0-v13.2 had 3, see PEND_DIM)
+K_MAX_OLD = 3
 X_MAX = 1280.0
 KN_POSE = 28
 OPP_SKILLS = "all"      # skill levels change only through card uses both players see; "revealed": used slots only
@@ -442,11 +445,37 @@ RADAR_NAMES = tuple(n.replace("_height", "_guard_req") for n in TH.RADAR_COLS)
 REL_COLS = (("dx", "dy", "adx", "dist", "rvx", "rvy", "me_facing_opp", "opp_facing_me", "me_wall", "opp_wall",
              "me_back_room", "opp_known", "opp_spirit_lt200", "opp_spirit_lt250_blocking", "me_combo_hits",
              "opp_combo_hits") + tuple(f"box_{c}" for c in GEO.FIGHTER_BOX_COLS) + RADAR_NAMES)
+# vertical aim (v13 "vert", 2026-12-12): world-up (ground 0, up positive; screen-space box y = -world y), / VERT_SCALE
+VERT_COLS = ("v_dy", "v_ady", "v_me_air", "v_opp_air", "v_hurt_center_d", "v_hurt_top_d", "v_hurt_bot_d", "v_hurt_ok",
+             "v_opp_y_now_d", "v_opp_y_h6_d")
+VERT_SCALE = 160.0
+VERT_CLIP = 3.0
+VERT_HORIZON = 6                 # frames after "now" of the second extrapolated opponent height (a typical startup)
+STAND_BOX_H = 196.0              # fallback hurt box without boxes: a standing body over the fighter's y
+REL_COLS = REL_COLS + VERT_COLS
 REL_DIM = len(REL_COLS)
+REL_DIM_OLD = REL_DIM - len(VERT_COLS)
 CARD_SLOT = ("valid", "cost", "can_cast", "system", "skill", "spell", "f_defense", "f_resource", "f_offense",
              "f_mobility")
 CARD_DIM = 2 * 5 * len(CARD_SLOT) + 8
-PEND_DIM = 4 + K_MAX * 15
+PEND_DIM_OLD = 4 + K_MAX_OLD * 15                       # 49: the v13.0-v13.2 block = the first 49 columns
+PEND_DIM = PEND_DIM_OLD + (K_MAX - K_MAX_OLD) * 16       # + K one-hot 4..8 + slots 3..7 = 129
+
+
+def pend_k_col(K):
+    """Column of the K one-hot in the pend block (K 0..3 where v13.2 had them, 4..8 after the old block)."""
+    K = np.asarray(K)
+    return np.where(K <= K_MAX_OLD, K, PEND_DIM_OLD + K - (K_MAX_OLD + 1))
+
+
+def pend_slot_col(j):
+    """First column of pending slot j (15 wide: ego direction 9 + buttons 6)."""
+    return 4 + 15 * j if j < K_MAX_OLD else PEND_DIM_OLD + (K_MAX - K_MAX_OLD) + 15 * (j - K_MAX_OLD)
+
+
+PEND_SLOT_MASK = np.zeros(PEND_DIM, bool)                # the slot columns (copycat blanking keeps the K one-hot)
+for _j in range(K_MAX):
+    PEND_SLOT_MASK[pend_slot_col(_j):pend_slot_col(_j) + 15] = True
 WEATHER_DIM = 5 + 2 * len(EFFECTS)
 _F_DEF = ("defense_escape", "guard_cancel", "guard_pushback", "bullet_shield", "armor")
 _F_RES = ("spirit", "defense_buff", "speed_buff", "attack_buff", "heal", "card_draw", "special_stack")
@@ -464,6 +493,43 @@ def _card_func_table():
 _CARD_FUNC = _card_func_table()
 
 
+def hurt_extent(hb, n, y):
+    """World-up hurt extent of fighters: (top, bottom, center, has) from screen-space boxes hb [N, 5, 4] (l, t, r, b;
+    world y = -screen y) of which the first n are valid; without boxes a STAND_BOX_H body over y."""
+    hb = np.asarray(hb, np.float64)
+    n = np.minimum(np.asarray(n, np.int64), 5)
+    on = np.arange(5)[None, :] < n[:, None]
+    has = n > 0
+    top = np.where(has, np.where(on, -hb[:, :, 1], -np.inf).max(1), y + STAND_BOX_H)
+    bot = np.where(has, np.where(on, -hb[:, :, 3], np.inf).min(1), y)
+    return top, bot, (top + bot) / 2.0, has
+
+
+def opp_height_pred(oy, ovy, ovy_prev, prev_ok, t):
+    """Opponent height t frames after its observed frame: y + t vy + g t (t + 1) / 2 (Soku: vy' = vy + g, y' = y + vy'),
+    g = vy - vy_prev of the observed frame clamped to [-1, 0] (0 without a previous frame), never below ground."""
+    g = np.where(prev_ok, np.clip(ovy - ovy_prev, -1.0, 0.0), 0.0)
+    return np.maximum(oy + t * ovy + g * t * (t + 1) / 2.0, 0.0)
+
+
+def vert_features(my, oy, ovy, ovy_prev, prev_ok, lag, me_hurt, opp_hurt, ext_both, kk):
+    """The VERT_COLS block [N, 10] (shared by assemble / live; gpu_pipe_v13.vert_features_t mirrors it). my, oy: world y
+    of me (now) and the observed opponent (lag frames old); me_hurt / opp_hurt: hurt_extent tuples; kk: opp known."""
+    c = lambda v: np.clip(v / VERT_SCALE, -VERT_CLIP, VERT_CLIP)
+    dy = oy - my
+    mt, mb, mc, mh = me_hurt
+    ot, ob, oc, oh = opp_hurt
+    ok = ext_both & mh & oh
+    lag = np.asarray(lag, np.float64)
+    out = np.stack((c(dy), np.minimum(np.abs(dy) / VERT_SCALE, VERT_CLIP), (my > 0).astype(np.float64),
+                    (oy > 0).astype(np.float64), c(oc - mc), c(ot - my), c(ob - my), ok.astype(np.float64),
+                    c(opp_height_pred(oy, ovy, ovy_prev, prev_ok, lag) - my),
+                    c(opp_height_pred(oy, ovy, ovy_prev, prev_ok, lag + VERT_HORIZON) - my)), 1)
+    keep_me = np.zeros(len(VERT_COLS), bool)
+    keep_me[VERT_COLS.index("v_me_air")] = True
+    return np.where(keep_me[None, :], out, out * np.asarray(kk, np.float64)[:, None])
+
+
 def _hand(cards, cidx, cost, ok_mask):
     has = cards < T.NO_CARD
     n = has.sum(1)
@@ -479,11 +545,13 @@ GROUP_DIMS = dict(self=FIGHTER_DIM + NA + KN_POSE, opp=FIGHTER_DIM + NA + KN_POS
 
 
 def assemble(block, g_me, sides, g_opp=None, ready=None, K=None, pend=None, ext_drop=None, knowledge_version=None,
-             weather_override=None, drop_enemy_px=None):
+             weather_override=None, drop_enemy_px=None, opp_prev_ok=None):
     """See the module doc. pend: world keys (kx, ky, btn) int [N, K_MAX, 3] of the decided-but-not-executed queue,
     oldest first (rows >= K ignored). ext_drop: bool [N] -> treat the sample as having no extension packets.
     Counterfactual probes: weather_override = (weather, displayed, counter) arrays [N]; drop_enemy_px: enemy objects
-    whose attack box edge (or anchor without boxes) is closer than this are removed from both pools and the radar."""
+    whose attack box edge (or anchor without boxes) is closer than this are removed from both pools and the radar.
+    opp_prev_ok: bool [N] -> the frame before the observed opponent frame belongs to the same segment (its vy enters
+    the height extrapolation); default: inside the same match."""
     from .wire_cache_v12 import knowledge_block_from_cache
     c, x = block.cache, block.x
     g_me = np.asarray(g_me, np.int64)
@@ -554,7 +622,15 @@ def assemble(block, g_me, sides, g_opp=None, ready=None, K=None, pend=None, ext_
     F, Fxy = _fctx_batch(block, g_me, g_opp, sides, opp_known)
     me4 = np.stack((mx, my, mvx, mvy), 1)
     radar_s, pools = object_section(of, raw, ochar, oxyv, samp, own, oside, F, Fxy, me4, face, N, drop_enemy_px)
-    rel = np.concatenate((geo_rel, fb, radar_s), 1)
+    # vertical aim: me now, the opponent from its observed frame, lag = g_me - g_opp
+    if opp_prev_ok is None:
+        opp_prev_ok = (g_opp - 1) >= block.match_start[block.match_of(g_opp)]
+    opp_prev_ok = np.asarray(opp_prev_ok, bool)
+    ovy_prev = np.asarray(c.p_f32[np.maximum(g_opp - 1, 0), opp, 3], np.float64)
+    vert = vert_features(my, oy, ovy, ovy_prev, opp_prev_ok, g_me - g_opp,
+                         hurt_extent(x.p_hurt[g_me, sides], np.where(ext_me, x.p_n_hurt[g_me, sides], 0), my),
+                         hurt_extent(x.p_hurt[g_opp, opp], np.where(ext_op, x.p_n_hurt[g_opp, opp], 0), oy), both, kk)
+    rel = np.concatenate((geo_rel, fb, radar_s, vert), 1)
     obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask = pools
 
     # cards (hands are on the HUD: the opponent's from g_me)
@@ -603,14 +679,15 @@ def assemble(block, g_me, sides, g_opp=None, ready=None, K=None, pend=None, ext_
 
     # pending keys
     pd = np.zeros((N, PEND_DIM), np.float32)
-    pd[rows, np.clip(K, 0, 3)] = 1.0
+    pd[rows, pend_k_col(np.clip(K, 0, K_MAX))] = 1.0
     if pend is not None:
         pend = np.asarray(pend, np.int64)
-        for j in range(K_MAX):
+        for j in range(min(K_MAX, pend.shape[1])):
             on = K > j
             d, b = ego_key(pend[:, j, 0], pend[:, j, 1], pend[:, j, 2], face)
-            pd[on, 4 + 15 * j + d[on]] = 1.0
-            pd[on, 4 + 15 * j + 9:4 + 15 * (j + 1)] = b[on]
+            col = pend_slot_col(j)
+            pd[on, col + d[on]] = 1.0
+            pd[on, col + 9:col + 15] = b[on]
     ids = np.stack((T.act_index(me_char, c.p_u16[g_me, sides, 0]),
                     np.where(opp_known, T.act_index(np.asarray(c.p_i8[g_opp, opp, 1], np.int64), opp_act), 0),
                     me_char + 1, np.where(opp_known, op_char + 1, 0)), 1).astype(np.int64)
@@ -644,7 +721,7 @@ def _fctx_batch(block, g_me, g_opp, sides, opp_known):
     return F, Fxy
 
 
-def object_section(of, raw, ochar, oxyv, samp, own, oside, F, Fxy, me4, face, N, drop_enemy_px=None):
+def object_section(of, raw, ochar, oxyv, samp, own, oside, F, Fxy, me4, face, N, drop_enemy_px=None, radar_only=False):
     """Object tokens, pools and the scaled radar from per-object arrays (shared by the batched and the live path):
     of = OBJ_FIELDS int arrays [E], raw = geometry.GEO_RAW_COLS rows, ochar / oxyv / samp / own / oside per object,
     F / Fxy the trigger context [N, 2, ...], me4 [N, 4] my (x, y, vx, vy), face [N]."""
@@ -656,13 +733,16 @@ def object_section(of, raw, ochar, oxyv, samp, own, oside, F, Fxy, me4, face, N,
         samp, own, oside, raw, ochar, oxyv, geo = (a[keep] for a in (samp, own, oside, raw, ochar, oxyv, geo))
         of = {k: v[keep] for k, v in of.items()}
     live = TH.live_threat(raw, own)
-    ct = TH.contact_inputs(raw)
     o = lambda n: of[n]
-    kn, act3, trig = _object_knowledge(of, raw, ochar, samp, oside, F, Fxy, oxyv)
     graze = (o("attack_flags") >> 22) & 1
     radar = TH.threat_radar(live, graze, geo[:, 1], geo[:, 2], geo[:, 5], geo[:, 9], samp, N,
                             third_values=guard_requirement(o("attack_flags")), **TH.SPEC_RADAR)
     radar_s = scale_radar(radar)
+    if radar_only:
+        # the radar (part of `rel`) without the token pools: what the PPO critic's stems read
+        return radar_s, _empty_pools(N)
+    ct = TH.contact_inputs(raw)
+    kn, act3, trig = _object_knowledge(of, raw, ochar, samp, oside, F, Fxy, oxyv)
     gs = geo.copy()
     gs[:, 1] /= X_MAX; gs[:, 2] /= 1000.0; gs[:, 3] /= 128.0; gs[:, 4] /= 128.0; gs[:, 5] /= X_MAX
     gs[:, 6] /= 32.0; gs[:, 7] /= 32.0; gs[:, 8] /= 32.0
@@ -681,6 +761,12 @@ def object_section(of, raw, ochar, oxyv, samp, own, oside, F, Fxy, me4, face, N,
     bg = ~threat & (o("active") != 0)
     pb = _pad(samp[bg], edge[bg], tok[bg], oact[bg], N, E_BACK)
     return radar_s, pe + pb
+
+
+def _empty_pools(N):
+    """All-padding enemy / background pools (radar_only object sections)."""
+    return (np.zeros((N, E_ENEMY, OBJ_DIM), np.float32), np.zeros((N, E_ENEMY), np.int64), np.zeros((N, E_ENEMY), bool),
+            np.zeros((N, E_BACK, OBJ_DIM), np.float32), np.zeros((N, E_BACK), np.int64), np.zeros((N, E_BACK), bool))
 
 
 def _object_knowledge(of, raw, ochar, samp, oside, F, Fxy, oxyv):

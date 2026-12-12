@@ -43,6 +43,7 @@ import torch
 import torch.nn.functional as F
 
 from . import assemble_v13 as A
+from . import delay_v13
 from . import model_v13 as M
 from .blocks_v13 import BlockSet, find_blocks
 
@@ -118,7 +119,7 @@ class Index:
 
     def __init__(self, bs: BlockSet, chunk, val_frac=0.05, seed=0, player_cap=300, min_len=None,
                  weather_w=(WEATHER_HI, WEATHER_OTHER), copycat=(COPYCAT_COVER, COPYCAT_SPAN), h_zero=H_ZERO,
-                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP, reset_cut=RESET_CUT):
+                 ext_drop=0.05, bullet_w=BULLET_OVERSAMPLE, cap=OVERSAMPLE_CAP, reset_cut=RESET_CUT, delay8=None):
         """Training-window knobs (validation windows ignore them): weather_w = (hi, other) oversampling of the
         window's middle-frame weather (None: off), bullet_w = oversampling of windows with a true enemy-object
         contact within 12 frames while the opponent's body is not attacking (None / 1: off), the product capped at
@@ -136,7 +137,10 @@ class Index:
         if reset_cut not in RESET_CUTS:
             raise ValueError(f"reset_cut {reset_cut!r}: one of {RESET_CUTS}")
         self.reset_cut = reset_cut
-        need = (min_len or chunk + A.K_MAX + 2)
+        # delay8 = (share of netplay-lag windows, share of windows with a K step) or None: training windows draw the
+        # delay-8 processes (delay_v13.window_processes: K 0..8 per decision, walk / netplay lag); None = v13.2
+        self.delay8 = tuple(delay8) if delay8 else None
+        need = (min_len or chunk + (A.K_MAX + 4 if self.delay8 else A.K_MAX_OLD + 2))
         rows = []
         pid_count = {}
         for k, m in bs.matches():
@@ -244,6 +248,11 @@ class Index:
                 hz = cut                    # every reset window of the step shares the step's cut (other draws unchanged)
             cs = int(rng.integers(0, 1 << 31)) if (self.copycat and not val) else -1
             out.append((ri, start, K, drop, hz, cs))
+        if self.delay8 and not val:
+            # drawn after (and independently of) the v13.2 draws above, so those stay what they were
+            dp = delay_v13.window_processes(np.random.default_rng([seed, step, 8]), B, chunk, *self.delay8)
+            out = [w[:2] + (int(dp["K"][j, 0]),) + w[3:] + (dict(K=dp["K"][j], off=dp["off"][j], net=bool(dp["net"][j]),
+                                                                  lag=dp["lag"][j]),) for j, w in enumerate(out)]
         return out
 
 
@@ -480,21 +489,42 @@ def build_batch(bs, idx, labels, wins, chunk, buf_out=None):
     spans = []
     for k, js in per_block.items():
         block = bs.blocks[k]
-        G, S, GO, RD, KK, PD, DR = [], [], [], [], [], [], []
+        G, S, GO, RD, KK, PD, DR, OP = [], [], [], [], [], [], [], []
         for j in js:
             ri, start, K, drop, hz = wins[j][:5]
             cseed = wins[j][5] if len(wins[j]) > 5 else -1
+            dp = wins[j][6] if len(wins[j]) > 6 else None        # delay-8 processes of this window (or None)
             lab = labels.get(ri)
             ss = idx.rows[ri][5]
-            t = np.arange(start - ss, start - ss + Tn)            # local observation frames
-            u = t + K                                             # K = 0 label frames of these decisions
-            G.append(lab.g_me[t]); GO.append(lab.g_opp[t]); RD.append(lab.ready[t])
-            S.append(np.full(Tn, idx.rows[ri][4])); KK.append(np.full(Tn, K)); DR.append(np.full(Tn, drop))
+            t0 = start - ss
+            if dp is None:
+                Kt = np.full(Tn, K)
+                t = np.arange(t0, t0 + Tn)                        # local observation frames
+                pt = t[:, None] + 1 + np.arange(A.K_MAX)[None, :] # world keys recorded at t+1 .. t+K
+            else:
+                Kt = np.asarray(dp["K"], np.int64)
+                t = t0 + np.asarray(dp["off"], np.int64)          # observation frames (a -1 step skips one)
+                pt = t0 + delay_v13.pending_targets(Kt[None], np.asarray(dp["off"])[None])[0]
+            u = t + Kt                                            # K = 0 label frames of these decisions
+            if dp is not None and dp["net"]:
+                # netplay-like lag: the opponent of frame t is the segment frame t - L (warm-up: the first frame)
+                Lt = np.asarray(dp["lag"], np.int64)
+                go = lab.g_me[t] - np.minimum(Lt, t)
+                rd = t >= Lt
+            else:
+                go, rd = lab.g_opp[t], lab.ready[t]
+            G.append(lab.g_me[t]); GO.append(go); RD.append(rd)
+            OP.append(np.asarray(go) - 1 >= lab.g_me[0])          # vertical extrapolation: previous opp frame in segment
+            S.append(np.full(Tn, idx.rows[ri][4])); KK.append(Kt); DR.append(np.full(Tn, drop))
             pk = np.zeros((Tn, A.K_MAX, 3), np.int64)
-            for q in range(K):
-                f = t + 1 + q                                     # world keys recorded at t+1 .. t+K
-                pk[:, q] = np.stack((lab.kx[f], lab.ky[f], lab.btns[f]), 1)
+            for q in range(A.K_MAX):
+                on = Kt > q
+                if not on.any():
+                    continue
+                f = np.where(on, pt[:, q], t)
+                pk[:, q] = np.where(on[:, None], np.stack((lab.kx[f], lab.ky[f], lab.btns[f]), 1), 0)
             PD.append(pk)
+            back = lab.g_me[t] - go                               # the opponent's age in frames (explicit lag input)
             sup = lab.sup[u]
             put("sup", j, sup)
             put("h_sup", j, lab.h_sup[u] & sup)
@@ -516,7 +546,7 @@ def build_batch(bs, idx, labels, wins, chunk, buf_out=None):
             put("hp60", j, lab.hp60[t])
             put("hp60_ok", j, lab.hp60_ok[t])
             put("bullet", j, lab.bullet[t])
-            put("K", j, K)
+            put("K", j, Kt)
             if hz >= 0:
                 tg["reset"][hz, j] = True
             # onset vs the previous decision (the key executing into the label frame u): a direction change or a
@@ -525,18 +555,19 @@ def build_batch(bs, idx, labels, wins, chunk, buf_out=None):
             put("dchange", j, d_t != d_u)
             put("onset", j, (d_t != d_u) | ((b_t > 0.5) & (b_u < 0.5)).any(1))
             if cseed >= 0:
-                spans.append((j, copycat_spans(Tn, idx.copycat, cseed), K))
+                spans.append((j, copycat_spans(Tn, idx.copycat, cseed), Kt))
             # GRU extra input: the key that executed into frame t (ego), ext flag, K one-hot
             dprev, bprev = A.ego_key(lab.kx[t], lab.ky[t], lab.btns[t], lab.face[t])
             ex = x["extra"][:, j]
             on = dprev >= 0                                       # zeroed frames: no direction one-hot at all
             ex[ar[on], dprev[on]] = 1.0
             ex[:, 9:15] = bprev
-            ex[:, 16 + K] = 1.0
-        G, S, GO, RD = (np.stack(v, 1).reshape(-1) for v in (G, S, GO, RD))
+            ex[ar, M.EXTRA_K0 + Kt] = 1.0
+            ex[:, M.EXTRA_LAG], ex[:, M.EXTRA_LAG_HI] = M.extra_lag(back)
+        G, S, GO, RD, OP = (np.stack(v, 1).reshape(-1) for v in (G, S, GO, RD, OP))
         KK, DR = np.stack(KK, 1).reshape(-1), np.stack(DR, 1).reshape(-1)
         PD = np.stack(PD, 1).reshape(-1, A.K_MAX, 3)
-        xb = A.assemble(block, G, S, GO, RD, KK, PD, DR)
+        xb = A.assemble(block, G, S, GO, RD, KK, PD, DR, opp_prev_ok=OP)
         whole = len(js) == B
         for kk, v in xb.items():
             if whole:
@@ -544,10 +575,12 @@ def build_batch(bs, idx, labels, wins, chunk, buf_out=None):
             else:
                 x[kk][:, js] = v.reshape(Tn, len(js), *v.shape[1:])
     x["extra"][..., 15] = x["ext_ok"]
-    for j, m, K in spans:            # copycat corruption (after assembly filled the pending slots)
+    for j, m, Kt in spans:           # copycat corruption (after assembly filled the pending slots)
         x["extra"][m, j, :15] = 0.0
-        if K > 0:
-            x["pend"][m, j, 4:] = 0.0      # every pending key slot; the K one-hot pend[:4] stays
+        mk = m & (np.broadcast_to(Kt, m.shape) > 0)
+        if mk.any():                     # every pending key slot; the K one-hot stays
+            pj = x["pend"][:, j]
+            pj[np.ix_(mk, A.PEND_SLOT_MASK)] = 0.0
     return x, tg
 
 
@@ -791,12 +824,23 @@ def save(path, net, opt, step, args, extra=None):
     tmp = Path(str(path) + ".tmp")
     from .game_knowledge import KNOWLEDGE_VERSION
     from .protocol import VERSION as WIRE_VERSION
-    config = dict(feature_version=13, wire_version=WIRE_VERSION, delay=4, delay_min=2, input_delay=0,
+    d8 = getattr(args, "delay8", None)
+    # delay-8 models (trained with the netplay lag process, L up to delay_v13.LAG_CAP, and K 0..8) say so: env.Delay /
+    # live use delay_process "mix" with delay = LAG_CAP; v13.2 models keep the walk (4, min 2)
+    lag_cfg = dict(delay=delay_v13.LAG_CAP, delay_min=delay_v13.LAG_MIN, delay_process="mix") if d8 else dict(delay=4, delay_min=2)
+    config = dict(feature_version=13, wire_version=WIRE_VERSION, **lag_cfg, input_delay=0,
                   knowledge_version=KNOWLEDGE_VERSION, infer_elo=2200.0, character=None,
                   v13={k: v for k, v in net.cfg.items() if k != "groups"}, groups=net.cfg.get("groups"))
     torch.save(dict(model=net.state_dict(), opt=opt.state_dict(), step=step, args=vars(args), cfg=net.cfg,
                     config=config, torch_rng=torch.get_rng_state(), **(extra or {})), tmp)
     os.replace(tmp, path)
+
+
+def vertical_slice(rel):
+    """bool [T, B]: |dy| > 60 px or the opponent off the ground (assemble_v13 VERT_COLS of the rel group)."""
+    i_ady = A.REL_DIM_OLD + A.VERT_COLS.index("v_ady")
+    i_air = A.REL_DIM_OLD + A.VERT_COLS.index("v_opp_air")
+    return (rel[..., i_ady] > 60.0 / A.VERT_SCALE) | (rel[..., i_air] > 0.5)
 
 
 def evaluate(net, data, steps, device, amp_dtype):
@@ -807,6 +851,12 @@ def evaluate(net, data, steps, device, amp_dtype):
             x, tg = as_batch(data[s])
             x, tg = to_torch(x, device), to_torch(tg, device)
             _, parts = compute_loss(net, x, tg, pos_weight=1.0, stats=stats)      # true (unweighted) NLL
+            # vertical slice (v4 acceptance): frames with |dy| > 60 px or the opponent off the ground
+            vm = vertical_slice(x["rel"])
+            if bool(vm.any()):
+                _, vp = compute_loss(net, x, dict(tg, sup=tg["sup"] & vm, h_sup=tg["h_sup"] & vm), pos_weight=1.0)
+                parts = dict(parts, **{f"vslice_{k}": vp[k] for k in ("intent", "dir", "btn", "trig", "hold") if k in vp})
+                parts["vslice_frac"] = float(vm.float().mean())
             losses.append(parts)
     net.train()
     res = {k: float(np.mean([p[k] for p in losses if k in p])) for k in losses[0]}
@@ -846,15 +896,23 @@ def solve_bias(z, target, lo=-20.0, hi=20.0, iters=60):
     return 0.5 * (lo + hi)
 
 
-def solve_intent_shift(logits, freq, iters=200):
-    """Per-class logit shift s with mean(softmax(logits + s)) == freq (fixed point of s += log(freq / mean p))."""
+def solve_intent_shift(logits, freq, iters=200, valid=None):
+    """Per-class logit shift s with mean(softmax(logits + s)) == freq (fixed point of s += log(freq / mean p)).
+    valid: bool [C] classes to calibrate (default: freq > 0). The others (e.g. the retired intent 5, which never
+    appears in the labels and is masked when sampling) are left out of the softmax while solving - as the live
+    policy masks them - and get shift 0: chasing a zero (or Laplace-smoothed ~1/N) frequency would push their bias
+    up without bound (+29 on the full run)."""
     lg = logits.double()
-    s = torch.zeros(lg.shape[-1], dtype=torch.float64)
     f = freq.double()
+    valid = (f > 0) if valid is None else torch.as_tensor(valid, dtype=torch.bool)
+    s = torch.zeros(lg.shape[-1], dtype=torch.float64)
+    masked = torch.where(valid, 0.0, float("-inf")).to(torch.float64)
+    ref = int(torch.nonzero(valid)[0])
+    fv = torch.where(valid, f, 1.0)
     for _ in range(iters):
-        p = F.softmax(lg + s, -1).mean(0)
-        s = s + torch.log(f / p.clamp_min(1e-12))
-        s = s - s[0]
+        p = F.softmax(lg + s + masked, -1).mean(0)
+        s = torch.where(valid, s + torch.log(fv / p.clamp_min(1e-12)), 0.0)
+        s = torch.where(valid, s - s[ref], 0.0)
     return s.float()
 
 
@@ -879,9 +937,11 @@ def calibrate(net, data, steps, device="cpu"):
         bl = net.btn_logits(f[direct], t["iy"][direct], t["dir"][direct]).float().cpu()
         for bit, legal in ((BTN_CHANGE, t["legal_change"][direct]), (BTN_SPELL, t["legal_spell"][direct])):
             zb[bit].append(bl[legal.cpu(), bit]); yb[bit].append(t["bits"][direct][legal, bit].cpu())
-    freq = torch.bincount(torch.cat(y_int), minlength=M.N_INTENT).float()
-    freq = (freq + 1.0) / (freq.sum() + M.N_INTENT)
-    shift_i = solve_intent_shift(torch.cat(l_int), freq)
+    cnt = torch.bincount(torch.cat(y_int), minlength=M.N_INTENT).float()
+    valid = cnt > 0                                     # never-labelled classes (intent 5) are not calibrated
+    valid[M.INVALID_INTENT] = False
+    freq = torch.where(valid, cnt / cnt[valid].sum(), 0.0)
+    shift_i = solve_intent_shift(torch.cat(l_int), freq, valid=valid)
     net.h_intent.lin.bias[:M.N_INTENT] += shift_i.to(net.h_intent.lin.bias.device, net.h_intent.lin.bias.dtype)
     shifts = dict(intent=shift_i.tolist())
     for bit in (BTN_CHANGE, BTN_SPELL):
@@ -895,6 +955,70 @@ def calibrate(net, data, steps, device="cpu"):
     return shifts
 
 
+def average_precision(p, y):
+    o = np.argsort(-np.asarray(p))
+    yy = np.asarray(y, np.float64)[o]
+    tp = np.cumsum(yy)
+    return float((tp / np.arange(1, len(yy) + 1) * yy).sum() / max(yy.sum(), 1.0))
+
+
+def best_f1(p, y):
+    """(best F1 over thresholds, its threshold)."""
+    p = np.asarray(p)
+    o = np.argsort(-p)
+    yy = np.asarray(y, np.float64)[o]
+    tp, fp = np.cumsum(yy), np.cumsum(1 - yy)
+    f1 = 2 * tp / np.maximum(2 * tp + fp + (yy.sum() - tp), 1)
+    i = int(f1.argmax()) if len(f1) else 0
+    return (float(f1[i]), float(p[o][i])) if len(f1) else (0.0, 0.5)
+
+
+def event_f1(P, Y, L, thr, tol=3):
+    """Event-level F1 of a rare press on [T, B] arrays (prob, human bit, mask of legal decision frames): a predicted
+    press (p > thr) counts when a human press of the same window lies within +-tol frames (each human press matched
+    once) - a press a frame early or late is the same decision."""
+    tp_p = n_p = n_h = tp_h = 0
+    for b in range(P.shape[1]):
+        pred = np.nonzero(L[:, b] & (P[:, b] > thr))[0]
+        hum = np.nonzero(L[:, b] & (Y[:, b] > 0.5))[0]
+        n_p += len(pred)
+        n_h += len(hum)
+        used = set()
+        for t in pred:
+            c = [h for h in hum if abs(h - t) <= tol and h not in used]
+            if c:
+                used.add(c[0])
+                tp_p += 1
+        tp_h += len(used)
+    prec, rec = tp_p / max(n_p, 1), tp_h / max(n_h, 1)
+    return 2 * prec * rec / max(prec + rec, 1e-9)
+
+
+@torch.no_grad()
+def card_bit_metrics(net, x, tg):
+    """change-card / spell bits on their legal direct decision frames: positives, human vs mean model rate (what
+    Bernoulli sampling presses per legal frame), AUC, AP, F1 at 0.5, best-threshold F1, event F1 (+-3 frames)."""
+    xt, tt = to_torch(x, "cpu"), to_torch(tg, "cpu")
+    Tn, B = tt["sup"].shape
+    f, _, _, _ = net.forward_chunk(xt, torch.zeros(B, net.cfg["d"]), cuts=[])
+    f = f.reshape(Tn * B, -1)
+    d = tt["dir"].reshape(-1)
+    pb = torch.sigmoid(net.btn_logits(f, torch.zeros_like(d), d).float()).reshape(Tn, B, -1).numpy()
+    direct = tg["sup"] & (tg["iy"] == 0)
+    out = {}
+    for name, bit, leg in (("change", BTN_CHANGE, tg["legal_change"]), ("spell", BTN_SPELL, tg["legal_spell"])):
+        m = direct & leg
+        p, y = pb[..., bit][m], tg["bits"][..., bit][m]
+        f1b, thr = best_f1(p, y)
+        out[name] = dict(positives=int(y.sum()), human_rate=round(float(y.mean()), 5) if len(y) else None,
+                         model_rate=round(float(p.mean()), 5) if len(p) else None,
+                         auc=round(auc(p, y), 4) if len(p) else None, ap=round(average_precision(p, y), 4),
+                         f1_at_0_5=round(float(2 * ((p > .5) & (y > .5)).sum() / max(1, (p > .5).sum() + y.sum())), 4),
+                         best_f1=round(f1b, 4), best_thr=round(thr, 4),
+                         event_f1=round(event_f1(pb[..., bit], tg["bits"][..., bit], m, thr), 4))
+    return out
+
+
 def auc(p, y):
     y = y > 0.5
     if y.all() or not y.any():
@@ -904,14 +1028,19 @@ def auc(p, y):
     return float((r[y].sum() - y.sum() * (y.sum() + 1) / 2) / (y.sum() * (~y).sum()))
 
 
-SDPA_CHOICES = ("no-cudnn", "all", "math", "efficient")
+SDPA_CHOICES = ("auto", "no-cudnn", "all", "math", "efficient")
 
 
-def sdpa_context(choice, device):
+def sdpa_context(choice, device, batch=512):
     """Attention backend restriction for the whole run (model_v13 calls F.scaled_dot_product_attention with a key
     mask): 'no-cudnn' (default on CUDA) = flash / memory-efficient / math, never cuDNN attention (its masked graph
     failed at batch 1024 on the H200, 2026-12-11); 'all' = PyTorch's choice."""
     import contextlib
+    if choice == "auto":
+        # batch >= 1024 under compile: the memory-efficient backward's fake kernel predicts gradient strides the
+        # CUDA kernel does not produce (assert_size_stride, H200); the attention here is tiny (<= 32 keys), so the
+        # math backend costs little
+        choice = "math" if batch >= 1024 else "no-cudnn"
     if choice == "all" or torch.device(device).type != "cuda":
         return contextlib.nullcontext()
     from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -950,12 +1079,22 @@ def make_loss_fn(net, a, device):
     if getattr(a, "compile_scope", "encoder") == "loss" and getattr(a, "_compiled_scope", None) == "loss":
         import torch._dynamo.config as dcfg
         dcfg.cache_size_limit = max(dcfg.cache_size_limit, 64)     # one graph per reset-cut shape (grid: 3 + none)
-        return torch.compile(fn, mode=None if a.compile_mode == "default" else a.compile_mode, dynamic=False)
+        cfn = torch.compile(fn, mode=None if a.compile_mode == "default" else a.compile_mode, dynamic=False)
+        graphs = a.compile_mode == "reduce-overhead"
+
+        def run(x, tg, h_drop, cuts):
+            # CUDA graphs reuse their output memory on the next replay: mark the step, and clone the logged parts
+            # (they are kept for --log-every steps); the loss is consumed by backward before the next replay
+            if graphs:
+                torch.compiler.cudagraph_mark_step_begin()
+            loss, parts = cfn(x, tg, h_drop, tuple(cuts) if cuts is not None else None)
+            return loss, {k: v.clone() for k, v in parts.items()}
+        return run
     return fn
 
 
 def train(a):
-    with sdpa_context(a.sdpa, a.device):
+    with sdpa_context(a.sdpa, a.device, a.batch):
         return _train(a)
 
 
@@ -971,18 +1110,37 @@ def _train(a):
     roots = find_blocks(a.blocks)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    net = M.PolicyV13(d=a.d, keyhold=a.keyhold, film_rel=a.film_rel, bullet_aux=a.bullet_w > 0,
-                      threat_skip=a.threat_skip and a.bullet_w > 0).to(device)
-    decay = [p for n, p in net.named_parameters() if p.dim() >= 2 and "emb" not in n]
-    other = [p for n, p in net.named_parameters() if not (p.dim() >= 2 and "emb" not in n)]
+    init = None
+    if getattr(a, "init_from", None) and not (a.resume and (out / "latest.pt").is_file()):
+        # fine-tune: the weights (widened to the delay-8 layout when older) and architecture of a checkpoint; a fresh
+        # optimizer and LR schedule
+        init = torch.load(a.init_from, map_location="cpu", weights_only=False)
+        net = M.policy_from_checkpoint(init).to(device)
+        print(json.dumps(dict(init_from=str(a.init_from), arch={k: v for k, v in net.cfg.items() if k != "groups"})),
+              flush=True)
+    else:
+        net = M.PolicyV13(d=a.d, keyhold=a.keyhold, film_rel=a.film_rel, bullet_aux=a.bullet_w > 0,
+                          threat_skip=a.threat_skip and a.bullet_w > 0).to(device)
+    # --lr-mult prefix=x,...: parameters whose name starts with a prefix train at x times the schedule's lr (v4: the
+    # rel stem with the new vertical columns, the threat skip and the action heads at 10x)
+    mults = [(k, float(v)) for k, v in (kv.split("=") for kv in (a.lr_mult or "").split(",") if kv)]
+    mult_of = lambda n: next((v for k, v in mults if n.startswith(k)), 1.0)
+    groups = {}
+    for n, p in net.named_parameters():
+        dec = p.dim() >= 2 and "emb" not in n
+        groups.setdefault((dec, mult_of(n)), []).append(p)
     fused = a.fused_adam and device.type == "cuda"
-    opt = torch.optim.AdamW([dict(params=decay, weight_decay=a.wd), dict(params=other, weight_decay=0.0)],
+    opt = torch.optim.AdamW([dict(params=ps, weight_decay=a.wd if dec else 0.0, mult=m)
+                             for (dec, m), ps in sorted(groups.items(), key=lambda kv: (not kv[0][0], kv[0][1]))],
                             lr=a.lr, betas=(0.9, 0.95), **(dict(fused=True) if fused else {}))
+    if mults:
+        print(json.dumps(dict(lr_mult={f"{m}": sum(p.numel() for (d, mm), ps in groups.items() if mm == m for p in ps)
+                                       for m in sorted({m for _, m in groups})})), flush=True)
     step = 0
     latest = out / "latest.pt"
     if a.resume and latest.is_file():
         ck = torch.load(latest, map_location=device, weights_only=False)
-        net.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); step = int(ck["step"])
+        net.load_state_dict(M.widen_vert(ck["model"])); opt.load_state_dict(ck["opt"]); step = int(ck["step"])
         torch.set_rng_state(ck["torch_rng"].cpu())   # loaded with map_location=device; the CPU generator needs a CPU tensor
         print(json.dumps(dict(resumed=step)), flush=True)
     AUX_W["bullet"] = a.bullet_w
@@ -996,7 +1154,8 @@ def _train(a):
     sampling = dict(weather_w=(a.weather_hi, a.weather_other) if a.weather_hi > 0 else None,
                     bullet_w=a.bullet_oversample, cap=a.oversample_cap,
                     copycat=(a.copycat_cover, a.copycat_span) if a.copycat_cover > 0 else None,
-                    h_zero=a.h_zero, ext_drop=a.ext_drop, reset_cut=a.reset_cut)
+                    h_zero=a.h_zero, ext_drop=a.ext_drop, reset_cut=a.reset_cut,
+                    delay8=tuple(a.delay8) if a.delay8 else None)
     vdata = StepData(roots, a.chunk, a.val_batch, a.seed, val=True, sampling=NATURAL)   # no training-weight scan
     if a.pipeline == "gpu":
         # device-resident columns + batched on-device assembly (gpu_pipe_v13); validation / calibration stay on the
@@ -1039,7 +1198,7 @@ def _train(a):
             cuts = np.nonzero(np.asarray(tg["reset"]).any(1))[0].tolist()       # host side: no device sync later
             x, tg = to_torch(x, device), to_torch(tg, device)
         for gp in opt.param_groups:
-            gp["lr"] = lr_at(step, a.steps, a.lr, a.lr_final, a.warmup)
+            gp["lr"] = lr_at(step, a.steps, a.lr, a.lr_final, a.warmup) * gp.get("mult", 1.0)
         B = tg["sup"].shape[1]
         g = torch.Generator().manual_seed(_h(a.seed, "hdrop", step))
         hm = torch.rand(B, generator=g) < a.h_dropout                     # same draws as before, copied without a sync
@@ -1053,7 +1212,7 @@ def _train(a):
         gn = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
         opt.step()
         step += 1
-        acc.append((loss.detach(), gn.detach(), parts))
+        acc.append((loss.detach().clone(), gn.detach(), parts))
         if step % a.log_every == 0 or step == a.steps or (a.val_every and step % a.val_every == 0):
             # one device -> host read per log window: means over the window (gn: mean and max)
             keys = sorted(set().union(*[p.keys() for _, _, p in acc]))
@@ -1064,7 +1223,8 @@ def _train(a):
                        gn_max=round(float(vals[:, 1].max()), 3), lr=opt.param_groups[0]["lr"],
                        sec=round(dt / len(acc), 4), **{k: round(float(vals[:, 2 + i].mean()), 4) for i, k in enumerate(keys)})
             if a.pipeline == "gpu":
-                row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1))   # cumulative prefetch waits
+                row.update(rotation=gdata.r, pipe_wait_s=round(gdata.wait_seconds, 1),   # cumulative prefetch waits
+                           rotation_s=round(getattr(gdata, "rotation_seconds", 0.0), 1))   # all rotation time (incl. waits)
                 if a.pipe_proc:
                     row["batch_wait_s"] = round(gdata.pipe_wait_seconds, 1)     # trainer waiting for the producer
             acc = []
@@ -1094,6 +1254,12 @@ def _train(a):
 def parser():
     p = argparse.ArgumentParser()
     p.add_argument("--blocks", required=True)
+    p.add_argument("--init-from", help="fine-tune: start from this checkpoint's weights (fresh optimizer / schedule; "
+                                       "a pre-delay-8 checkpoint is widened exactly)")
+    p.add_argument("--delay8", type=lambda v: tuple(float(x) for x in v.split(",")), default=None,
+                   metavar="NET,KSTEP",
+                   help="training windows draw the delay-8 processes: share of netplay-lag windows (the rest keep the "
+                        "v13.2 walk) and share of windows with a +-1 K step; K 0..8 per decision (e.g. 0.5,0.15)")
     p.add_argument("--out", required=True)
     p.add_argument("--steps", type=int, default=6000)
     p.add_argument("--batch", type=int, default=512)
@@ -1102,6 +1268,8 @@ def parser():
     p.add_argument("--d", type=int, default=320)
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--lr-final", type=float, default=3e-5)
+    p.add_argument("--lr-mult", default=None,
+                   help="prefix=x,...: parameter-name prefixes trained at x times the lr (e.g. s_rel.=10,skip_=10,h_=10)")
     p.add_argument("--warmup", type=int, default=2000)
     p.add_argument("--wd", type=float, default=1e-2)
     p.add_argument("--h-dropout", type=float, default=0.25)
@@ -1152,7 +1320,7 @@ def parser():
                    default="default", help="torch.compile mode (reduce-overhead = CUDA graphs)")
     p.add_argument("--reset-cut", choices=RESET_CUTS, default=RESET_CUT,
                    help="h_zero reset positions: shared (one per step, stream v2), grid (from 3), independent (v13.2)")
-    p.add_argument("--sdpa", choices=SDPA_CHOICES, default="no-cudnn",
+    p.add_argument("--sdpa", choices=SDPA_CHOICES, default="auto",
                    help="attention backends on CUDA (default: everything but cuDNN attention)")
     p.add_argument("--fused-adam", action=argparse.BooleanOptionalAction, default=True, help="fused AdamW on CUDA")
     p.add_argument("--pipe-proc", action=argparse.BooleanOptionalAction, default=False,

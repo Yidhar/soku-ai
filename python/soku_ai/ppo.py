@@ -131,7 +131,32 @@ def compute_hoisted_critic_and_anchor(
         for w_idx, bv in zip(boot_workers, b_vals):
             bootstraps[w_idx] = float(bv)
 
-    # 2. Batched Persistent-Hidden Anchor Prior (handles both same-fv and cross-fv anchors)
+    # 2. Batched Persistent-Hidden Anchor Prior (handles both same-fv and cross-fv anchors); workers that computed it
+    #    themselves (train_ppo --worker-anchor: batched over their own rollout on the actor cores) send "prior"
+    if all(r.get("prior_worker") is not None for r in rolls):
+        prior_all = torch.stack([torch.as_tensor(r["prior_worker"]) for r in rolls])
+        next_anchor_h = anchor_h
+    else:
+        prior_all, next_anchor_h = anchor_prior(anchor, aw, rolls, anchor_h, anchor_elo, net.has_hold, batch_size)
+
+    for w_idx, r in enumerate(rolls):
+        r["value"] = vals[w_idx].tolist()
+        r["bootstrap"] = bootstraps[w_idx]
+        r["prior"] = prior_all[w_idx].numpy()
+
+    return next_anchor_h.cpu()
+
+
+@torch.no_grad()
+def anchor_prior(anchor, aw, rolls, anchor_h, anchor_elo, net_has_hold, batch_size=1024):
+    """The BC anchor's logits along the rollouts' sampled actions with its persistent hidden state: (prior
+    [W, T, ...] CPU, next anchor_h [W, d]). Shared by the learner-side hoist and the worker-side variant."""
+    W = len(rolls)
+    T = len(rolls[0]["reward"])
+    N_tot = W * T
+    d_anchor = anchor.gru.hidden_size
+    adev = next(anchor.parameters()).device
+    anchor_h = torch.zeros((W, d_anchor)) if anchor_h is None else anchor_h
     use_sep = "anchor_actor" in rolls[0] and rolls[0]["anchor_actor"] is not None
     anc_cols = join_features([r["anchor_actor"] for r in rolls] if use_sep else [r["actor"] for r in rolls])
     a_enc_flat = None          # encoder width = hidden size for v8..v12; v13's encoder output is wider (+ extra)
@@ -176,19 +201,13 @@ def compute_hoisted_critic_and_anchor(
         ref_heads = anchor.actor_heads(feat, pa_flat)
 
     ref_h = human_policy_logits(ref_heads, aw)
-    net_has_hold = net.has_hold
     if net_has_hold and len(ref_h) == 3:
         ref_h = (*ref_h, torch.zeros((N_tot, 4), dtype=ref_h[0].dtype, device=adev))
     elif not net_has_hold and len(ref_h) == 4:
         ref_h = ref_h[:3]
     prior_all = torch.cat(ref_h, dim=1).reshape(W, T, -1).cpu()
 
-    for w_idx, r in enumerate(rolls):
-        r["value"] = vals[w_idx].tolist()
-        r["bootstrap"] = bootstraps[w_idx]
-        r["prior"] = prior_all[w_idx].numpy()
-
-    return next_anchor_h.cpu()
+    return prior_all, next_anchor_h.cpu()
 
 
 def _as_fp32(x):
@@ -202,7 +221,10 @@ def _as_fp32(x):
     return x
 
 
-def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=False, threat=None, kl_threat_scale=1.0):
+def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=False, threat=None, kl_threat_scale=1.0,
+                  rare=None):
+    """rare: dict(card_bits_scale, skill_scale, up_scale) -> policy.rare_action_terms added to the button / intent
+    KL that enters the loss (kl_w; the reported kl_m stays the plain KL); its rates are written back into the dict."""
     # Index BEFORE reductions. No surrogate, entropy or KL for forced macro/hold ticks.
     if not active.any():
         zero = heads[0].sum() * 0
@@ -227,6 +249,15 @@ def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=
         kl_w = (kl * tw).mean(0)
     else:
         kl_w = kl_m
+    if rare is not None and len(heads) == 4:
+        from .policy import rare_action_terms
+        extra, rates = rare_action_terms(policy, prior, act_a[..., 2], card_bits_scale=rare.get("card_bits_scale", 1.0),
+                                         skill_scale=rare.get("skill_scale", 0.0), up_scale=rare.get("up_scale", 0.0))
+        if threat is not None and kl_threat_scale != 1.0:
+            extra = extra * tw[:, 0]
+        kl_w = kl_w + torch.stack((extra.new_zeros(()), extra.mean(), extra.new_zeros(()), extra.new_zeros(())))
+        rare["rates"] = rates
+        rare["extra"] = float(extra.detach().mean())
     if len(heads) == 3:
         z = kl_m.new_zeros(1)
         kl_m = torch.cat((kl_m, z))
@@ -271,6 +302,7 @@ def update(
     kl_btn_scale=1.,
     kl_dir_scale=1.,
     kl_threat_scale=1.,
+    rare_kl=None,
     entropy_btn_scale=1.,
     critic_only=False,
     infer_elo=None,
@@ -367,6 +399,10 @@ def update(
     stats = []
     policy_stats_sum = torch.zeros(11)
     decisions = 0
+    # diagnosis of kl = inf: per intent class, frames where the anchor's probability underflows to 0 and the
+    # policy's mass there; the intent the policy sampled on such frames; the anchor's smallest log-prob
+    kl_inf = dict(frames=0, cls=torch.zeros(9), mass=torch.zeros(9), sampled=torch.zeros(9), q_logp_min=0.0)
+    rare_sum, rare_n = {}, 0        # policy / anchor rare-action rates (rare_kl), frame-weighted over minibatches
     direct_total = 0.0  # active frames on the direct (intent==0) path, for un-diluted dir/hold stats
     hold_total = 0.0    # of those, frames whose hold was a choice (v12: not under the hold lock)
     has_hold = net.has_hold
@@ -450,7 +486,17 @@ def update(
                     v8_mode=is_v8,
                     threat=threat_flat[flat] if threat_flat is not None else None,
                     kl_threat_scale=kl_threat_scale,
+                    rare=(rare_mb := dict(rare_kl)) if (rare_kl and train_policy and (is_v8 or is_v12)) else None,
                 )
+                if rare_kl and train_policy and (is_v8 or is_v12) and "rates" in rare_mb:
+                    r_, w_ = rare_mb["rates"], rare_mb["rates"]["n"]
+                    for k_, v_ in r_.items():
+                        if k_ not in ("n", "n_direct"):
+                            wk = r_["n_direct"] if k_.split("_")[0] in ("bit4", "bit5", "up") else w_
+                            rare_sum[k_] = rare_sum.get(k_, 0.0) + v_ * wk
+                            rare_sum["w_" + k_] = rare_sum.get("w_" + k_, 0.0) + wk
+                    rare_sum["extra"] = rare_sum.get("extra", 0.0) + rare_mb["extra"] * w_
+                    rare_n += w_
                 if use_opp:
                     # Same features as the policy heads, not detached: the task shapes the actor backbone.
                     opp_loss, *opp_counts = opp_pred_terms(_as_fp32(opp_logits), opp_label[flat], opp_cur[flat])
@@ -458,6 +504,21 @@ def update(
                     for j, c in enumerate(opp_counts, 1):
                         opp_sums[j] += c
 
+            if train_policy and (is_v8 or is_v12):
+                with torch.no_grad():
+                    from .policy import _intent_tables
+                    vi = torch.tensor(_intent_tables(heads[2].shape[-1])[0], dtype=torch.long)
+                    p_i = torch.softmax(heads[2].float().index_select(-1, vi), -1)
+                    q_lp = torch.log_softmax(ref[flat].split(ref_splits, -1)[2].float().index_select(-1, vi), -1)
+                    bad = (q_lp.exp() == 0) & (p_i > 0)
+                    rows_bad = bad.any(-1) & mask
+                    if rows_bad.any():
+                        kl_inf["frames"] += int(rows_bad.sum())
+                        kl_inf["cls"].index_add_(0, vi, bad[rows_bad].float().sum(0))
+                        kl_inf["mass"].index_add_(0, vi, (p_i * bad)[rows_bad].sum(0))
+                        kl_inf["sampled"].index_add_(0, act_flat[rows_bad][:, 2].clamp(0, 8),
+                                                     torch.ones(int(rows_bad.sum())))
+                        kl_inf["q_logp_min"] = min(kl_inf["q_logp_min"], float(q_lp[rows_bad].min()))
             # The value uses recurrent context but must never train the policy GRU.
             with cpu_autocast(bf16):
                 c_enc = net.encode_critic(_slice_cols(critic, flat))
@@ -512,6 +573,14 @@ def update(
         kl_dir=kd,
         kl_btn=kb,
         kl_intent=ki,
+        **{f"rare_{k}": v / max(1e-9, rare_sum["w_" + k]) for k, v in rare_sum.items()
+           if not k.startswith("w_") and k != "extra"},
+        **({"rare_kl_extra": rare_sum["extra"] / rare_n} if rare_n else {}),
+        kl_inf_frames=kl_inf["frames"],
+        kl_inf_intent_cls=[int(x) for x in kl_inf["cls"]],
+        kl_inf_intent_mass=[round(float(x), 4) for x in kl_inf["mass"]],
+        kl_inf_sampled_intent=[int(x) for x in kl_inf["sampled"]],
+        kl_inf_q_logp_min=kl_inf["q_logp_min"],
         kl_hold=kh,
         entropy_dir=ed,
         entropy_btn=eb,

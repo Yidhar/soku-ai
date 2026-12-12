@@ -27,15 +27,23 @@ FLAT_LAYOUT = (
 FLAT_DIM = int(sum(np.prod(s) for _, s, _ in FLAT_LAYOUT))
 
 
-def gru_extra(frame, side, ext_ok, K):
-    """The GRU's extra input: the key that executed into this frame (ego), the packet flag, K one-hot."""
+def eff_lag(buf):
+    """The observation lag a v13 player sees in an env.Delay: its lag, or fewer frames right after a round start
+    (the opponent then is the round's first frame, as in BC: g - g_opp)."""
+    return min(int(buf.lag), len(buf.history) - 1)
+
+
+def gru_extra(frame, side, ext_ok, K, lag=0):
+    """The GRU's extra input: the key that executed into this frame (ego), the packet flag, K one-hot, the
+    observation lag inputs (model_v13 EXTRA_* columns)."""
     p = frame.players[side]
     d0, b0 = A.ego_key(p.kx, p.ky, p.buttons & 0xFF, p.face)
     e = np.zeros((1, M.EXTRA), np.float32)
     e[0, int(d0)] = 1.0
     e[0, 9:15] = b0
     e[0, 15] = float(ext_ok)
-    e[0, 16 + int(K)] = 1.0
+    e[0, M.EXTRA_K0 + int(K)] = 1.0
+    e[0, M.EXTRA_LAG], e[0, M.EXTRA_LAG_HI] = M.extra_lag(lag)
     return e
 
 
@@ -138,9 +146,12 @@ class PPOAdapterV13(M.PolicyV13):
 
     # ---- critic (light, on detached actor stems; see PolicyV13.value) ----
     def encode_critic(self, cols):
+        """The detached base stems the light critic reads: only those six stems, without autograd (the full encoder
+        with its attention pools, SwiGLU blocks and FiLM was computed and thrown away before: ~40% of an update)."""
         x = unpack(_col(cols))
-        _, st = self.encode(x)
-        return torch.cat([st[k].detach() for k in M.STEMS], -1)
+        with torch.no_grad():
+            st = self.stems(x)
+        return torch.cat([st[k] for k in M.STEMS], -1)
 
     def critic_value(self, h, c_enc):
         return self.critic(torch.cat((c_enc.detach().float(), h.detach().float()), -1))
@@ -186,3 +197,81 @@ def adapter_from_checkpoint(ck):
     net = M.policy_from_checkpoint(ck, cls=PPOAdapterV13, input_delay=int(cfg.get("input_delay", 0)),
                                    knowledge=cfg.get("knowledge_version"))
     return net.eval()
+
+
+_FUSED = None
+
+
+def fused_act(net, flat, h, face, temperature=1.0):
+    """encode_actor + actor_step + act of one decision in ONE traced + frozen call (batched_actor_v13.BatchedStep,
+    traced once per net object): same distribution as PPOAdapterV13.act (intent over the valid set without
+    temperature, direction / hold at `temperature`, Bernoulli buttons on direct intents, the B-or-C softmax on skill
+    intents) by Gumbel-max / uniform noise, and the same raw heads at the sampled prefix (ar_heads).
+    flat: float32 [1, FLAT_DIM] numpy (ppo_v13.pack). -> (h', ego, world, heads)."""
+    global _FUSED
+    import weakref
+    from .policy import direction_world
+    if _FUSED is None:
+        _FUSED = weakref.WeakKeyDictionary()
+    x = torch.from_numpy(np.ascontiguousarray(flat, np.float32))
+    h = torch.zeros(1, net.cfg["d"]) if h is None else h.reshape(1, -1).float()
+    temp = torch.tensor([[float(temperature)]])
+    step = _FUSED.get(net)
+    if step is None:
+        import warnings
+        from .batched_actor_v13 import BatchedStep
+        with torch.no_grad(), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            step = torch.jit.freeze(torch.jit.trace(BatchedStep(net).eval(), (x, h, torch.rand(1, 30), temp),
+                                                    check_trace=False).eval())
+        _FUSED[net] = step
+    with torch.no_grad():
+        hn, intent, d, packed, hold, dl, bl, il, hl, _ = step(x, h, torch.rand(1, 30), temp)
+    ego = (int(d[0]), int(packed[0]), int(intent[0]), int(hold[0]))
+    world = (direction_world(ego[0], face), ego[1], ego[2], ego[3])
+    return hn, ego, world, (dl, bl, il, hl)
+
+
+def current_input_delay(env, side, default=0):
+    """This frame's own-input delay K of `side` in a headless env (it may change within a round); envs without
+    the notion (test doubles) give `default`, the net's configured K."""
+    fn = getattr(env, "input_delay_now", None)
+    return int(fn(side)) if fn is not None else int(default)
+
+
+class V13Side:
+    """The live feature state of one v13 player in a headless env (either side): its own LiveV13, fed the TRUE
+    frame and packet once per simulated frame, features under this side's observation delay (env.buffers[side]
+    lag) and its K pending keys, exactly like rollout / evaluation do for player 1 and run_agent does live."""
+
+    def __init__(self, net, side):
+        self.net, self.side = net, side
+        self.lv, self.seq = None, None
+        self.K = int(getattr(net, "input_delay", 0) or 0)
+
+    def features(self, env, info):
+        from .live_v13 import LiveV13
+        buf = env.buffers[self.side]
+        f = info["critic"]
+        if self.lv is None:
+            self.lv = LiveV13(getattr(self.net, "knowledge", None))
+        if f.seq != self.seq:
+            if len(buf.history) == 1:
+                self.lv.new_segment()
+            self.lv.push(f, info.get("ext_now"))
+            self.seq = f.seq
+        K = current_input_delay(env, self.side, self.K)
+        pend = tuple(env.pending_keys(self.side))[:K] if K else ()
+        x = self.lv.features(self.side, buf.lag, K, pend)
+        return pack(x, gru_extra(f, self.side, x["ext_ok"][0], K, eff_lag(buf)))
+
+    def step(self, env, info, h):
+        """-> (h, feat) of this frame's decision."""
+        fa = self.features(env, info)
+        enc = self.net.encode_actor([torch.from_numpy(fa)])
+        return self.net.actor_step(enc, h=h)
+
+    def step_act(self, env, info, h, face, temperature=1.0):
+        """step + net.act in one traced call (fused_act) -> (h, ego, world)."""
+        hn, ego, world, _ = fused_act(self.net, self.features(env, info), h, face, temperature)
+        return hn, ego, world

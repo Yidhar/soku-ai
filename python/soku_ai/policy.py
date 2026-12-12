@@ -58,6 +58,19 @@ def checkpoint_delay(ck):
     return validate_delay(cfg.get("delay"), cfg.get("delay_min"))
 
 
+def checkpoint_delay_process(ck):
+    """The observation lag process a v13 delay-8 checkpoint was trained with ("mix"), None for every other model
+    (its delay / delay_min walk)."""
+    v = (ck.get("config") or {}).get("delay_process")
+    return v if v in ("walk", "net", "mix") else None
+
+
+def checkpoint_delay8(ck):
+    """True for v13 checkpoints trained with the delay-8 processes (K 0..8 per frame, explicit lag input)."""
+    cfg = ck.get("config") or {}
+    return cfg.get("feature_version") == 13 and bool((cfg.get("v13") or {}).get("delay8")) and         cfg.get("delay_process") is not None
+
+
 def checkpoint_input_delay(ck):
     """Frames between the model deciding an input and the game applying it (0 for every model trained
     before 2026-12-09). Netplay delays the local player's inputs; a model trained for that sees the current
@@ -644,9 +657,88 @@ def log_prob(heads, action, *, v8_mode=False):
     )
 
 
+def _cat_kl_ent(p_logits, q_logits):
+    """Exact KL(p || q) and entropy of p for categorical logits, from log-probs: finite even where q's probability
+    underflows in fp32 (anchor log-prob < ~-104; torch.distributions.kl_divergence makes that term a constant inf,
+    whose gradient on that class has the wrong sign)."""
+    lp = F.log_softmax(p_logits, -1)
+    lq = F.log_softmax(q_logits, -1)
+    p = lp.exp()
+    return (p * (lp - lq)).sum(-1), -(p * lp).sum(-1)
+
+
+def _bern_kl_ent(p_logits, q_logits):
+    """Exact KL and entropy of independent Bernoullis (summed over the last dim) from log-sigmoids: finite for an
+    anchor logit beyond +-16.6, where fp32 sigmoid saturates to 1 / 0 and torch's KL becomes inf."""
+    p = torch.sigmoid(p_logits)
+    pm = torch.sigmoid(-p_logits)
+    ls_p, ls_mp = F.logsigmoid(p_logits), F.logsigmoid(-p_logits)
+    kl = (p * (ls_p - F.logsigmoid(q_logits)) + pm * (ls_mp - F.logsigmoid(-q_logits))).sum(-1)
+    ent = -(p * ls_p + pm * ls_mp).sum(-1)
+    return kl, ent
+
+
+UP_DIRS = (6, 7, 8)          # env.DIR entries with y = -1 (numpad 7 / 8 / 9: up-back, up, up-forward)
+CARD_BITS = (4, 5)           # button bits: card select, card use (spell)
+
+
+def _bin_kl_logspace(lp, lnp, lq, lnq):
+    """KL(Bern(p) || Bern(q)) from log p, log(1 - p), log q, log(1 - q) (finite where p or q underflow)."""
+    return lp.exp() * (lp - lq) + lnp.exp() * (lnp - lnq)
+
+
+def _marginal_logs(logits, cls):
+    """log P(class in cls), log P(class not in cls) of a categorical over the last dim."""
+    lsm = F.log_softmax(logits, -1)
+    m = torch.zeros(logits.shape[-1], dtype=torch.bool, device=logits.device)
+    m[list(cls)] = True
+    neg = torch.finfo(lsm.dtype).min
+    return (torch.logsumexp(lsm.masked_fill(~m, neg), -1), torch.logsumexp(lsm.masked_fill(m, neg), -1))
+
+
+def rare_action_terms(heads, prior, intent, *, card_bits_scale=1.0, skill_scale=0.0, up_scale=0.0):
+    """Extra anchor KL protecting rare actions from collapse (user directive 2026-12-12; KL, not a reward):
+    (card_bits_scale - 1) x the Bernoulli KL of button bits 4 / 5 on direct frames (intent 0), skill_scale x the binary
+    KL of P(intent in skill intents) and up_scale x the binary KL of P(direction in UP_DIRS) on direct frames.
+    heads / prior: v8+ 4-tuples (dir, btn, intent, hold) of the active frames. -> (extra KL per frame [N], rates dict
+    of policy / anchor probabilities for telemetry)."""
+    d, b, i, _ = heads
+    pd, pb, pi, _ = prior
+    valid, _, skills = _intent_tables(i.shape[-1])
+    idx = torch.tensor(valid, device=i.device, dtype=torch.long)
+    sk = [valid.index(s) for s in skills if s in valid]
+    m0 = intent == 0
+    extra = torch.zeros(d.shape[0], dtype=torch.float32, device=d.device)
+    kl_card, _ = _bern_kl_ent(b[..., list(CARD_BITS)].float(), pb[..., list(CARD_BITS)].float())
+    if card_bits_scale != 1.0:
+        extra = extra + (card_bits_scale - 1.0) * _keep(m0, kl_card)
+    ls, lns = _marginal_logs(i.index_select(-1, idx).float(), sk)
+    qs, qns = _marginal_logs(pi.index_select(-1, idx).float(), sk)
+    lu, lnu = _marginal_logs(d.float(), UP_DIRS)
+    qu, qnu = _marginal_logs(pd.float(), UP_DIRS)
+    if skill_scale:
+        extra = extra + skill_scale * _bin_kl_logspace(ls, lns, qs, qns)
+    if up_scale:
+        extra = extra + up_scale * _keep(m0, _bin_kl_logspace(lu, lnu, qu, qnu))
+    with torch.no_grad():
+        n0 = m0.float().sum().clamp_min(1.0)
+        pb_pi, pb_q = torch.sigmoid(b.float()), torch.sigmoid(pb.float())
+        rates = dict(
+            bit4_pi=float((pb_pi[..., 4] * m0).sum() / n0), bit4_anchor=float((pb_q[..., 4] * m0).sum() / n0),
+            bit5_pi=float((pb_pi[..., 5] * m0).sum() / n0), bit5_anchor=float((pb_q[..., 5] * m0).sum() / n0),
+            skill_pi=float(ls.exp().mean()), skill_anchor=float(qs.exp().mean()),
+            up_pi=float((lu.exp() * m0).sum() / n0), up_anchor=float((qu.exp() * m0).sum() / n0),
+            n=int(d.shape[0]), n_direct=int(m0.sum()))
+    return extra, rates
+
+
+def _keep(m, x):
+    """x where m, exactly 0 elsewhere (never 0 * inf = NaN)."""
+    return torch.where(m, x, torch.zeros_like(x))
+
+
 def policy_stats(heads, prior, intent=None, *, v8_mode=False, hold=None):
     """Exact forward KL(policy || corrected human) and entropy in nats per head."""
-    ds = torch.distributions
     if v8_mode:
         if len(heads) != 4 or len(prior) != 4:
             raise ValueError("v8 policy_stats requires 4-tuple heads and prior")
@@ -655,44 +747,31 @@ def policy_stats(heads, prior, intent=None, *, v8_mode=False, hold=None):
         valid, _, skills = _intent_tables(i.shape[-1])
         idx_t = torch.tensor(valid, device=i.device, dtype=torch.long)
 
-        p_d, q_d = ds.Categorical(logits=d), ds.Categorical(logits=pd)
-        kl_d, ent_d = ds.kl_divergence(p_d, q_d), p_d.entropy()
-
-        p_b6, q_b6 = ds.Bernoulli(logits=b), ds.Bernoulli(logits=pb)
-        kl_b6, ent_b6 = ds.kl_divergence(p_b6, q_b6).sum(-1), p_b6.entropy().sum(-1)
-
-        p_bc, q_bc = ds.Categorical(logits=b[..., 1:3]), ds.Categorical(logits=pb[..., 1:3])
-        kl_bc, ent_bc = ds.kl_divergence(p_bc, q_bc), p_bc.entropy()
-
-        p_i = ds.Categorical(logits=i.index_select(-1, idx_t))
-        q_i = ds.Categorical(logits=pi.index_select(-1, idx_t))
-        kl_i, ent_i = ds.kl_divergence(p_i, q_i), p_i.entropy()
-
-        p_h, q_h = ds.Categorical(logits=h), ds.Categorical(logits=ph)
-        kl_h, ent_h = ds.kl_divergence(p_h, q_h), p_h.entropy()
+        kl_d, ent_d = _cat_kl_ent(d, pd)
+        kl_b6, ent_b6 = _bern_kl_ent(b, pb)
+        kl_bc, ent_bc = _cat_kl_ent(b[..., 1:3], pb[..., 1:3])
+        kl_i, ent_i = _cat_kl_ent(i.index_select(-1, idx_t), pi.index_select(-1, idx_t))
+        kl_h, ent_h = _cat_kl_ent(h, ph)
 
         if intent is not None:
-            m0 = (intent == 0).to(kl_d.dtype)
-            m_sk = _skill_mask(intent, skills).to(kl_d.dtype)
-            kl_d, ent_d = kl_d * m0, ent_d * m0
-            kl_b = kl_b6 * m0 + kl_bc * m_sk
-            ent_b = ent_b6 * m0 + ent_bc * m_sk
-            m_h = m0 if hold is None else m0 * (hold < h.shape[-1]).to(m0.dtype)   # v12 hold lock: no hold choice
-            kl_h, ent_h = kl_h * m_h, ent_h * m_h
+            m0 = intent == 0
+            m_sk = _skill_mask(intent, skills)
+            kl_d, ent_d = _keep(m0, kl_d), _keep(m0, ent_d)
+            kl_b = _keep(m0, kl_b6) + _keep(m_sk, kl_bc)
+            ent_b = _keep(m0, ent_b6) + _keep(m_sk, ent_bc)
+            m_h = m0 if hold is None else m0 & (hold < h.shape[-1])     # v12 hold lock: no hold choice
+            kl_h, ent_h = _keep(m_h, kl_h), _keep(m_h, ent_h)
         else:
             kl_b, ent_b = kl_b6, ent_b6
         return torch.stack((kl_d, kl_b, kl_i, kl_h), -1), torch.stack((ent_d, ent_b, ent_i, ent_h), -1)
 
-    dists = (ds.Categorical, ds.Bernoulli, ds.Categorical, ds.Categorical)[:len(heads)]
+    fns = (_cat_kl_ent, _bern_kl_ent, _cat_kl_ent, _cat_kl_ent)[:len(heads)]
     kl, entropy = [], []
-    for idx, (head, ref, dist) in enumerate(zip(heads, prior, dists)):
-        p, q = dist(logits=head), dist(logits=ref)
-        k, h = ds.kl_divergence(p, q), p.entropy()
-        if dist is ds.Bernoulli:
-            k, h = k.sum(-1), h.sum(-1)
+    for idx, (head, ref, fn) in enumerate(zip(heads, prior, fns)):
+        k, h = fn(head, ref)
         if idx == 3 and intent is not None:
-            m = (intent == 0).to(k.dtype)
-            k, h = k * m, h * m
+            m = intent == 0
+            k, h = _keep(m, k), _keep(m, h)
         kl.append(k)
         entropy.append(h)
     return torch.stack(kl, -1), torch.stack(entropy, -1)

@@ -131,7 +131,7 @@ def test_objfeat_store_equals_on_the_fly_lookups():
 def test_train_cli_pipeline_flag_default_cpu():
     a = BC.parser().parse_args(["--blocks", "x", "--out", "y"])
     assert a.pipeline == "cpu" and a.fused_adam and a.gpu_slots == 0 and a.rotate_every == 125
-    assert a.milestone_every == 30000 and a.compile is None and a.sdpa == "no-cudnn"
+    assert a.milestone_every == 30000 and a.compile is None and a.sdpa == "auto"
 
 
 def test_sdpa_context_excludes_cudnn_and_large_batches_run():
@@ -140,6 +140,10 @@ def test_sdpa_context_excludes_cudnn_and_large_batches_run():
         assert not torch.backends.cuda.cudnn_sdp_enabled()
         assert torch.backends.cuda.mem_efficient_sdp_enabled() and torch.backends.cuda.math_sdp_enabled()
     assert torch.backends.cuda.cudnn_sdp_enabled() or True              # restored on exit (default depends on build)
+    with BC.sdpa_context("auto", "cuda", 1024):                       # batch >= 1024: math (compile stride bug)
+        assert torch.backends.cuda.math_sdp_enabled() and not torch.backends.cuda.mem_efficient_sdp_enabled()
+    with BC.sdpa_context("auto", "cuda", 512):
+        assert not torch.backends.cuda.cudnn_sdp_enabled() and torch.backends.cuda.mem_efficient_sdp_enabled()
     with BC.sdpa_context("math", "cuda"):
         assert torch.backends.cuda.math_sdp_enabled() and not torch.backends.cuda.mem_efficient_sdp_enabled()
     import contextlib

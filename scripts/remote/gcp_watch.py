@@ -8,7 +8,7 @@ For every machine of the two projects:
 The script prints one line per event and exits after a pass that collected something (so the caller is told),
 or when nothing is left to do. State: data/gen/watch_state.json. Re-run it to continue."""
 import json, os, subprocess, sys, time
-ROOT = "D:/thsoku/soku-ai"; KEY = "C:/Users/yidhar/.ssh/id_rsa"; PROJECTS = ("daddt-499004", "noob-508102")
+ROOT = "D:/thsoku/soku-ai"; KEY = "C:/Users/yidhar/.ssh/id_rsa"; PROJECTS = ("<gcp-project-a>", "<gcp-project-b>")
 SSH = f'-o BatchMode=yes -o ConnectTimeout=25 -o StrictHostKeyChecking=accept-new -i {KEY}'
 STATE = f"{ROOT}/data/gen/watch_state.json"
 os.makedirs(os.path.dirname(STATE), exist_ok=True)

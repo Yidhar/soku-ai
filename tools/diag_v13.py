@@ -373,6 +373,11 @@ def probes(net, bs, idx, lc, n_max, seed):
         d0, p0, _ = run_last(net, x, tg)
         res = {}
         dists = {}
+        # second baseline: clear with a forecast running (21, 0, 300), the state of most fight frames (the "no weather,
+        # nothing forecast" (21, 21, 0) state is pre-round only and out of distribution mid-fight)
+        xc, _ = batch(bs, idx, lc, tb, weather_override=(21, 0, 300))
+        dc, pc, _ = run_last(net, xc, tg)
+        res["clear_ref"] = dict(p_back=round(float(pc.mean()), 4), tv_vs_own=round(float(0.5 * np.abs(dc - d0).sum(-1).mean()), 4))
         for name, wid in (("typhoon", 13), ("sunshower", 8), ("cloudy", 2), ("heavy_fog", 6), ("diamond_dust", 15)):
             # keep each clip's counter / display when it already has that weather, else an active one mid-way
             xw, _ = batch(bs, idx, lc, tb, weather_override=(wid, wid, 500))
@@ -380,7 +385,9 @@ def probes(net, bs, idx, lc, n_max, seed):
             dists[name] = d1
             res[name] = dict(p_back=round(float(p0.mean()), 4), p_back_cf=round(float(p1.mean()), 4),
                              rel=round(float(p1.mean() / max(p0.mean(), 1e-9) - 1), 4),
-                             tv_vs_base=round(float(0.5 * np.abs(d1 - d0).sum(-1).mean()), 4))
+                             tv_vs_base=round(float(0.5 * np.abs(d1 - d0).sum(-1).mean()), 4),
+                             rel_vs_clear=round(float(p1.mean() / max(pc.mean(), 1e-9) - 1), 4),
+                             tv_vs_clear=round(float(0.5 * np.abs(d1 - dc).sum(-1).mean()), 4))
         names = list(dists)
         res["tv_between_weathers"] = {f"{a}~{b}": round(float(0.5 * np.abs(dists[a] - dists[b]).sum(-1).mean()), 4)
                                       for i, a in enumerate(names) for b in names[i + 1:]}

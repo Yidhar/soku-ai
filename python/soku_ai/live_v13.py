@@ -147,7 +147,7 @@ class _Cache:
 
 
 class LiveV13:
-    def __init__(self, knowledge_version=None, max_lag=4):
+    def __init__(self, knowledge_version=None, max_lag=9):
         self.kv = knowledge_version
         self.max_lag = max_lag
         self.reset()
@@ -161,7 +161,7 @@ class LiveV13:
 
     def new_segment(self):
         """A new playable segment (round start): the opponent is not observed until `lag` frames exist again."""
-        self.seg = deque(maxlen=self.max_lag + 1)
+        self.seg = deque(maxlen=self.max_lag + 2)        # + 1: the frame before the oldest observable one (vy history)
         self.seg_first = None
 
     def push(self, frame, ext):
@@ -177,10 +177,33 @@ class LiveV13:
             self.seg_first = item
         self.seg.append(item)
 
-    def features(self, side, lag=0, K=0, pending=(), ext_drop=False, weather_override=None):
+    def replace_last(self, frame, ext):
+        """The newest frame again with a corrected state (giuroll can repeat a frame number after raising its delay
+        during a rollback): replaces the newest entry instead of adding a frame."""
+        if not self.seg:
+            return self.push(frame, ext)
+        item = self.seg[-1]
+        self.seg[-1] = (frame, ext, item[2], item[3])
+        if self.seg_first is item:
+            self.seg_first = self.seg[-1]
+
+    def features(self, side, lag=0, K=0, pending=(), ext_drop=False, weather_override=None, opp=None,
+                 stems_only=False, opp_prev=None):
+        """opp = (frame, ext) of the opponent's source (live netplay: the confirmed snapshot of frame F - L): the
+        opponent block and the enemy objects come from it instead of the entry `lag` frames back (whose habit
+        counters are still used). stems_only: the object token pools stay empty (their per-object game knowledge /
+        trigger work is skipped); every input the six base stems read (self, opp, rel incl. the object radar, card,
+        pend, weather) is exact - the PPO critic's column (ppo_v13.encode_critic reads only those).
+        opp_prev: with `opp`, the frame before it (its opponent vy feeds the vertical height extrapolation; without
+        it the extrapolation has no gravity term, as at a segment start)."""
         now = self.seg[-1]
+        confirmed = opp is not None                      # (`opp` becomes the opponent's side index below)
         ready = len(self.seg) > lag
         old = self.seg[-1 - lag] if ready else self.seg_first
+        if opp is not None:
+            ready = True
+            ref = self.seg[-1 - min(lag, len(self.seg) - 1)]
+            old = (opp[0], opp[1], ref[2], ref[3])
         f, fo = now[0], old[0]
         opp = 1 - side
         me_p, op_p_now, op_p = f.players[side], f.players[opp], fo.players[opp]
@@ -255,8 +278,26 @@ class LiveV13:
         F, Fxy = self._fctx(f, fo, side, opp_known, now[1], old[1])
         me4 = np.array([[mx, my, mvx, mvy]])
         radar_s, pools = A.object_section(of, raw, ochar, oxyv, np.zeros(E, np.int64), own, oside, F, Fxy, me4,
-                                          np.array([face]), 1)
+                                          np.array([face]), 1, radar_only=stems_only)
         rel += radar_s[0].tolist()
+        # vertical aim (assemble_v13.vert_features): the observed opponent frame, lag and the frame before it
+        if confirmed:
+            prev_f = opp_prev
+            lag_eff = lag
+        else:
+            lag_eff = lag if ready else len(self.seg) - 1
+            prev_f = self.seg[-2 - lag_eff][0] if len(self.seg) > lag_eff + 1 else None
+        ovy_prev = float(prev_f.players[opp].vy) if prev_f is not None else 0.0
+        hb = lambda ep: (np.array([list(ep.hurt[:5]) + [(0, 0, 0, 0)] * (5 - len(ep.hurt[:5]))], np.float64),
+                         np.array([min(ep.n_hurt, 5)]))
+        no_box = (np.zeros((1, 5, 4)), np.zeros(1, np.int64))
+        mh = hb(e_now.players[side]) if ext_me else no_box
+        oh = hb(e_old.players[opp]) if ext_op else no_box
+        vert = A.vert_features(np.array([my]), np.array([oy]), np.array([ovy]), np.array([ovy_prev]),
+                               np.array([prev_f is not None]), np.array([lag_eff]),
+                               A.hurt_extent(mh[0], mh[1], np.array([my])), A.hurt_extent(oh[0], oh[1], np.array([oy])),
+                               np.array([ext_me and ext_op]), np.array([kk]))
+        rel += vert[0].tolist()
         obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask = pools
 
         # cards
@@ -318,14 +359,15 @@ class LiveV13:
 
         # pending keys
         pd = np.zeros((1, A.PEND_DIM), np.float32)
-        pd[0, min(max(K, 0), 3)] = 1.0
+        pd[0, int(A.pend_k_col(min(max(K, 0), A.K_MAX)))] = 1.0
         ego = -1 if face < 0 else 1
         for j, key in enumerate(list(pending)[:min(K, A.K_MAX)]):
             kx, ky, b = key
             d = int(A.dir_index(int(kx) * ego, int(ky)))
-            pd[0, 4 + 15 * j + d] = 1.0
+            c = A.pend_slot_col(j)
+            pd[0, c + d] = 1.0
             for i in range(6):
-                pd[0, 4 + 15 * j + 9 + i] = (int(b) & 0x3F) >> i & 1
+                pd[0, c + 9 + i] = (int(b) & 0x3F) >> i & 1
         ids = np.array([[int(T.act_index(me_char, me_p.action)),
                          int(T.act_index(op_p.character, op_p.action)) if opp_known else 0,
                          me_char + 1, op_char + 1 if opp_known else 0]], np.int64)

@@ -59,7 +59,7 @@ def test_predictor_loads_and_matches_the_eager_model(ckpt):
         # eager reference on the batched features of the same frame (the predictor's segment started at frame 0)
         go = m["frame_start"] + max(0, t - lag)
         x = A.assemble(b, [m["frame_start"] + t], [0], [go], [t >= lag], [pred.input_delay],
-                       np.array([list(pend) + [(0, 0, 0)] * (3 - len(pend))], np.int64))
+                       np.array([list(pend) + [(0, 0, 0)] * (A.K_MAX - len(pend))], np.int64))
         xt = {kk: torch.from_numpy(np.asarray(v)) for kk, v in x.items()}
         p = f.players[0]
         d0, b0 = A.ego_key(p.kx, p.ky, p.buttons & 0xFF, p.face)
@@ -68,6 +68,8 @@ def test_predictor_loads_and_matches_the_eager_model(ckpt):
         extra[0, 9:15] = torch.from_numpy(b0)
         extra[0, 15] = float(x["ext_ok"][0])
         extra[0, 16 + pred.input_delay] = 1.0
+        extra[0, M.EXTRA_LAG] = min(lag, t) / M.LAG_SCALE           # the explicit lag inputs (delay-8)
+        extra[0, M.EXTRA_LAG_HI] = float(min(lag, t) > 4)
         xt["extra"] = extra
         with torch.no_grad():
             tr, _ = net.encode(xt)

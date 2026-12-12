@@ -38,12 +38,28 @@ class Frame:
 # collision state (GameObjectBase +0x190 collisionType, +0x194 collisionLimit, +0x1B8 / +0x1BC their values of the
 # previous frame) and GameObject +0x394 grazeCounter / +0x396 projectile-hit counter. Without the bit (data/ext_corpus_v1)
 # the records are the 48-byte v1 layout and those fields decode as 0.
-EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2 = 6, 0x80, 256, 0x01
-EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX = map(Struct, (
-    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i"))
-assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX)] == [16,528,48,56,16]
+# ExtHead.flags bit 1 (EXT_NET, bridges built from 2026-12-12 on, netplay scenes 13 / 14 with a net object only): an
+# 8-byte ExtNet block after the last object record (Ext.net, None without it): giuroll's input delay, frames simulated
+# on guessed remote input, deepest rollback and rollback count since the previous frame packet, stall ticks since the
+# previous frame packet, giuroll presence (bit 0 loaded, bit 1 rollback callbacks registered) and whether this side
+# hosts. Decoders from before it reject such packets ("ext object span"): deploy the DLL together with this file.
+# ExtHead.flags bit 2 (EXT_CONFIRMED, only with EXT_NET; bridges whose giuroll rollback callbacks are registered): 5 more
+# bytes after ExtNet, the frame C of the oldest save giuroll still holds after the tick (every input before C is
+# confirmed: the state at the start of C is final) and the number of kind-7 packets that follow (ExtNet.confirmed_frame
+# / confirmed_count). Kind 7 (CONFIRMED_KIND, same seq): one confirmed snapshot each (ConfirmedFrame), for every frame
+# confirmed since the previous frame packet, oldest first, C last; `frame_ext` reads them into Ext.confirmed.
+# ExtHead.flags bit 3 (EXT_TRUNCATED) only appears in a snapshot's extension body: object records were cut to fit.
+# Frame numbers are the game's frame counter (Ext.time), continuous over a match: the state of a frame packet whose
+# packet has time F is the state at the start of frame F, the same instant a snapshot of frame F holds. When giuroll
+# raises its delay during a rollback, a frame packet can repeat the previous packet's time with a corrected state.
+EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 256, 0x01, 0x02
+EXT_CONFIRMED, EXT_TRUNCATED, CONFIRMED_KIND = 0x04, 0x08, 7
+EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB = map(Struct, (
+    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i", "<4BH2B", "<IB"))
+assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB)] == [16,528,48,56,16,8,5]
 EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
-EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size)
+EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size) + EXT_NETB.size + EXT_CONFB.size
+CONFIRMED_HEAD = Struct("<2I")   # kind 7: frame, frame body length; then the frame body and the extension body
 _NO_BOXES = ((0,0,0,0),)*5
 
 @dataclass(frozen=True)
@@ -100,6 +116,19 @@ class ExtObject:
     projectile_hits:int=0            # GameObject +0x396 (SokuLib: otherProjectileHit)
 
 @dataclass(frozen=True)
+class ExtNet:
+    """Netplay state of the frame (ExtHead.flags & EXT_NET; cpp/soku_bridge/wire.hpp ExtNet)."""
+    local_delay:int=0                # giuroll input delay (net object +0x80)
+    spec_frames:int=0                # saved rollback states - 1: frames simulated on guessed remote input
+    rollback_depth:int=0             # deepest rollback since the previous frame packet (frames; 0 = none)
+    rollbacks:int=0                  # rollbacks since the previous frame packet
+    stall_ticks:int=0                # scene ticks without a simulated frame since the previous frame packet
+    giuroll:int=0                    # bit 0 giuroll.dll loaded, bit 1 rollback callbacks registered
+    is_host:int=0                    # 1 = server / P1
+    confirmed_frame:int=0            # EXT_CONFIRMED: frame C of the oldest save giuroll holds (the state at its start is final)
+    confirmed_count:int=0            # EXT_CONFIRMED: kind-7 packets that follow
+
+@dataclass(frozen=True)
 class Ext:
     seq:int
     time:int=0                       # 0x008985D8 u32: the game's frame counter
@@ -110,6 +139,19 @@ class Ext:
     players:tuple=(ExtFighter(),ExtFighter())
     objects:tuple=((),())            # per player, at most EXT_OBJ_CAP each
     object_totals:tuple=(0,0)        # length of each object list in the game
+    net:object=None                  # ExtNet (flags & EXT_NET) or None
+    confirmed:tuple=()               # ConfirmedFrame snapshots that followed this packet (frame_ext), oldest first
+
+@dataclass(frozen=True)
+class ConfirmedFrame:
+    """A confirmed snapshot (kind 7): the frame packet and extension packet contents of game frame `frame` as the
+    bridge saw them when giuroll saved that frame, with every input before it confirmed. `state.seq` / `ext.seq`
+    are the seq of the frame packet they arrived with; `ext.time` == `frame`."""
+    frame:int
+    state:object                     # Frame
+    ext:object                       # Ext (no net block)
+    @property
+    def truncated(self): return bool(self.ext.flags&EXT_TRUNCATED)
 
 def _ext_boxes(o):
     nh,na=min(o.n_hurt,5),min(o.n_attack,5)
@@ -128,6 +170,12 @@ def encode_ext(e):
             v=astuple(o)
             data.extend(EXT_OBJECT2.pack(*v[:18],*v[21:27]) if e.flags&EXT_OBJ_V2 else EXT_OBJECT.pack(*v[:18]))
             for b in (*o.hurt,*o.attack,*o.attack_rot_box): data.extend(EXT_BOX.pack(*b))
+    if bool(e.flags&EXT_NET)!=(e.net is not None) or (e.flags&EXT_CONFIRMED and not e.flags&EXT_NET):
+        raise ValueError("ext net block")
+    if e.net is not None:
+        n=e.net
+        data.extend(EXT_NETB.pack(n.local_delay,n.spec_frames,n.rollback_depth,n.rollbacks,n.stall_ticks,n.giuroll,n.is_host))
+        if e.flags&EXT_CONFIRMED: data.extend(EXT_CONFB.pack(n.confirmed_frame,n.confirmed_count))
     return packet(EXT_KIND,e.seq,data)
 
 def decode_ext(seq,data):
@@ -151,8 +199,32 @@ def decode_ext(seq,data):
             b=[EXT_BOX.unpack_from(data,pos+EXT_BOX.size*i) for i in range(count)]; pos+=count*EXT_BOX.size
             objs.append(replace(o,hurt=tuple(b[:nh]),attack=tuple(b[nh:nh+na]),attack_rot_box=tuple(b[nh+na:])) if count else o)
         objects.append(tuple(objs))
+    net=None
+    if flags&EXT_CONFIRMED and not flags&EXT_NET: raise ValueError("ext confirmed without net")
+    if flags&EXT_NET:
+        if pos+EXT_NETB.size>len(data): raise ValueError("ext net span")
+        net=ExtNet(*EXT_NETB.unpack_from(data,pos)); pos+=EXT_NETB.size
+        if flags&EXT_CONFIRMED:
+            if pos+EXT_CONFB.size>len(data): raise ValueError("ext net span")
+            net=replace(net,**dict(zip(("confirmed_frame","confirmed_count"),EXT_CONFB.unpack_from(data,pos))))
+            pos+=EXT_CONFB.size
     if pos!=len(data): raise ValueError("ext object span")
-    return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1))
+    return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1),net)
+
+def encode_confirmed(seq,c):
+    """Kind-7 packet of a ConfirmedFrame (the bridge's layout; for tests and tools)."""
+    fb=encode(replace(c.state,seq=seq))[HEADER.size:]
+    eb=encode_ext(replace(c.ext,seq=seq))[HEADER.size:]
+    return packet(CONFIRMED_KIND,seq,CONFIRMED_HEAD.pack(c.frame,len(fb))+fb+eb)
+
+def decode_confirmed(seq,data):
+    if len(data)<CONFIRMED_HEAD.size: raise ValueError("short confirmed snapshot")
+    frame,fl=CONFIRMED_HEAD.unpack_from(data)
+    a=CONFIRMED_HEAD.size
+    if a+fl>len(data): raise ValueError("confirmed snapshot span")
+    e=decode_ext(seq,data[a+fl:])
+    if e.flags&(EXT_NET|EXT_CONFIRMED) or e.time!=frame: raise ValueError("confirmed snapshot ext")
+    return ConfirmedFrame(frame,decode(seq,data[a:a+fl]),e)
 
 def packet(kind, seq, payload):
     return HEADER.pack(MAGIC,VERSION,kind,len(payload),seq)+payload
@@ -187,9 +259,12 @@ def exact(sock,n):
 
 def receive(sock):
     m,v,k,n,seq=HEADER.unpack(exact(sock,16))
-    if (m,v)!=(MAGIC,VERSION) or k not in (1,2,3,4,5,EXT_KIND): raise ValueError("bad header")
+    if (m,v)!=(MAGIC,VERSION) or k not in (1,2,3,4,5,EXT_KIND,CONFIRMED_KIND): raise ValueError("bad header")
     if k==EXT_KIND:
         if not EXT_MIN<=n<=EXT_MAX: raise ValueError("bad size")
+    elif k==CONFIRMED_KIND:
+        if not CONFIRMED_HEAD.size+FRAME_SIZE+EXT_MIN<=n<=CONFIRMED_HEAD.size+FRAME_SIZE+CAP*OBJECT.size+EXT_MAX:
+            raise ValueError("bad size")
     elif (k==2 and not FRAME_SIZE<=n<=FRAME_SIZE+CAP*OBJECT.size) or (k!=2 and n!={1:4,3:3,4:1,5:6}[k]): raise ValueError("bad size")
     return k,seq,exact(sock,n)
 
@@ -198,12 +273,48 @@ def frame(sock):
     if k!=2: raise ValueError("expected frame")
     return decode(s,b)
 
-def frame_ext(sock):
-    """A frame and the extension packet that follows it (a bridge whose handshake carried EXT_FLAG)."""
+def frame_ext(sock,history=None):
+    """A frame and the extension packet that follows it (a bridge whose handshake carried EXT_FLAG). With
+    EXT_CONFIRMED the confirmed snapshots that follow are read too: Ext.confirmed. `history` (ConfirmedHistory):
+    also add them to it."""
     f=frame(sock)
     k,s,b=receive(sock)
     if k!=EXT_KIND or s!=f.seq: raise ValueError("expected extension packet")
-    return f,decode_ext(s,b)
+    e=decode_ext(s,b)
+    if e.flags&EXT_CONFIRMED and e.net.confirmed_count:
+        snaps=[]
+        for _ in range(e.net.confirmed_count):
+            k,s2,b=receive(sock)
+            if k!=CONFIRMED_KIND or s2!=f.seq: raise ValueError("expected confirmed snapshot")
+            snaps.append(decode_confirmed(s2,b))
+        e=replace(e,confirmed=tuple(snaps))
+    if history is not None: history.push(e)
+    return f,e
+
+class ConfirmedHistory:
+    """The confirmed snapshots of the current match by frame number (the last `maxlen` frames). `push` an Ext
+    (frame_ext's); a frame number lower than the newest one kept starts a new match (the history is cleared).
+    `confirmed`: C of the newest packet (None before one with EXT_CONFIRMED)."""
+    def __init__(self,maxlen=64):
+        self.maxlen=int(maxlen); self.frames={}; self.confirmed=None; self.newest=None
+    def clear(self):
+        self.frames.clear(); self.confirmed=None; self.newest=None
+    def push(self,e):
+        if e is None or e.net is None or not e.flags&EXT_CONFIRMED: return
+        for c in e.confirmed:
+            if self.newest is not None and c.frame<self.newest: self.clear()
+            self.frames[c.frame]=c; self.newest=c.frame
+        if self.newest is not None and e.net.confirmed_frame<self.newest: self.clear()
+        self.confirmed=e.net.confirmed_frame
+        if len(self.frames)>self.maxlen:
+            for k in sorted(self.frames)[:len(self.frames)-self.maxlen]: del self.frames[k]
+    def get(self,frame):
+        """ConfirmedFrame of `frame`, None when it is not (or no longer) kept or not confirmed yet."""
+        return self.frames.get(frame)
+    def at_most(self,frame):
+        """The newest kept snapshot of a frame <= `frame` (None: none)."""
+        ks=[k for k in self.frames if k<=frame]
+        return self.frames[max(ks)] if ks else None
 
 def handshake(sock,ext=False):
     """-> (mode, side). ext=True: the bridge must announce extension packets (EXT_FLAG); without it a bridge that

@@ -7,17 +7,40 @@ from pathlib import Path
 from subprocess import Popen
 
 
+def _lock_holders(path):
+    """PIDs holding a flock on `path` (/proc/locks), for the error message."""
+    try:
+        ino = os.stat(path).st_ino
+        out = []
+        for line in open("/proc/locks"):
+            parts = line.split()
+            if len(parts) > 5 and parts[1] == "FLOCK" and parts[5].split(":")[-1] == str(ino):
+                out.append(int(parts[4]))
+        return out
+    except (OSError, ValueError):
+        return []
+
+
 @contextmanager
-def worker_lock(root):
-    """One managed environment per game tree, as on Windows."""
+def worker_lock(root, wait=None):
+    """One managed environment per game tree, as on Windows. A tree still held by the previous block's game (its
+    processes take a few seconds to exit after the trainer that owned them) is waited for up to `wait` seconds
+    (SOKU_WORKER_LOCK_WAIT, default 90) before it counts as in use."""
+    import time
     path = root / ".rl-worker.lock"
     if path.resolve() != path:
         raise ValueError("linked worker lock")
+    wait = float(os.environ.get("SOKU_WORKER_LOCK_WAIT", 90)) if wait is None else wait
+    deadline = time.monotonic() + wait
     with path.open("a+b") as f:
-        try:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise RuntimeError(f"worker already in use: {root}") from exc
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"worker already in use: {root} (held by pid {_lock_holders(path)})") from exc
+                time.sleep(1.0)
         yield
 
 

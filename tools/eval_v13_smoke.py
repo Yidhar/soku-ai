@@ -34,6 +34,8 @@ from soku_ai import model_v13 as M  # noqa: E402
 from soku_ai.blocks_v13 import BlockSet, find_blocks  # noqa: E402
 from soku_ai.weather_table import CLEAR  # noqa: E402
 
+CLEAR_REF = (CLEAR, 0, 300)        # applied weather none, forecast Sunny at counter 300
+
 BACK = (1, 4)          # env.DIR indices of back / down-back (guarding)
 
 
@@ -59,7 +61,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--ckpt", required=True)
     p.add_argument("--blocks", required=True)
-    p.add_argument("--windows", type=int, default=64)
+    p.add_argument("--windows", type=int, default=256,
+                   help="validation windows (64 gave too few card presses: F1 0 by chance on the full run)")
     p.add_argument("--chunk", type=int, default=64)
     p.add_argument("--seed", type=int, default=13)
     a = p.parse_args()
@@ -86,6 +89,8 @@ def main():
             r["risk_take_hit_auc"] = BC.auc(torch.cat(stats["risk_p"]).numpy(), torch.cat(stats["risk_y"]).numpy())
         r.update(BC.extra_metrics(stats))          # onset_dir_acc, bullet head (v13.1)
         res[f"val_K{K}"] = {k: (round(float(v), 4) if np.isscalar(v) else v) for k, v in r.items()}
+        # rare presses: F1 at 0.5 alone says little (a calibrated ~1% press rarely exceeds 0.5 on its exact frame)
+        res[f"val_K{K}"]["cards"] = BC.card_bit_metrics(net, x, tg)
 
     # counterfactuals on K = 0 windows (same frames, modified inputs)
     wins = [(ri, st, 0, False, -1) for ri, st, *_ in base]
@@ -108,7 +113,9 @@ def main():
     res["bullet_removal"] = dict(frames=int(m.sum()),
                                  dir_flip=round(float((o["dir"][m].argmax(-1) != orr["dir"][m].argmax(-1)).mean()), 4)
                                  if m.any() else None)
-    clear = run(net, rebuild(weather_override=(CLEAR, CLEAR, 0)), tg)
+    # reference: clear with a forecast running (21, 0, 300) - the state of most fight frames; (21, 21, 0) "no weather,
+    # nothing forecast" is 1.7% of frames (pre-round) and overriding it mid-fight is out of distribution
+    clear = run(net, rebuild(weather_override=CLEAR_REF), tg)
     bk0 = clear["dir"][direct][:, BACK].sum(-1).mean()
     w = {}
     for name, wid in (("typhoon", 13), ("sunshower", 8), ("diamond_dust", 15), ("cloudy", 2), ("heavy_fog", 6)):

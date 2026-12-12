@@ -132,3 +132,40 @@ def test_stall_ticks_do_not_step_or_reset_the_policy(tmp_path, monkeypatch):
     first = bytes(obs["blob"][: obs["size"][0]])
     body = first[mod.w.HEADER.size:]
     assert mod.w.decode(mod.w.HEADER.unpack(first[: mod.w.HEADER.size])[-1], body).scene_id in (13, 14)
+
+
+def _run_with_pause(mod, monkeypatch, clock_continues):
+    """A > 0.5 s silence of the bridge between frames 5 and 6 (giuroll waiting for the peer). With an extension
+    packet whose game clock continues, it is a netplay pause (state kept); a clock jump is a real discontinuity."""
+    clock = {"t": 1000.0, "i": 0}
+    real_read = mod.Agent.read_frame
+
+    def read_frame(self, reader):
+        f = real_read(self, reader)
+        i = clock["i"]
+        clock["i"] += 1
+        clock["t"] += 0.9 if i == 6 else 0.016
+        game_time = 100 + i if (clock_continues or i < 6) else 5000 + i
+        self.cur_ext = w.Ext(seq=f.seq, time=game_time)
+        return f
+
+    monkeypatch.setattr(mod.Agent, "read_frame", read_frame)
+    monkeypatch.setattr(mod.time, "perf_counter", lambda: clock["t"])
+    return _run(mod, lambda i: 0)
+
+
+def test_netplay_pause_with_a_continuous_game_clock_keeps_the_state(tmp_path, monkeypatch):
+    import json
+    mod = _load_run_agent()
+    monkeypatch.setattr(mod, "LOG_DIR", tmp_path)
+    policy, _ = _run_with_pause(mod, monkeypatch, clock_continues=True)
+    assert [had for _, _, had in policy.seen] == [False] + [True] * 11
+    row = json.loads((tmp_path / "matches.jsonl").read_text(encoding="utf8").splitlines()[-1])
+    assert row["resets"] == {"start": 1} and row["net_pauses"] == 1
+
+
+def test_wall_gap_with_a_clock_jump_still_resets(tmp_path, monkeypatch):
+    mod = _load_run_agent()
+    monkeypatch.setattr(mod, "LOG_DIR", tmp_path)
+    policy, _ = _run_with_pause(mod, monkeypatch, clock_continues=False)
+    assert [had for _, _, had in policy.seen].count(False) == 2

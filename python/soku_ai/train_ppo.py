@@ -16,6 +16,7 @@ Phase 9 (v8) upgrades:
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from contextlib import ExitStack
 import hashlib
 import json
@@ -48,7 +49,9 @@ from .opp_pred import HORIZON, N_CLASSES
 from .policy import load_policy, positive_aggression
 from .ppo import compute_hoisted_critic_and_anchor, parameter_groups, update
 from .rewards import RLReward
-from .rollout import close_slot, collect, feature_layout, initialize, pause_standby, pfsp_weights, resume_standby
+from .rollout import (
+    close_slot, collect, feature_layout, initialize, p1_char_weights, pause_standby, pfsp_weights, resume_standby,
+)
 from .telemetry import (
     Metrics,
     check_rollout_alarms,
@@ -99,6 +102,9 @@ DEFAULTS = dict(
     kl_btn_scale=1.,
     kl_dir_scale=1.,
     kl_threat_scale=None,
+    kl_card_bits_scale=3.,
+    kl_skill_scale=2.,
+    kl_up_scale=2.,
     entropy_btn_scale=1.,
     prioritize_com=False,
     reward_profile="default",
@@ -123,6 +129,13 @@ DEFAULTS = dict(
     opp_pred_coef=0.,
     opp_pred_lr=1e-3,
     script_com=False,
+    # league (v13): all-character learner, PFSP per (opponent, character), the BC anchor's fixed share, and the
+    # early-stop rules a long self-play league keeps (see parser())
+    p1_chars=None,
+    p1_char_pfsp=False,
+    pfsp_hard_frac=1.,
+    bc_anchor_frac=None,
+    auto_stop_mode=None,
 )
 
 # PFSP records of the scripted stand-ins live in state["com_pool"] next to those of the built-in COM, under this
@@ -149,6 +162,8 @@ def verify_bc_gate(init_from, ck, *, bc_gate_json=None, allow_failed_bc_gate=Fal
     if allow_failed_bc_gate:
         return None
     fv = checkpoint_feature_version(ck)
+    if fv >= 13 and not bc_gate_json:
+        return None          # v13 BC is accepted by its own diag / eval (tools/diag_v13.py), not the v8 audit gate
     is_bc = "training" not in ck
     gate_path = None
     if bc_gate_json:
@@ -186,6 +201,36 @@ def verify_bc_gate(init_from, ck, *, bc_gate_json=None, allow_failed_bc_gate=Fal
     return data
 
 
+def build_optimizer(net, a, ck, groups, lrs, fresh, adam_kw):
+    """Adam over `groups` (lr per group in `lrs`) with the checkpoint's state restored (training_state).
+    v13 threat skip trained (user decision 2026-12-12): skip_in / skip_gate / skip_proj get their own LAST group at
+    v13_skip_lr_scale x the actor lr. A saved state from before the split (skip inside the actor group) loads into
+    that old layout and the skip parameters (with any Adam moments) move to the new group afterwards; a saved state
+    that already has the group loads into the split layout. -> (opt, training state, lrs)."""
+    skip_params = [prm for name, prm in net.named_parameters()
+                   if name.startswith(("skip_in.", "skip_gate.", "skip_proj."))] if getattr(net, "threat_skip", False) else []
+    saved_groups = len((ck.get("optimizer") or {}).get("param_groups", [])) if ("training" in ck and not fresh) else 0
+    split = bool(skip_params) and (getattr(a, "v13_skip_train", "freeze") == "train" or saved_groups == len(groups) + 1)
+    sk = {id(prm) for prm in skip_params}
+    groups, lrs = list(groups), list(lrs)
+    if split and saved_groups == len(groups) + 1:
+        groups[0] = {"params": [prm for prm in groups[0]["params"] if id(prm) not in sk]}
+        groups.append({"params": skip_params})
+    opt = torch.optim.Adam(groups, lr=a.lr, eps=1e-5, **adam_kw)
+    state = training_state(ck, opt, fresh)
+    for group in opt.param_groups:
+        for prm in group["params"]:
+            st = opt.state.get(prm)
+            if st and "exp_avg" in st and st["exp_avg"].shape != prm.shape:
+                opt.state.pop(prm, None)          # a layer widened on load (new input columns): fresh moments
+    if split and len(opt.param_groups) == len(lrs):
+        opt.param_groups[0]["params"] = [prm for prm in opt.param_groups[0]["params"] if id(prm) not in sk]
+        opt.add_param_group({"params": skip_params})            # Adam moments stay keyed by parameter
+    if split:
+        lrs.append(a.lr * getattr(a, "v13_skip_lr_scale", 0.5))
+    return opt, state, lrs
+
+
 def training_state(ck, opt, fresh=False):
     if "training" in ck and not fresh:
         saved = ck["optimizer"]
@@ -221,7 +266,9 @@ def com_weights(state, difficulty, opponents):
     return pfsp_weights([pool.get((difficulty, c), (0, 0)) for c in opponents], floor=.15)
 
 
-def record_episodes(state, episodes, prioritize_com):
+def record_episodes(state, episodes, prioritize_com, per_char=False):
+    """PFSP bookkeeping. per_char (v13 league): also per (opponent, opponent character) in state["pool_chars"]
+    and per own character in state["p1_char_pool"]."""
     for ep in episodes:
         if not ep["complete"]:
             continue
@@ -230,9 +277,101 @@ def record_episodes(state, episodes, prioritize_com):
             record = state.setdefault("com_pool", {}).setdefault(key, [0, 0])
         else:
             record = state["pool"].get(ep["opponent"])
+            if per_char and record is not None and ep.get("opponent_char") is not None:
+                # PFSP per (opponent, opponent character) and per own character (all-character learner)
+                per = state.setdefault("pool_chars", {}).setdefault(ep["opponent"], {})
+                rc = per.setdefault(str(int(ep["opponent_char"])), [0, 0])
+                rc[0] += ep["win"]
+                rc[1] += 1
+            if per_char and record is not None and ep.get("p1_char") is not None:
+                rp = state.setdefault("p1_char_pool", {}).setdefault(str(int(ep["p1_char"])), [0, 0])
+                rp[0] += ep["win"]
+                rp[1] += 1
         if record is not None:
             record[0] += ep["win"]
             record[1] += 1
+
+
+def _nice_init(nice, init, *args):
+    """Worker initializer: lower this process's priority, then the usual rollout.initialize."""
+    import os
+    try:
+        if hasattr(os, "nice"):
+            os.nice(int(nice))
+        else:
+            import psutil
+            psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+    except Exception:          # noqa: BLE001 - a priority change is best effort
+        pass
+    return init(*args)
+
+
+def _NicePool(nice, n, initializer=None, initargs=()):
+    return ProcessPoolExecutor(n, initializer=_nice_init, initargs=(nice, initializer, *initargs))
+
+
+def physical_core_split(n_learner_cores):
+    """Linux: (learner vCPUs, actor vCPUs) giving the learner n whole physical cores (both hyperthreads) and the
+    actors / games everything else, so learner threads never share a core with an actor. None when it cannot."""
+    import os
+    if not hasattr(os, "sched_getaffinity") or n_learner_cores <= 0:
+        return None
+    allowed = sorted(os.sched_getaffinity(0))
+    cores = {}
+    for c in allowed:
+        try:
+            sib = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list").read_text().strip()
+        except OSError:
+            sib = str(c)
+        cores.setdefault(sib, []).append(c)
+    groups = sorted(cores.values(), key=lambda g: min(g))
+    if len(groups) <= n_learner_cores:
+        return None
+    learner = sorted(c for g in groups[:n_learner_cores] for c in g)
+    actors = sorted(c for g in groups[n_learner_cores:] for c in g)
+    return learner, actors
+
+
+def _pin_init(cpus, nice, init, *args):
+    """Worker initializer: run on the actor vCPUs (games inherit it), lower priority, then rollout.initialize."""
+    import os
+    try:
+        os.sched_setaffinity(0, cpus)
+    except (AttributeError, OSError):
+        pass
+    return _nice_init(nice, init, *args) if nice else init(*args)
+
+
+def _PinPool(cpus, nice, n, initializer=None, initargs=()):
+    return ProcessPoolExecutor(n, initializer=_pin_init, initargs=(cpus, nice, initializer, *initargs))
+
+
+def _finite(v):
+    """JSON-safe copy of a metrics row: non-finite floats become None (json.dumps(allow_nan=False) raised on an inf
+    metric and ended a run)."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {k: _finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_finite(x) for x in v]
+    return v
+
+
+def check_v13_training_pool(anchor, paths):
+    """User decision (2026-12-11): a v13 learner trains only against the BC anchor, its own snapshots and
+    exploiters - all v13, and the anchor is the only human-BC model among them. Older neural models (p10f etc.)
+    are fixed external yardsticks (--eval-pool), never training opponents."""
+    bad = []
+    for path in paths:
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        fv = checkpoint_feature_version(ck)
+        if fv < 13:
+            bad.append(f"{path} (feature version {fv}: evaluation-only)")
+        elif "training" not in ck and Path(path).resolve() != Path(anchor).resolve():
+            bad.append(f"{path} (a BC model other than the KL anchor)")
+    if bad:
+        raise ValueError("v13 training pool = BC anchor + Main snapshots + exploiters only; refusing: " + "; ".join(bad))
 
 
 def freeze_input(path, out):
@@ -290,14 +429,42 @@ def record_validation(state, score, schedule, stages, threshold, required, *, pr
     return best
 
 
+def apply_v13_skip_policy(net, mode):
+    """'freeze': the v13 threat-skip parameters get requires_grad False; 'train': True. Returns their count."""
+    n = 0
+    for name, prm in net.named_parameters():
+        if name.startswith(("skip_in.", "skip_gate.", "skip_proj.")):
+            prm.requires_grad_(mode == "train")
+            n += prm.numel()
+    return n
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--init-from", default="data/reimu_bc_v3.pt")
     p.add_argument("--kl-anchor")
     p.add_argument("--p1-char", type=int, choices=range(20), help="learner character (default 0; inherited on resume)")
+    p.add_argument("--p1-chars", type=csv_int,
+                   help="all-character learner (v13): comma-separated character ids, one drawn per match; its "
+                        "snapshots are character-agnostic (config character None). Overrides --p1-char")
+    p.add_argument("--p1-char-pfsp", action=argparse.BooleanOptionalAction,
+                   help="with --p1-chars: draw the learner's own character by its loss rate (weight 0.25 + "
+                        "(1 - win rate)^2) instead of uniformly")
+    p.add_argument("--pfsp-hard-frac", type=float,
+                   help="PFSP mix: this share hard-opponent weighting (1 - p)^2, the rest even weighting p(1 - p) "
+                        "(default 1 = hard only, as before; the v13 league uses 0.7)")
+    p.add_argument("--bc-anchor-frac", type=float,
+                   help="league: share of self-play matches against the KL anchor (the human BC model) whatever "
+                        "its PFSP weight (default 0.15 for a v13 league, else 0)")
+    p.add_argument("--auto-stop-mode", choices=("full", "collapse_only"),
+                   help="--auto-stop rules: full (collapse, stagnation, overcook) or collapse_only (sustained "
+                        "collapse alarms only; a league scheduler judges progress). Default collapse_only for a "
+                        "v13 league, else full")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--schedule", choices=("vscom", "league", "exploiter"))
-    p.add_argument("--target", help="immutable main snapshot for exploiter selfplay")
+    p.add_argument("--target", nargs="+", help="immutable main snapshot(s) for exploiter selfplay; several: each match "
+                                               "draws one of them uniformly (population league: the Utsuho and the "
+                                               "Youmu Main)")
     p.add_argument("--exploiter-bonus", action=argparse.BooleanOptionalAction, default=True,
                    help="exploiter schedule: pay the extra per-hit bonus (default, as before); --no-exploiter-bonus "
                         "leaves the exploiter with the plain reward profile")
@@ -313,7 +480,9 @@ def parser():
                    help="bypass pre-PPO BC gate check (debug/ablation only)")
     p.add_argument("--aggression", type=positive_aggression)
     p.add_argument("--aggression-range", type=aggression_range, metavar="LO,HI")
-    p.add_argument("--com-fraction", type=float, default=.5)
+    p.add_argument("--com-fraction", type=float,
+                   help="league: share of workers playing the COM (default 0.5, inherited on resume; v13: 0 - the "
+                        "COM and the scripted AIs are evaluation-only)")
     p.add_argument("--difficulties", type=csv_int)
     p.add_argument("--opponents", type=csv_int)
     p.add_argument("--promote-rate", type=float, default=.75)
@@ -341,6 +510,10 @@ def parser():
     p.add_argument("--clip", type=float)
     p.add_argument("--reward-profile", choices=tuple(RLReward.PROFILES))
     p.add_argument("--critic-warmup", type=int, help="critic-only updates at start or explicit reinit")
+    p.add_argument("--critic-rewarm", type=int, default=0,
+                   help="critic-only updates (actor frozen) when the value targets changed on a resumed run (reward / "
+                        "gamma switch): once per new --critic-rewarm-tag")
+    p.add_argument("--critic-rewarm-tag", default=None, help="identifies one re-warm-up (see --critic-rewarm)")
     p.add_argument("--reinit-critic-from-actor", action="store_true",
                    help="copy actor encoder to critic and reset value head and critic moments")
     p.add_argument("--kl-btn-scale", type=float)
@@ -351,6 +524,58 @@ def parser():
     p.add_argument("--opp-pred-coef", type=float,
                    help="weight of the auxiliary loss that makes the actor features predict the opponent's action "
                         "class 15 frames ahead (default 0 = off: no head, no labels; inherited on resume)")
+    p.add_argument("--v13-delay-process", choices=("auto", "on", "off"), default="auto",
+                   help="v13 delay-8: every v13 side trained for it (config delay_process) gets the per-frame own input "
+                        "delay process K 0..8 with rare +-1 steps (delay_v13.KProcess, giuroll semantics) in rollouts; "
+                        "auto = on for a delay-8 learner. The observation lag process always follows each checkpoint")
+    p.add_argument("--v13-k-step-prob", type=float, default=None,
+                   help="per-frame probability of a +-1 K step of --v13-delay-process (default delay_v13.P_KSTEP_FRAME, "
+                        "1/3600)")
+    p.add_argument("--v13-fused-actor", action=argparse.BooleanOptionalAction, default=True,
+                   help="v13 rollouts: encoder + GRU + sampling of a decision in one traced call (default on; same "
+                        "distribution and behaviour logits as encode_actor + actor_step + act)")
+    p.add_argument("--v13-lean-critic", action=argparse.BooleanOptionalAction, default=True,
+                   help="v13 rollouts: the critic's feature column skips the object token pools (the critic reads "
+                        "only the base stems; identical values)")
+    p.add_argument("--worker-base", type=int, default=0,
+                   help="first game worker id (ids worker_base .. + workers, standby after them; < 128): several "
+                        "learners on one machine use disjoint ranges")
+    p.add_argument("--mirror-keep", type=float, default=1.0,
+                   help="single-character learner: keep only this share of drawn opponents fixed to its own character "
+                        "(its lineage's snapshots) - the population league's Mains use 0.25 (1 = off)")
+    p.add_argument("--actor-group", type=int, default=1,
+                   help="v13: sampler slots per actor process with batched forwards (batched_actor_v13; 1 = one "
+                        "process per game, as before; 2 was best on the c3 box)")
+    p.add_argument("--actor-max-wait", type=float, default=0.05, help="--actor-group: flush a partial batch after S s")
+    p.add_argument("--worker-anchor", action=argparse.BooleanOptionalAction, default=False,
+                   help="v13 with --hoist-critic-anchor: the workers compute the KL anchor's prior over their own rollout "
+                        "(batched, on the actor cores, persistent anchor state per worker) instead of the learner's "
+                        "hoist; the learner keeps the cheap critic part")
+    p.add_argument("--collapse-exempt", type=lambda v: tuple(x for x in v.split(",") if x), default=(),
+                   metavar="ALARM,...",
+                   help="collapse alarm classes that do not stop the run (--auto-stop), e.g. TURTLE_COLLAPSE for the "
+                        "population league's main exploiters; every other collapse check stays")
+    p.add_argument("--collapse-role", choices=("main", "main_exploiter", "league_exploiter"), default=None,
+                   help="role-aware collapse rules (population league): main / league_exploiter = TURTLE at guard rate "
+                        "> 0.30, passive > 0.45 or pooled guard crushes per round > 0.80; main_exploiter = stop only for "
+                        "passive > 0.50, KL_EXPLOSION, SPAM_COLLAPSE or HOLD_COLLAPSE (default: the v8-v12 rules)")
+    p.add_argument("--learner-cores", type=int, default=0,
+                   help="Linux: pin the learner to this many whole physical cores (both hyperthreads) and the actor "
+                        "workers + their games to the rest (0 = no pinning); e.g. 16 on a c3-highcpu-88 with "
+                        "--train-threads 32")
+    p.add_argument("--actor-nice", type=int, default=0,
+                   help="lower the actor processes' priority (posix os.nice(N); Windows below-normal) so the learner "
+                        "threads are not starved (10 gave +20%% end-to-end on c3)")
+    p.add_argument("--v13-skip-train", choices=("freeze", "train"), default="freeze",
+                   help="v13 threat-skip layers (skip_in / skip_gate / skip_proj): frozen (default) or trained")
+    p.add_argument("--kl-card-bits-scale", type=float,
+                   help="anchor KL weight of button bits 4 / 5 (card select / use) on direct frames (1 = plain KL)")
+    p.add_argument("--kl-skill-scale", type=float,
+                   help="weight of an extra binary anchor KL on P(intent in skill intents) (0 = off)")
+    p.add_argument("--kl-up-scale", type=float,
+                   help="weight of an extra binary anchor KL on P(direction in up directions) on direct frames (0 = off)")
+    p.add_argument("--v13-skip-lr-scale", type=float, default=0.5,
+                   help="--v13-skip-train train: the skip layers' own Adam group runs at this x the actor lr")
     p.add_argument("--opp-pred-lr", type=float,
                    help="learning rate of the prediction head itself (default 1e-3; the backbone keeps --lr)")
     p.add_argument("--infer-elo", type=float,
@@ -423,6 +648,8 @@ def _compact_rollout_row(row):
         entropy_hold=row.get("entropy_hold", 1.0),
         kl=row.get("kl", 0.0),
         kl_dir=row.get("kl_dir", 0.0),
+        kl_btn=row.get("kl_btn", 0.0),
+        kl_hold=row.get("kl_hold", 0.0),
         explained_variance=row.get("explained_variance", 0.0),
     )
 
@@ -435,7 +662,35 @@ def train(a):
         return _train(a)
 
 
+def apply_overrides(a):
+    """<out-dir>/overrides.json (machine-local, e.g. written by hand on one VM of a league): {"train_threads": 16,
+    "actor_group": 1, ...} replaces those arguments of this invocation (and of every resume while the file is
+    there), so throughput knobs can be tuned per machine without touching the league's shared config."""
+    ov = {}
+    # the learner's directory (all its generations / restarts), then this run's out dir
+    for p in (Path(a.out_dir).parent / "overrides.json", Path(a.out_dir) / "overrides.json"):
+        if p.is_file():
+            ov.update(json.loads(p.read_text(encoding="utf8")))
+    if not ov:
+        return {}
+    valid = {k: v for k, v in ov.items() if hasattr(a, k.replace("-", "_"))}
+    # population league: an override KL is a base value - the learner's rollback hardening (state.json kl_scale)
+    # multiplies it like the league's own KL arguments, so a guard / hand override cannot silently undo it
+    scale = 1.0
+    try:
+        scale = float(json.loads((Path(a.out_dir).parent / "state.json").read_text(encoding="utf8")).get("kl_scale", 1.0))
+    except (OSError, ValueError, TypeError):
+        pass
+    for k, v in valid.items():
+        if k.replace("-", "_") in ("kl_coef", "kl_final") and v is not None:
+            v = float(v) * scale
+        setattr(a, k.replace("-", "_"), v)
+    print(json.dumps(dict(overrides=valid, ignored=sorted(set(ov) - set(valid)), kl_scale=scale)), flush=True)
+    return valid
+
+
 def _train(a):
+    apply_overrides(a)
     net, weights, ck = load_policy(a.init_from)          # (a v12 rev 1 file comes back converted to the current rev)
     upgraded = False
     had_training = "training" in ck
@@ -478,6 +733,11 @@ def _train(a):
         # Older PPO runs always used Reimu, regardless of their BC initializer.
         settings = {"p1_char": 0, **settings}
 
+    is_v13 = net.feature_version >= 13
+    if is_v13 and a.com_fraction is None:
+        # a v13 learner never trains against the COM or the scripted AIs (evaluation-only)
+        a.com_fraction = settings.get("com_fraction", 0.0)
+
     # A pool-only invocation must not silently fall back to the vscom curriculum.
     if a.eval_pool and not settings:
         if a.schedule is None:
@@ -488,6 +748,25 @@ def _train(a):
     for key, default in DEFAULTS.items():
         if getattr(a, key) is None:
             setattr(a, key, settings.get(key, default))
+    if a.p1_chars is not None:
+        a.p1_chars = tuple(sorted(set(int(c) for c in a.p1_chars)))
+        if len(a.p1_chars) == 1:
+            a.p1_char, a.p1_chars = a.p1_chars[0], None
+        else:
+            a.p1_char = a.p1_chars[0]     # validation / bookkeeping default; matches draw from p1_chars
+    if a.bc_anchor_frac is None:
+        a.bc_anchor_frac = 0.15 if (is_v13 and a.schedule == "league") else 0.0
+    if a.auto_stop_mode is None:
+        a.auto_stop_mode = "collapse_only" if (is_v13 and a.schedule == "league") else "full"
+    if is_v13:
+        # User decision (2026-12-11): all rule/scripted AIs (built-in COM, th123_ai scripts) and all older or
+        # polluted models are evaluation-only for v13 - the training pool is the BC anchor, Main snapshots and
+        # exploiters (checked below once the pool is known).
+        if a.schedule == "vscom" or a.com_fraction > 0 or a.script_com or a.prioritize_com:
+            raise ValueError("v13: the COM and the scripted AIs are evaluation-only - use --schedule league or "
+                             "exploiter with --com-fraction 0 and without --script-com / --prioritize-com")
+    elif a.p1_chars:
+        raise ValueError("--p1-chars needs a character-agnostic (v13) learner")
 
     # Version-aware smart defaults (preserve 100% legacy fv<=7 behavior while enabling Phase 9 defaults on v8)
     if a.kl_threat_scale is None:
@@ -516,7 +795,13 @@ def _train(a):
     def _probe_ext(bundle):
         b = Path(bundle)
         return b.with_name(b.stem + "_ext.npz")
-    if a.probe_bundle is None:
+    if net.feature_version >= 13:
+        # the Tier C probe bundle and scripts/audit_bc.evaluate_probes are v8..v12 features; v13 has its own probes
+        # (tools/diag_v13.py), so the old ones are always off for it
+        if a.probe_bundle not in (None, "", "none", "off"):
+            print(json.dumps(dict(note="v13: old Tier C probes skipped", probe_bundle=a.probe_bundle)), flush=True)
+        a.probe_bundle = None
+    elif a.probe_bundle is None:
         if (is_v8 and DEFAULT_PROBE_BUNDLE.is_file()
                 and (net.feature_version < 12 or _probe_ext(DEFAULT_PROBE_BUNDLE).is_file())):
             a.probe_bundle = str(DEFAULT_PROBE_BUNDLE.resolve())
@@ -533,7 +818,13 @@ def _train(a):
     # `opponents` (which characters the COM and character-agnostic pool models play) may widen on resume: it only
     # changes who the learner meets from here on, validation has its own --eval-com-opponents, and the per-character
     # COM records simply gain entries.
-    if any(k in settings and settings[k] != getattr(a, k) for k in ("schedule", "difficulties", "p1_char")):
+    def _same_task(k):
+        if not settings:
+            return True
+        if k == "p1_chars":       # saved as a tuple, maybe read back as a list; None / missing = one character
+            return tuple(sorted(settings.get(k) or ())) == tuple(a.p1_chars or ())
+        return k not in settings or settings[k] == getattr(a, k)
+    if not all(_same_task(k) for k in ("schedule", "difficulties", "p1_char", "p1_chars")):
         raise ValueError("changed curriculum/validation task: initialize a new --out-dir with --fresh")
     if (
         min(
@@ -541,11 +832,15 @@ def _train(a):
             a.anneal_steps, a.snapshot_every, a.eval_matches, a.promote_streak,
         ) < 1
         or not 1 <= a.workers <= 64
-        or (a.standby_workers and a.workers * 2 > 64)
+        or (a.standby_workers and a.workers * 2 > 128)
+        or a.worker_base < 0 or a.worker_base + a.workers * (2 if a.standby_workers else 1) > 128
         or a.rollout_steps % a.chunk
         or a.eval_every < 0
         or a.eval_com_matches < 0
         or not 0 <= a.com_fraction <= 1
+        or not 0 <= a.pfsp_hard_frac <= 1
+        or not 0 <= a.bc_anchor_frac < 1
+        or any(i not in range(20) for i in (a.p1_chars or ()))
         or not 0 <= a.promote_rate <= 1
         or min(a.kl_coef, a.kl_final, a.entropy_coef, a.opp_pred_coef) < 0
         or a.lr <= 0
@@ -575,13 +870,18 @@ def _train(a):
         raise ValueError("--target required")
 
     from .fast_gru import configure_cpu_threads, cpu_bf16_support, resolve_bf16
+    pin = physical_core_split(a.learner_cores) if getattr(a, "learner_cores", 0) else None
+    if pin is not None:
+        import os
+        os.sched_setaffinity(0, pin[0])          # this (learner) process and its torch threads; workers re-pin
+        print(json.dumps(dict(learner_cpus=len(pin[0]), actor_cpus=len(pin[1]))), flush=True)
     learner_threads, thread_notes = configure_cpu_threads(a.train_threads or None)
     use_bf16 = resolve_bf16(getattr(a, "bf16", "auto"), feature_version=net.feature_version)
     print(json.dumps({"learner_threads": learner_threads, "cpu_bf16": cpu_bf16_support(), "bf16_autocast": use_bf16,
                       **({"thread_notes": thread_notes} if thread_notes else {})}), flush=True)
     torch.manual_seed(a.seed)
     input_layers_changed = False
-    if net.feature_version >= 12 and a.netplay_input_delay is not None:
+    if net.feature_version == 12 and a.netplay_input_delay is not None:
         # v12 observes its pending inputs: the input layers grow by 15 zero columns per delayed frame.
         from .model_v12 import set_v12_input_delay
         widened = set_v12_input_delay(ck, int(a.netplay_input_delay))
@@ -591,11 +891,26 @@ def _train(a):
         ck = widened
         net = net_from_checkpoint(ck).eval()
         net.load_state_dict(ck["model_state_dict"])
-    cfg = {**ck["config"], "character": a.p1_char}
+    # an all-character learner (--p1-chars) leaves character-agnostic snapshots: opponents draw their character
+    cfg = {**ck["config"], "character": None if a.p1_chars else a.p1_char,
+           "characters": list(a.p1_chars) if a.p1_chars else None}
+    from .policy import checkpoint_delay8
+    v13_k_process = net.feature_version >= 13 and (
+        a.v13_delay_process == "on" or (a.v13_delay_process == "auto" and checkpoint_delay8(ck)))
+    if v13_k_process and a.netplay_input_delay is not None:
+        raise ValueError("--v13-delay-process draws K per frame: drop --netplay-input-delay")
     if a.netplay_input_delay is not None:
         if not 0 <= a.netplay_input_delay <= 10:
             raise ValueError("--netplay-input-delay must be in 0..10")
-        cfg.update(delay=0, delay_min=0, input_delay=int(a.netplay_input_delay))
+        if net.feature_version >= 13:
+            # v13 reads K = 0..3 pending inputs natively (no widening) and was trained with an observation delay of
+            # 4 (min 2) - the delay the live agent keeps for it online too (run_agent.py); only K changes
+            if not 0 <= a.netplay_input_delay <= 8:
+                raise ValueError("v13: --netplay-input-delay must be in 0..8")
+            cfg.update(input_delay=int(a.netplay_input_delay))
+            net.input_delay = int(a.netplay_input_delay)
+        else:
+            cfg.update(delay=0, delay_min=0, input_delay=int(a.netplay_input_delay))
     if is_v8:
         cfg["infer_elo"] = float(a.infer_elo)
     # Auxiliary opponent-prediction head: a checkpoint that has one keeps it (load_policy built it from the
@@ -607,6 +922,13 @@ def _train(a):
         net.add_opp_pred(N_CLASSES)
         cfg["opp_pred"] = {"horizon": HORIZON, "classes": N_CLASSES}
     opp_head = list(net.opp_pred.parameters()) if net.opp_pred is not None else []
+    if getattr(net, "threat_skip", False):
+        # v13 threat skip (skip_in / skip_gate / skip_proj): its BC solution is extreme (skip vector rms ~33, gates
+        # saturated, two button channels at -248 / +204) and carries half of the button head's input; PPO steps on
+        # it move the buttons a lot. Default: frozen (requires_grad off; the optimizer groups stay the same, so a
+        # saved optimizer state still loads). --v13-skip-train train lets it learn with the rest.
+        n_skip = apply_v13_skip_policy(net, getattr(a, "v13_skip_train", "freeze"))
+        print(json.dumps(dict(v13_threat_skip=getattr(a, "v13_skip_train", "freeze"), params=n_skip)), flush=True)
     actor, critic = parameter_groups(net)
     cont = [net.action_continuity.weight] if net.feature_version == 5 else []
     cont_ids = {id(p) for p in cont}
@@ -622,8 +944,8 @@ def _train(a):
         if not new_opp_head:
             groups.append({"params": opp_head})
     # AMX learners (bf16 autocast on): the fused CPU Adam kernel; fp32 runs keep the default implementation.
-    opt = torch.optim.Adam(groups, lr=a.lr, eps=1e-5, **(dict(fused=True) if use_bf16 else {}))
-    state = training_state(ck, opt, a.fresh or upgraded)
+    opt, state, lrs = build_optimizer(net, a, ck, groups, lrs, a.fresh or upgraded,
+                                      dict(fused=True) if use_bf16 else {})
     if new_opp_head:
         # Its own last group, added after the saved optimizer state (which has no such group) is restored,
         # so switching the feature on in a running experiment keeps the Adam moments of everything else.
@@ -643,6 +965,13 @@ def _train(a):
         for p in critic:
             opt.state.pop(p, None)
         state["warmup_start"] = state["updates"]
+    if a.critic_rewarm and a.critic_rewarm_tag and state.get("critic_rewarm_tag") != a.critic_rewarm_tag:
+        # the value targets moved (reward / gamma switch on a resumed run): critic-only updates from here on
+        state["warmup_start"] = state["updates"]
+        state["critic_rewarm_tag"] = a.critic_rewarm_tag
+        state["critic_rewarm_n"] = int(a.critic_rewarm)
+        print(json.dumps(dict(critic_rewarm=a.critic_rewarm, tag=a.critic_rewarm_tag, at_update=state["updates"])),
+              flush=True)
     if input_layers_changed:
         # New input columns: the saved Adam moments of the widened query layers no longer fit them.
         for p in net.parameters():
@@ -659,7 +988,10 @@ def _train(a):
     if latest.exists() and (latest != Path(a.init_from).resolve() or a.fresh):
         raise FileExistsError("use a new --out-dir or resume its latest.pt")
 
-    target = freeze_input(a.target, out) if a.target else None
+    if isinstance(a.target, str):               # inherited from saved settings (a frozen path, or several)
+        a.target = [a.target]
+    targets = [freeze_input(t, out) for t in a.target] if a.target else []
+    target = targets[0] if targets else None
     eval_pool = [freeze_input(p, out) for p in a.eval_pool] if a.eval_pool else None
     # Fail fast if a 0-PPO BC sandbag was put in --eval-pool under anti-optimism gate
     if eval_pool:
@@ -672,9 +1004,10 @@ def _train(a):
         raise ValueError("changed validation task: use --fresh for a new run")
 
     paths = [freeze_input(p, out) for p in [a.kl_anchor, *a.opponent_pool]]
-    for key, path in (("kl_anchor", paths[0]), ("target", target)):
-        if settings.get(key) and Path(settings[key]).name != Path(path).name:
-            raise ValueError(f"changed {key}: use --fresh for a new run")
+    # the exploiter target(s) may change between invocations (the population league points its main exploiters at
+    # the newest Main snapshots); the KL anchor may not
+    if settings.get("kl_anchor") and Path(settings["kl_anchor"]).name != Path(paths[0]).name:
+        raise ValueError("changed kl_anchor: use --fresh for a new run")
 
     # Serialize settings with primitive types only (no Path objects -> weights_only=True safe!)
     saved_settings = {}
@@ -683,7 +1016,15 @@ def _train(a):
         if isinstance(val, Path):
             val = str(val)
         saved_settings[key] = val
-    saved_settings.update(kl_anchor=paths[0], target=target, eval_pool=eval_pool)
+    saved_settings.update(kl_anchor=paths[0], target=targets if len(targets) > 1 else target, eval_pool=eval_pool)
+    saved_settings.update(v13_skip_train=a.v13_skip_train, v13_skip_lr_scale=a.v13_skip_lr_scale)
+    if a.collapse_role is not None or "collapse_role" in settings:
+        # the collapse rules changed (role-aware rules, population league): alarms recorded under the old rules do
+        # not count towards a sustained collapse under the new ones
+        if settings.get("collapse_role") != a.collapse_role:
+            state["rollout_alarm_history"] = []
+            state["val_history"] = [dict(v, alarms=[]) for v in state.get("val_history", [])]
+        saved_settings["collapse_role"] = a.collapse_role
     if not a.opp_pred_coef:
         del saved_settings["opp_pred_coef"]  # off: the checkpoint is exactly what it was before the flag existed
         saved_settings.pop("opp_pred_lr", None)
@@ -698,16 +1039,18 @@ def _train(a):
         state["pool"].setdefault(path, [0, 0])
     if eval_pool:
         # Frozen copies are content-addressed (sha256 names), so equal names == identical weights.
-        train_names = {Path(p).name for p in [*state["pool"], *([target] if target else [])]}
+        train_names = {Path(p).name for p in [*state["pool"], *targets]}
         overlap = sorted(Path(p).name for p in eval_pool if Path(p).name in train_names)
         if overlap:
             msg = f"--eval-pool overlaps training opponents/anchor: {overlap}"
             if not a.allow_eval_overlap:
                 raise ValueError(msg + " (validation would be biased; pass --allow-eval-overlap to accept)")
             print(f"[WARN] {msg}", file=sys.stderr, flush=True)
-    for path in [*state["pool"], *([target] if target else [])]:
+    for path in [*state["pool"], *targets]:
         if not Path(path).is_file() or Path(path) in (latest, out / "best.pt"):
             raise ValueError(f"missing or mutable opponent/anchor: {path}; use a frozen snapshot")
+    if is_v13:
+        check_v13_training_pool(paths[0], [*state["pool"], *targets])
     if state["stage"] >= len(a.difficulties):
         raise ValueError("resume with the original difficulty list, or use --fresh")
 
@@ -758,14 +1101,28 @@ def _train(a):
             current = str(initial)
 
         pools = []
+        pool_factory = ProcessPoolExecutor
+
+        if is_v13 and a.actor_group > 1:
+            # batched v13 actors: a.actor_group sampler slots per process, their forwards batched per net
+            # (batched_actor_v13: one actor-group process per a.actor_group workers, spawn start)
+            from .batched_actor_v13 import GroupFactory
+            pool_factory = GroupFactory(a.workers, a.actor_group, dict(max_wait=a.actor_max_wait, nice=a.actor_nice))
+        elif pin is not None:
+            pool_factory = partial(_PinPool, pin[1], a.actor_nice)
+        elif a.actor_nice:
+            pool_factory = partial(_NicePool, a.actor_nice)
         for i in range(a.workers):
-            standby_i = (a.workers + i) if a.standby_workers else None
-            if a.hoist_critic_anchor or a.standby_workers:
-                init_args = (i, paths[0], a.seed + start_steps, a.hoist_critic_anchor, standby_i, anchor_fv,
+            # game worker ids: worker_base + i (+ workers for the standby games); two learners on one machine
+            # take disjoint ranges (population league)
+            wb = a.worker_base
+            standby_i = (wb + a.workers + i) if a.standby_workers else None
+            if a.hoist_critic_anchor or a.standby_workers or wb:
+                init_args = (wb + i, paths[0], a.seed + start_steps, a.hoist_critic_anchor, standby_i, anchor_fv,
                              anchor_layout)
             else:
                 init_args = (i, paths[0], a.seed + start_steps)
-            pools.append(stack.enter_context(ProcessPoolExecutor(1, initializer=initialize, initargs=init_args)))
+            pools.append(stack.enter_context(pool_factory(1, initializer=initialize, initargs=init_args)))
 
         def close_games():
             nonlocal anchor_h
@@ -805,7 +1162,8 @@ def _train(a):
                     p1_char=a.p1_char,
                     opponents=a.opponents,
                     difficulty=difficulty,
-                    pool={target: [0, 0]} if a.schedule == "exploiter" else state["pool"],
+                    pool=({t: [0, 0] for t in targets} | ({paths[0]: [0, 0]} if a.bc_anchor_frac > 0 else {}))
+                    if a.schedule == "exploiter" else state["pool"],
                     aggressive=a.schedule == "exploiter" and a.exploiter_bonus,
                     reward_profile=a.reward_profile,
                     aggression=a.aggression,
@@ -818,6 +1176,33 @@ def _train(a):
                     pool_p2=a.pool_p2,
                     infer_elo=a.infer_elo,
                 )
+                # league options (each only when on, so an older run's plans are exactly what they were)
+                if a.p1_chars:
+                    plan["p1_chars"] = list(a.p1_chars)
+                    if a.p1_char_pfsp:
+                        plan["p1_char_weights"] = p1_char_weights(a.p1_chars, state.get("p1_char_pool", {}))
+                if is_v13:
+                    plan["pool_chars"] = state.get("pool_chars", {})
+                if a.pfsp_hard_frac < 1:
+                    plan["pfsp_hard_frac"] = a.pfsp_hard_frac
+                if a.mirror_keep < 1 and not a.p1_chars:
+                    plan["mirror_keep"] = a.mirror_keep
+                if is_v13 and a.worker_anchor and a.hoist_critic_anchor:
+                    plan["worker_anchor"] = paths[0]     # the KL anchor's prior is computed by the workers
+                if is_v13:
+                    if a.v13_fused_actor and a.actor_group <= 1:
+                        plan["v13_fused"] = True      # one traced call per decision (ppo_v13.fused_act)
+                    if a.v13_lean_critic:
+                        plan["v13_lean_critic"] = True   # critic column without object pools (stems are exact)
+                if v13_k_process:
+                    plan["v13_k_process"] = (dict(p_step=a.v13_k_step_prob) if a.v13_k_step_prob is not None
+                                             else True)
+                if a.schedule == "league" and a.bc_anchor_frac > 0:
+                    plan.update(anchor_path=paths[0], bc_anchor_frac=a.bc_anchor_frac)
+                elif a.schedule == "exploiter" and a.bc_anchor_frac > 0:
+                    # an exploiter's anchor quota: this share of its matches against the BC anchor, the rest against
+                    # its target(s) (the anchor takes no part in the target draw)
+                    plan.update(anchor_path=paths[0], bc_anchor_frac=a.bc_anchor_frac, anchor_quota_only=True)
                 if a.opp_pred_coef > 0:
                     plan["opp_pred"] = cfg["opp_pred"]["horizon"]  # workers attach the labels to their rollouts
                 if a.script_com:
@@ -858,7 +1243,8 @@ def _train(a):
             hoisted = time.perf_counter()
 
             coef = a.kl_coef + (a.kl_final - a.kl_coef) * min(1, state["global_steps"] / a.anneal_steps)
-            is_critic_only = (state["updates"] - state.get("warmup_start", 0)) < a.critic_warmup
+            is_critic_only = (state["updates"] - state.get("warmup_start", 0)) < max(
+                a.critic_warmup, state.get("critic_rewarm_n", 0) if state.get("critic_rewarm_tag") else 0)
             update_kw = dict(
                 chunk=a.chunk,
                 batch_chunks=a.batch_chunks,
@@ -876,6 +1262,10 @@ def _train(a):
             )
             if a.kl_threat_scale != 1.0 or is_v8:
                 update_kw["kl_threat_scale"] = a.kl_threat_scale
+            if is_v8 and (a.kl_card_bits_scale != 1.0 or a.kl_skill_scale or a.kl_up_scale):
+                # rare-action anchor KL (user directive 2026-12-12): card bits 4/5, P(skill intent), P(up direction)
+                update_kw["rare_kl"] = dict(card_bits_scale=a.kl_card_bits_scale, skill_scale=a.kl_skill_scale,
+                                            up_scale=a.kl_up_scale)
             if is_v8 or a.infer_elo != 2200.0:
                 update_kw["infer_elo"] = a.infer_elo
             if a.opp_pred_coef > 0:
@@ -891,7 +1281,7 @@ def _train(a):
                 m.merge(r["metrics"])
                 episodes.extend(r["episodes"])
             completed = [e for e in episodes if e["complete"]]
-            record_episodes(state, episodes, a.prioritize_com)
+            record_episodes(state, episodes, a.prioritize_com, per_char=is_v13)
             state["global_steps"] += m.frames
             state["updates"] += 1
             step = state["global_steps"]
@@ -931,6 +1321,9 @@ def _train(a):
                 **losses,
                 **m.report(extended=True),
             )
+            if any("v13_k_hist" in r for r in rolls):
+                row["v13_k_hist"] = [sum(r["v13_k_hist"][i] for r in rolls if "v13_k_hist" in r) for i in range(9)]
+                row["v13_lag_hist"] = [sum(r["v13_lag_hist"][i] for r in rolls if "v13_lag_hist" in r) for i in range(10)]
             if a.script_com:
                 # Matches started in this update: played by a script / fallen back to the built-in COM because
                 # the character's script could not be used; Lua errors (each restarts the script).
@@ -945,7 +1338,7 @@ def _train(a):
             alarm_win.append(_compact_rollout_row(row))
             if len(alarm_win) > 20:
                 del alarm_win[:-20]
-            roll_chk = check_rollout_alarms(alarm_win, post_warmup=not is_critic_only)
+            roll_chk = check_rollout_alarms(alarm_win, post_warmup=not is_critic_only, role=a.collapse_role)
             row["alarms"] = roll_chk["alarms"]
             row["warnings"] = roll_chk["warnings"]
             roll_hist = state.setdefault("rollout_alarm_history", [])
@@ -958,13 +1351,15 @@ def _train(a):
                 print(f"[WARN] u={u} step={step} warnings={roll_chk['warnings']}", file=sys.stderr, flush=True)
 
             if a.eval_every and u % a.eval_every == 0:
+                # an all-character learner is validated with one of its characters per validation, in turn
+                val_char = a.p1_chars[(u // a.eval_every) % len(a.p1_chars)] if a.p1_chars else a.p1_char
                 if a.standby_workers:
                     eval_wids = [pool.submit(pause_standby).result() for pool in pools]
                 else:
                     # Free these exact slots first. In-flight games were bootstrapped at rollout end;
                     # they are never entered as validation wins/losses or PFSP observations.
                     close_games()
-                    eval_wids = list(range(a.workers))
+                    eval_wids = list(range(a.worker_base, a.worker_base + a.workers))
 
                 try:
                     if not use_suite:
@@ -978,7 +1373,7 @@ def _train(a):
                             False,
                             a.seed,
                             target if a.schedule == "exploiter" and not eval_pool else None,
-                            p1_char=a.p1_char,
+                            p1_char=val_char,
                             aggression=a.aggression,
                             eval_pool=eval_pool,
                             worker_ids=eval_wids,
@@ -1019,7 +1414,7 @@ def _train(a):
                             workers=a.workers,
                             worker_ids=eval_wids,
                             difficulty=val_diff,
-                            p1_char=a.p1_char,
+                            p1_char=val_char,
                             use_macro=True,
                             deterministic=False,
                             seed=a.seed,
@@ -1035,7 +1430,7 @@ def _train(a):
                             val.get("neural"),
                             val.get("com_lunatic"),
                             val.get("probes"),
-                            p1_char=a.p1_char,
+                            p1_char=val_char,
                             hold_hist=val.get("hold_hist"),
                             entropy_hold=row.get("entropy_hold") if net.has_hold else None,
                             combined_rep=val.get("combined"),
@@ -1092,6 +1487,7 @@ def _train(a):
                         if val_alarms:
                             print(f"[ALARM] val u={u} step={step} alarms={val_alarms}", file=sys.stderr, flush=True)
                         row.update(
+                            validation_p1_char=val_char,
                             validation_win_rate=val["bo3_win_rate"],
                             validation_neural_win_rate=neu_wr,
                             validation_com_win_rate=com_wr,
@@ -1127,6 +1523,9 @@ def _train(a):
                     state.get("rollout_alarm_history", []),
                     has_best=(best_obj is not None),
                     best_score=best_sc,
+                    mode=a.auto_stop_mode,
+                    exempt=a.collapse_exempt,
+                    role=a.collapse_role,
                 )
                 if stop_now:
                     early_stop_info = dict(
@@ -1145,7 +1544,7 @@ def _train(a):
 
             row["fps"] = m.frames / max(time.perf_counter() - cycle, 1e-6)
             row["run_fps"] = (step - start_steps) / max(time.perf_counter() - start, 1e-6)
-            line = json.dumps(row, allow_nan=False)
+            line = json.dumps(_finite(row), allow_nan=False)    # an inf / nan metric is logged as null
             with (out / "metrics.jsonl").open("a", encoding="utf8") as f:
                 print(line, file=f)
             print(line, flush=True)

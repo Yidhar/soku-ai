@@ -110,10 +110,26 @@ def side_ext(info, side):
 
 
 class Delay:
-    def __init__(self, n=14, side=0, min_delay=None, seed=None, *, expose_opp_cards=False):
+    def __init__(self, n=14, side=0, min_delay=None, seed=None, *, expose_opp_cards=False, process=None):
+        """process (v13 delay-8, delay_v13): None = the random walk below (target in [min_delay, n] every 15-30 frames,
+        +-1 per frame); "net" = the netplay-like process (lag 2..LAG_CAP, +1 per frame at most, drops in one frame);
+        "walk" = the v13.2 walk (4, min 2); "mix" = net or walk with probability 1/2 (chosen here, per round). With a
+        process, n is the history cap (>= delay_v13.LAG_CAP)."""
         validate_delay(n, min_delay)
         if side not in (0, 1):
             raise ValueError("side")
+        self.net = None
+        if process is not None:
+            from . import delay_v13
+            if process not in delay_v13.PROCESS_NAMES:
+                raise ValueError(f"delay process {process!r}")
+            pick = random.Random(seed).random() if seed is not None else random.random()
+            if process == "net" or (process == "mix" and pick < 0.5):
+                n = max(n, delay_v13.LAG_CAP)
+                self.net = delay_v13.NetLag(None if seed is None else (hash((seed, "net")) & 0x7FFFFFFF))
+            else:
+                n, min_delay = delay_v13.WALK
+        self.process = process
         self.history = deque(maxlen=n + 1)
         # Extension packets (protocol.Ext) of the same frames, when the game sends them: the opponent's part of
         # the packet must be as old as the opponent in the view (an exact-position match of enemy objects and
@@ -123,8 +139,10 @@ class Delay:
         self.side = side
         self.min_delay = min_delay
         self.expose_opp_cards = bool(expose_opp_cards)
-        self.rng = random.Random(seed) if min_delay not in (None, n) else None
+        self.rng = random.Random(seed) if (min_delay not in (None, n) and self.net is None) else None
         self.lag = self.target = self.rng.randint(min_delay, n) if self.rng else n
+        if self.net is not None:
+            self.lag = self.target = self.net.L
         self.remaining = self.rng.randint(15, 30) if self.rng else 0
 
     def push(self, f, ext=None):
@@ -133,7 +151,9 @@ class Delay:
         h = self.history
         if h and f.seq != h[-1].seq + 1:
             raise ValueError("non-contiguous frames; reset history")
-        if self.rng:
+        if self.net is not None:
+            self.lag = self.target = self.net.next()       # +1 per frame at most: source time never goes back
+        elif self.rng:
             if not self.remaining:
                 self.target = self.rng.randint(self.min_delay, h.maxlen - 1)
                 self.remaining = self.rng.randint(15, 30)
@@ -241,18 +261,57 @@ def should_interrupt(prev_view, cur_view, side: int) -> bool:
     return False
 
 
+MAX_WORKERS = 128        # worker ids (ports 17200 + id, trees runtime_headless_worker<id>): 64 workers + 64 standby
+
+
 class InputDelay:
     """Own inputs take effect `frames` ticks after they were decided (what netplay input delay does).
     The first `frames` ticks of a round send neutral. `frames=0` passes inputs straight through."""
 
-    def __init__(self, frames=0):
+    NEUTRAL = (0, 0, 0)
+    # What happens to the queue when the delay changes mid-round (set_frames). Pluggable:
+    #   grow by d   "repeat_last": the last executed key runs again for d more frames; "neutral": d neutral frames.
+    #   shrink by d "drop_oldest": the d oldest pending keys never execute; "drop_newest": the d newest never do.
+    # giuroll (Hagb 0.6.18, 2026-12-12 report) changes the delay one step at a time: +1 = the clock stops one tick
+    # and the previous action is held one extra frame (= "repeat_last"); -1 = two frames are simulated in one tick,
+    # no action is lost and the player misses one observation - not expressible as a queue edit (an env step that
+    # executes two frames), see docs/v13_delay_netplay_proposal.md. Nothing drives set_frames yet.
+    GROW = ("repeat_last", "neutral")
+    SHRINK = ("drop_oldest", "drop_newest")
+
+    def __init__(self, frames=0, grow="repeat_last", shrink="drop_oldest"):
         if type(frames) is not int or not 0 <= frames <= 10:
             raise ValueError("input delay")
-        self.q = deque([(0, 0, 0)] * frames)
+        if grow not in self.GROW or shrink not in self.SHRINK:
+            raise ValueError("input delay change semantics")
+        self.q = deque([self.NEUTRAL] * frames)
+        self.grow, self.shrink = grow, shrink
+        self.last = self.NEUTRAL
+
+    @property
+    def frames(self):
+        """The current delay: the number of keys decided but not executed yet."""
+        return len(self.q)
 
     def push(self, key):
         self.q.append(key)
-        return self.q.popleft()
+        self.last = self.q.popleft()
+        return self.last
+
+    def set_frames(self, frames):
+        """Change the delay now (between two pushes), with this queue's change semantics."""
+        if type(frames) is not int or not 0 <= frames <= 10:
+            raise ValueError("input delay")
+        d = frames - len(self.q)
+        if d > 0:
+            fill = self.last if self.grow == "repeat_last" else self.NEUTRAL
+            self.q.extendleft([fill] * d)
+        elif d < 0:
+            for _ in range(-d):
+                if self.shrink == "drop_oldest":
+                    self.q.popleft()
+                else:
+                    self.q.pop()
 
 
 class Macro:
@@ -551,8 +610,18 @@ class HeadlessBattleEnv:
                  p1_v8_macro=False, p2_v8_macro=False, p1_deck=None, p2_deck=None,
                  p1_input_delay=0, p2_input_delay=0,
                  p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False,
-                 p1_hold_lock_px=None, p2_hold_lock_px=None):
+                 p1_hold_lock_px=None, p2_hold_lock_px=None, p1_delay_process=None, p2_delay_process=None,
+                 p1_input_delay_process=None, p2_input_delay_process=None):
+        """delay-8 (v13, delay_v13): pN_delay_process = observation lag process of that side's Delay ("mix" / "net" /
+        "walk", None = its walk as before); pN_input_delay_process = per-frame own input delay process (a dict of
+        delay_v13.KProcess keywords, or True for the defaults): K0 drawn per match (replaces pN_input_delay), then rare
+        +-1 steps with giuroll's semantics (+1: the last executed key is held one more frame; -1: two game frames in
+        one step, the player sees only the second, nothing is dropped). Both None: the environment as before."""
         self.ext = bool(ext)
+        self.delay_process = (p1_delay_process, p2_delay_process)
+        self.k_process_cfg = tuple(({} if v is True else dict(v)) if v else None
+                                   for v in (p1_input_delay_process, p2_input_delay_process))
+        self.k_proc = [None, None]
         self.current_ext = None
         for k in (p1_deck, p2_deck):
             explicit = isinstance(k, (tuple, list)) and len(k) == 20 and all(type(c) is int and 0 <= c < 65535 for c in k)
@@ -560,7 +629,7 @@ class HeadlessBattleEnv:
                 raise ValueError("deck")
         # Which of the character's four tournament decks each side plays (None: the first, as before).
         self.decks = (p1_deck or 0, p2_deck or 0)
-        if mode not in ("vscom", "selfplay") or not 0 <= worker < 64:
+        if mode not in ("vscom", "selfplay") or not 0 <= worker < MAX_WORKERS:
             raise ValueError("mode/worker")
         if any(type(i) != int or not 0 <= i < 20 for i in (p1_char, p2_char)):
             raise ValueError("character")
@@ -604,9 +673,11 @@ class HeadlessBattleEnv:
         return tuple(values) if self.mode == "selfplay" else values[0]
 
     def _round(self):
-        self.buffers = [Delay(self.delay, 0, self.delay_min, expose_opp_cards=self.expose_opp_cards[0])]
+        self.buffers = [Delay(self.delay, 0, self.delay_min, expose_opp_cards=self.expose_opp_cards[0],
+                              process=self.delay_process[0])]
         if self.mode == "selfplay":
-            self.buffers.append(Delay(self.p2_delay, 1, self.p2_delay_min, expose_opp_cards=self.expose_opp_cards[1]))
+            self.buffers.append(Delay(self.p2_delay, 1, self.p2_delay_min, expose_opp_cards=self.expose_opp_cards[1],
+                                      process=self.delay_process[1]))
         self.macros = [
             Macro(
                 hold_durations=self.hold_durations[i],
@@ -615,7 +686,9 @@ class HeadlessBattleEnv:
             )
             for i in self.sides
         ]
-        self.pending = [InputDelay(self.input_delay[i]) for i in self.sides]
+        # a K process keeps its current K over a round start (the delay is the match's, not the round's)
+        self.pending = [InputDelay(self.k_proc[i].K if self.k_proc[i] is not None else self.input_delay[i])
+                        for i in self.sides]
         self.detectors = [Detector(i) for i in self.sides]
         self.rewards = [self.reward_factory() for i in self.sides]
         self._last_views = [None for _ in self.sides]
@@ -688,6 +761,10 @@ class HeadlessBattleEnv:
             if self.current.seq != 1 or tuple(p.character for p in self.current.players) != self.chars:
                 raise ValueError("missed first tick or wrong roster")
             self.sock.settimeout(12)
+            from . import delay_v13
+            self.k_proc = [delay_v13.KProcess(**self.k_process_cfg[i]) if (i in self.sides and self.k_process_cfg[i]
+                                                                             is not None) else None for i in (0, 1)]
+            self.k_changes = [0, 0]
             self._round()
             self.steps = 0
             self.done = False
@@ -727,6 +804,12 @@ class HeadlessBattleEnv:
                     on = hold_lock_on(views[i], i, self.hold_lock_px[i])
                 self.macros[i].set_frame_control(on)
 
+    def input_delay_now(self, i=0):
+        """Player `i`'s current own-input delay K: the keys it has sent that have not executed yet. This can change
+        within a round (InputDelay.set_frames), so a v13 player reads it every frame."""
+        pending = getattr(self, "pending", None)
+        return len(pending[i].q) if pending else int(self.input_delay[i])
+
     def pending_keys(self, i=0):
         """World keys player `i` has sent that the game has not executed yet (input delay), oldest first."""
         pending = getattr(self, "pending", None)
@@ -749,10 +832,13 @@ class HeadlessBattleEnv:
             raise ValueError("one action per controlled player")
         active = [not m.q for m in self.macros]
         keys = [self.macros[i].tick(actions[i], prev.players[i].face) for i in self.sides]
-        keys = [self.pending[i].push(keys[i]) for i in self.sides]
         dual = self.mode == "selfplay"
-        body = (w.DUAL_INPUT if dual else w.INPUT).pack(*(v for k in keys for v in k))
         try:
+            extra = self._k_steps(prev)
+            if extra is not None:
+                prev = extra              # the skipped frame (the player decided once for two frames)
+            keys = [self.pending[i].push(keys[i]) for i in self.sides]
+            body = (w.DUAL_INPUT if dual else w.INPUT).pack(*(v for k in keys for v in k))
             self.sock.sendall(w.packet(5 if dual else 3, prev.seq, body))
             self.current = self._frame()
             f = self.current
@@ -766,6 +852,8 @@ class HeadlessBattleEnv:
                 for i in self.sides
             ]
             rewards = [self.rewards[i](events[i]) for i in self.sides]
+            if extra is not None:
+                rewards = [r + x for r, x in zip(rewards, self._extra_rewards)]
             # P0 #3: Reset buffers/macros/detectors ONLY on true round start (ms 3->1/2), NEVER on KO frame (ms==3).
             round_start = is_true_round_start(prev, f)
             if round_start:
@@ -791,6 +879,53 @@ class HeadlessBattleEnv:
         except BaseException as exc:
             self._abort(exc)
             raise
+
+    def _k_steps(self, prev):
+        """delay-8 own input delay processes, before this step's frame: +1 holds the last executed key one more frame
+        (queue grows), -1 runs one extra game frame now that executes the oldest pending key (the other side holds
+        its last executed key), so this step returns the frame after it. Returns the extra frame or None."""
+        if not any(p is not None for p in self.k_proc):
+            return None
+        double = []
+        for i in self.sides:
+            kp = self.k_proc[i]
+            if kp is None:
+                continue
+            q = self.pending[i]
+            d = kp.step()
+            if d == 1:
+                q.set_frames(len(q.q) + 1)
+                self.k_changes[i] += 1
+            elif d == -1:
+                if len(q.q) and int(prev.match_state) == 2:
+                    double.append(i)
+                    self.k_changes[i] += 1
+                else:
+                    kp.K += 1              # nothing pending / not fighting: the step does not happen
+        if not double:
+            return None
+        keys = []
+        for i in self.sides:
+            q = self.pending[i]
+            if i in double:
+                q.last = q.q.popleft()
+            keys.append(q.last)
+        dual = self.mode == "selfplay"
+        body = (w.DUAL_INPUT if dual else w.INPUT).pack(*(v for k in keys for v in k))
+        self.sock.sendall(w.packet(5 if dual else 3, prev.seq, body))
+        f = self._frame()
+        if f.seq != prev.seq + 1:
+            raise ValueError("lockstep sequence mismatch")
+        self.steps += 1
+        # the extra frame's events count (damage dealt / taken in it is paid with this step's reward)
+        self._extra_rewards = [self.rewards[i](self.detectors[i].update(prev, f, False, sent=keys[i], active=False,
+                                                                        intent=0)) for i in self.sides]
+        if is_true_round_start(prev, f):
+            self._round()
+        for d in self.buffers:
+            d.push(f, self.current_ext)
+        self.current = f
+        return f
 
     def close(self):
         self.done = True

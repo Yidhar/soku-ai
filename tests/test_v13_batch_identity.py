@@ -113,11 +113,19 @@ def test_new_loader_reproduces_the_old_stream():
             for a, b in ((xo, xn), (to, tn)):
                 assert set(a) <= set(b)
                 for k in a:
-                    assert a[k].dtype == b[k].dtype and np.array_equal(a[k], b[k]), (step, val, k)
+                    av, bv = a[k], b[k]
+                    if k == "extra":       # delay-8 added the explicit lag inputs (columns 25-26); the rest is the old
+                        av, bv = av[..., :25], bv[..., :25]
+                    if k == "pend":        # delay-8 widened the block; the old 49 columns come first, the rest are 0
+                        assert not bv[..., av.shape[-1]:].any()
+                        bv = bv[..., :av.shape[-1]]
+                    assert av.dtype == bv.dtype and np.array_equal(av, bv), (step, val, k)
     # the training loop's path: tensor buffer through the DataLoader conversion, views on the main side
     loader = torch.utils.data.DataLoader(data, batch_size=None, sampler=range(5, 6), num_workers=0)
     item = next(iter(loader))
     assert isinstance(item[0], torch.Tensor)
     xl, tl = BC.as_batch(item)
     xo, to = old_build_batch(bs_old, idx_old, lc_old, idx_old.windows(5, 16, 64, 13), 64)
-    assert all(np.array_equal(xo[k], xl[k]) for k in xo) and all(np.array_equal(to[k], tl[k]) for k in to)
+    old_part = lambda k, v: v[..., :25] if k == "extra" else (v[..., :xo["pend"].shape[-1]] if k == "pend" else v)
+    assert all(np.array_equal(old_part(k, xo[k]), old_part(k, xl[k])) for k in xo)
+    assert all(np.array_equal(to[k], tl[k]) for k in to)

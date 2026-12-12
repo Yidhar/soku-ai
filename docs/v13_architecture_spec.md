@@ -253,3 +253,5 @@ v13.1 诊断：无标签泄漏（pending 窗口与 `env.InputDelay` 完全一致
 - 训练端：CUDA 上默认 fused AdamW；bf16 autocast 不变；`tools/bench_gpu_pipe_v13.py` 在训练机上测流水线、单独训练步、端到端吞吐、批大小与 `torch.compile`。批大小与学习率日程不变。
 
 **无同步训练步（2026-12-11，数据流 v2）**：同一步内所有 h_zero 重置窗口共用一个切点（`--reset-cut shared`：c ~ U[8,56]，每步在主机上抽取；`grid`：{16,32,48}，用于 CUDA graphs；`independent` = v13.2 旧数据流），每个窗口仍以 20% 概率重置，其它抽样不变；GRU 由主机给出的切点分成 2 段（原来约 50 段，且每步一次 `nonzero().tolist()` 同步）。`compute_loss` 改为静态形状：各头在全部 T×B 行上计算、用浮点掩码求加权均值（与旧实现数值一致，空掩码给 0；评估仍用旧的动态版本以保留统计），one-hot 不再做范围检查同步；训练循环每 `--log-every`（默认 20）步才读回一次损失（窗口均值），GPU 流水线在旁路 CUDA stream 上与当前步重叠构建下一批。可选 `--compile-scope loss --compile-mode reduce-overhead`（整段前向+损失编译、CUDA graphs，建议配合 `--reset-cut grid`）。MHA 的 q/k/v 在 SDPA 前转为连续内存（数值不变，修复 batch 1024 编译时的步幅断言）。
+
+**威胁跳连的数值问题（2026-12-11，用户审查 bc_v132_full）**：`skip_in(cat(LN(ca), LN(mp)))` 之后没有归一化，完整训练后跳连向量 RMS≈33（最大 101），`skip_gate` 640 个通道中 638 个饱和为 0，按键头的两个通道停在 −248 / +204（主特征 RMS 2.28），约承担 `h_btn[0]` 一半的激活；去掉跳连按键 BCE 变差 46%。推理正常，不需要重训 BC。PPO：`train_ppo.py --v13-skip-train freeze`（默认，冻结 skip_in / skip_gate / skip_proj；优化器分组不变，可续训）或 `train`。下一版架构：在 `skip_in` 之后加 LayerNorm（并可考虑限制门的初始化范围）。

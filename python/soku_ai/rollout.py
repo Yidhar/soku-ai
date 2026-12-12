@@ -51,6 +51,8 @@ from .policy import (
     act,
     checkpoint_character,
     checkpoint_delay,
+    checkpoint_delay8,
+    checkpoint_delay_process,
     checkpoint_input_delay,
     load_policy,
     log_prob,
@@ -85,11 +87,47 @@ def layout_knowledge(layout):
     return ast.literal_eval(value) if value is not None else None
 
 
-def pfsp_weights(records, floor=.05):
-    """Beta(1,1) smoothed loss probability squared, with a uniform coverage floor."""
-    raw = [floor + (1 - (wins + 1) / (games + 2)) ** 2 for wins, games in records]
+def pfsp_weights(records, floor=.05, hard_frac=1.):
+    """Beta(1,1) smoothed loss probability squared, with a uniform coverage floor.
+
+    hard_frac < 1 mixes in the "even" weighting p(1 - p) (p = smoothed win rate, same floor): the returned
+    distribution is hard_frac * hard + (1 - hard_frac) * even, each normalised on its own. hard_frac = 1 is
+    exactly the old weighting."""
+    if not records:
+        return []
+    p = [(wins + 1) / (games + 2) for wins, games in records]
+    hard = [floor + (1 - q) ** 2 for q in p]
+    total = sum(hard)
+    hard = [v / total for v in hard]
+    if hard_frac >= 1:
+        return hard
+    even = [floor + q * (1 - q) for q in p]
+    total = sum(even)
+    return [hard_frac * h + (1 - hard_frac) * e / total for h, e in zip(hard, even)]
+
+
+def plan_p1_chars(plan):
+    """The learner characters of a plan: plan["p1_chars"] (all-character learner) or the single plan["p1_char"]."""
+    chars = plan.get("p1_chars")
+    return [int(c) for c in chars] if chars else [int(plan.get("p1_char", 0))]
+
+
+def p1_char_weights(chars, records, floor=.25):
+    """Own-character weights of a multi-character learner: floor + (1 - smoothed win rate)^2 per character, so a
+    character the learner loses with is played more often, and none drops below floor / (floor + 1) of the
+    weakest one's weight. records: {char: [wins, games]} (str or int keys)."""
+    raw = []
+    for c in chars:
+        w, n = (records or {}).get(str(c), (records or {}).get(c, (0, 0)))
+        raw.append(floor + (1 - (w + 1) / (n + 2)) ** 2)
     total = sum(raw)
     return [v / total for v in raw]
+
+
+def pool_char_records(plan, path, chars):
+    """PFSP records of (opponent path, opponent character), in the order of chars."""
+    per = (plan.get("pool_chars") or {}).get(path) or {}
+    return [per.get(str(c), per.get(c, (0, 0))) for c in chars]
 
 
 class Sampler:
@@ -225,7 +263,14 @@ class Sampler:
     def _sample_match_spec(self, plan, learner_ck):
         """Sample next match's opponent, character, aggression, and env kwargs on the main thread."""
         dual = bool(plan.get("dual", False))
-        p1_char = int(plan.get("p1_char", 0))
+        p1_chars = plan_p1_chars(plan)
+        if len(p1_chars) > 1:
+            # all-character learner: its own character is drawn per match (optionally by its own-character
+            # loss rate, train_ppo --p1-char-pfsp), the snapshots it leaves behind play any character
+            cw = plan.get("p1_char_weights")
+            p1_char = self.rng.choices(p1_chars, cw)[0] if cw else self.rng.choice(p1_chars)
+        else:
+            p1_char = p1_chars[0]
         difficulty = int(plan.get("difficulty", 3))
         learner_fv = checkpoint_feature_version(learner_ck) if learner_ck else 4
         delay, delay_min = checkpoint_delay(learner_ck) if learner_ck else (14, None)
@@ -246,13 +291,39 @@ class Sampler:
         p2_v8 = False
 
         if dual:
-            paths, records = zip(*plan["pool"].items())
-            opp_path = self.rng.choices(paths, pfsp_weights(records))[0]
-            opp_loaded = self._load_opponent_cached(opp_path)
-            _, _, ock = opp_loaded
-            char = checkpoint_character(ock, default=None)
+            hard_frac = float(plan.get("pfsp_hard_frac", 1.))
+            anchor = plan.get("anchor_path")
+            mirror_keep = float(plan.get("mirror_keep", 1.0))
+            for _try in range(8):
+                if anchor and anchor in plan["pool"] and self.rng.random() < float(plan.get("bc_anchor_frac", 0.)):
+                    # the human BC anchor keeps a fixed share of the matches whatever PFSP thinks of it
+                    opp_path = anchor
+                else:
+                    items = [(p, r) for p, r in plan["pool"].items()
+                             if not (plan.get("anchor_quota_only") and p == anchor)]
+                    paths, records = zip(*items)
+                    opp_path = self.rng.choices(paths, pfsp_weights(records, hard_frac=hard_frac))[0]
+                opp_loaded = self._load_opponent_cached(opp_path)
+                _, _, ock = opp_loaded
+                char = checkpoint_character(ock, default=None)
+                # a single-character learner keeps only this share of the mirror opponents PFSP draws (its own
+                # lineage's snapshots play its character): the population league's Mains must not collapse into
+                # mirror matches
+                if mirror_keep >= 1.0 or char is None or char != p1_char or self.rng.random() < mirror_keep:
+                    break
             if char is None:
-                char = self.rng.choice(plan["opponents"])
+                chars = list(plan["opponents"])
+                allowed = (ock.get("config") or {}).get("characters")
+                if allowed:
+                    # an opponent trained on a character subset (an exploiter group, the universal Main) plays those
+                    chars = [c for c in chars if c in allowed] or [int(c) for c in allowed]
+                if plan.get("pool_chars") is not None:
+                    # PFSP per (opponent, character): the characters of a character-agnostic opponent the
+                    # learner loses against come up more often
+                    weights = pfsp_weights(pool_char_records(plan, opp_path, chars), hard_frac=hard_frac)
+                    char = self.rng.choices(chars, weights)[0]
+                else:
+                    char = self.rng.choice(chars)
             p2_delay, p2_delay_min = checkpoint_delay(ock)
             p2_input_delay = checkpoint_input_delay(ock)
             opp_fv = checkpoint_feature_version(ock)
@@ -310,8 +381,19 @@ class Sampler:
             if v12:
                 if v12.get("ext"):
                     env_kwargs["ext"] = True
-        if learner_fv >= 13:
+        if learner_fv >= 13 or (opp_loaded is not None and checkpoint_feature_version(opp_loaded[2]) >= 13):
             env_kwargs["ext"] = True          # v13 reads the extension packets; no hold lock (decides as trained)
+        # delay-8 (v13): each v13 side observes with its checkpoint's lag process, and a side trained for it gets the
+        # per-frame own input delay process when the plan asks (train_ppo --v13-delay-process)
+        for k, ck_side in (("p1", learner_ck), ("p2", opp_loaded[2] if opp_loaded is not None else None)):
+            if ck_side is None or checkpoint_feature_version(ck_side) < 13:
+                continue
+            proc = checkpoint_delay_process(ck_side)
+            if proc:
+                env_kwargs[f"{k}_delay_process"] = proc
+            if plan.get("v13_k_process") and checkpoint_delay8(ck_side):
+                env_kwargs[f"{k}_input_delay_process"] = dict(plan["v13_k_process"]) if isinstance(
+                    plan["v13_k_process"], dict) else True
         if plan.get("random_decks"):
             # Both sides draw one of their character's four tournament decks per match; with a fixed deck the
             # learner only ever practises (and only ever faces) the cards of slot 1.
@@ -459,6 +541,7 @@ class Sampler:
 
     def reset(self, plan, learner_ck):
         self.lv13, self._lv_seq = None, None     # a new match: fresh v13 live features
+        self._o13 = None                         # ... and for a v13 opponent
         if self.env is not None:
             self.env.close()
             self.env = None
@@ -480,7 +563,7 @@ class Sampler:
                 view, info, spec = payload
                 same_task = (
                     spec["dual"] == bool(plan.get("dual", False))
-                    and spec["p1_char"] == int(plan.get("p1_char", 0))
+                    and spec["p1_char"] in plan_p1_chars(plan)
                     and spec["difficulty"] == int(plan.get("difficulty", 3))
                     and bool(spec.get("script_com")) == bool(plan.get("script_com") and not plan.get("dual", False))
                     and bool(spec.get("script_ext")) == bool(
@@ -623,6 +706,11 @@ class Sampler:
         opp_ticks = [] if opp_horizon else None
         episode = 0
 
+        d8_hist = ([0] * 9, [0] * 10)          # v13: frames per own input delay K / per observation lag seen
+        fused = bool(plan.get("v13_fused", False))    # v13: one traced call per decision (ppo_v13.fused_act)
+        lean_critic = bool(plan.get("v13_lean_critic", False))   # v13: critic column without object pools
+        if fused:
+            from .ppo_v13 import fused_act
         reset_anchor_start = bool(self._reset_anchor_start or self.env is None or self.env.done)
         self._reset_anchor_start = False
 
@@ -655,7 +743,7 @@ class Sampler:
                 # v13 applies the observation delay itself (live_v13.LiveV13 on the true frames): the actor sees
                 # the learner's Delay lag, the critic the undelayed frame; one flat feature column each.
                 from .live_v13 import LiveV13
-                from .ppo_v13 import gru_extra, pack
+                from .ppo_v13 import current_input_delay, eff_lag, gru_extra, pack
                 buf = self.env.buffers[0]
                 if self.lv13 is None:
                     self.lv13 = LiveV13(kn)
@@ -664,20 +752,29 @@ class Sampler:
                         self.lv13.new_segment()
                     self.lv13.push(critic_f_raw, self.info.get("ext_now"))
                     self._lv_seq = critic_f_raw.seq
-                pend13 = tuple(self.env.pending_keys(0))[:in_delay] if in_delay else ()
-                xa = self.lv13.features(0, buf.lag, in_delay, pend13)
-                xc = self.lv13.features(0, 0, in_delay, pend13)
-                fa = pack(xa, gru_extra(critic_f_raw, 0, xa["ext_ok"][0], in_delay))
-                fc = pack(xc, gru_extra(critic_f_raw, 0, xc["ext_ok"][0], in_delay))
+                # this frame's own-input delay K (it may change within a round): actor, critic and the KL anchor
+                # (which reads the actor column) all see the same K and pending keys
+                k_now = current_input_delay(self.env, 0, in_delay)
+                d8_hist[0][min(k_now, 8)] += 1
+                d8_hist[1][min(eff_lag(buf), 9)] += 1
+                pend13 = tuple(self.env.pending_keys(0))[:k_now] if k_now else ()
+                xa = self.lv13.features(0, buf.lag, k_now, pend13)
+                xc = self.lv13.features(0, 0, k_now, pend13, stems_only=lean_critic)
+                fa = pack(xa, gru_extra(critic_f_raw, 0, xa["ext_ok"][0], k_now, eff_lag(buf)))
+                fc = pack(xc, gru_extra(critic_f_raw, 0, xc["ext_ok"][0], k_now))
                 actor.append([fa])
                 critic.append([fc])
                 aggressions.append(self.ep_aggr)
                 hidden.append(self.h if self.h is not None else torch.zeros(1, net.gru.hidden_size))
                 pa_vec = self.hist.vector()
                 prev_actions.append(pa_vec)
-                enc_a = net.encode_actor([torch.from_numpy(fa)])
-                self.h, feat = net.actor_step(enc_a, h=self.h)
-                ego, cmd, heads4 = net.act(feat, view.players[0].face)
+                if fused:
+                    # one traced call per decision (encoder + GRU + fusion + sampling), same distribution
+                    self.h, ego, cmd, heads4 = fused_act(net, fa, self.h, view.players[0].face)
+                else:
+                    enc_a = net.encode_actor([torch.from_numpy(fa)])
+                    self.h, feat = net.actor_step(enc_a, h=self.h)
+                    ego, cmd, heads4 = net.act(feat, view.players[0].face)
                 behaviour.append(torch.cat(human_policy_logits(heads4, weights), 1))
                 hidden_next.append(self.h)
             else:
@@ -805,7 +902,20 @@ class Sampler:
                 opp_elo_t = torch.tensor(
                     [self.opp_spec.elo if self.opp_spec is not None else 2200.0], dtype=torch.float32
                 )
-                if opp_fv >= 8:
+                if opp_fv >= 13:
+                    # v13 opponent: its own live features on the true frames (ppo_v13.V13Side)
+                    if getattr(self, "_o13", None) is None or self._o13.net is not self.opponent:
+                        from .ppo_v13 import V13Side
+                        self._o13 = V13Side(self.opponent, 1)
+                    ospec = self.opp_spec
+                    o_temp = ospec.temperature if ospec else self.opp_temperature
+                    if fused:
+                        self.oh, oego, cmd2 = self._o13.step_act(self.env, self.info, self.oh, opp.players[1].face,
+                                                                 o_temp)
+                    else:
+                        self.oh, o_feat = self._o13.step(self.env, self.info, self.oh)
+                        oego, cmd2, _ = self.opponent.act(o_feat, opp.players[1].face, temperature=o_temp)
+                elif opp_fv >= 8:
                     self.otracker.v12 = opp_fv >= 12
                     self.otracker.update(opp, 1)
                     o_delay = int(getattr(self.opponent, "input_delay", 0) or 0)
@@ -920,6 +1030,7 @@ class Sampler:
                     opponent=self.opponent_path,
                     aggression=self.ep_aggr,
                     opponent_char=self.env.chars[1],
+                    p1_char=self.env.chars[0],
                     decks=list(getattr(self.env, "decks", (0, 0))),
                     # A scripted stand-in is still the COM share of training (PFSP books it in com_pool).
                     mode="vscom" if script is not None else self.env.mode,
@@ -937,7 +1048,7 @@ class Sampler:
         bootstrap_h_T = None
         bootstrap_critic = None
         if not dones[-1] and is_v13:
-            from .ppo_v13 import gru_extra, pack
+            from .ppo_v13 import current_input_delay, eff_lag, gru_extra, pack
             c_T = self.info["critic"]
             buf = self.env.buffers[0]
             if c_T.seq != self._lv_seq:            # pushed here; the next collect() does not push it again
@@ -945,11 +1056,12 @@ class Sampler:
                     self.lv13.new_segment()
                 self.lv13.push(c_T, self.info.get("ext_now"))
                 self._lv_seq = c_T.seq
-            pend_T = tuple(self.env.pending_keys(0))[:in_delay] if in_delay else ()
-            xa = self.lv13.features(0, buf.lag, in_delay, pend_T)
-            xc = self.lv13.features(0, 0, in_delay, pend_T)
-            fa_T = pack(xa, gru_extra(c_T, 0, xa["ext_ok"][0], in_delay))
-            fc_T = pack(xc, gru_extra(c_T, 0, xc["ext_ok"][0], in_delay))
+            k_T = current_input_delay(self.env, 0, in_delay)
+            pend_T = tuple(self.env.pending_keys(0))[:k_T] if k_T else ()
+            xa = self.lv13.features(0, buf.lag, k_T, pend_T)
+            xc = self.lv13.features(0, 0, k_T, pend_T, stems_only=lean_critic)
+            fa_T = pack(xa, gru_extra(c_T, 0, xa["ext_ok"][0], k_T, eff_lag(buf)))
+            fc_T = pack(xc, gru_extra(c_T, 0, xc["ext_ok"][0], k_T))
             h_T, _ = net.actor_step(net.encode_actor([torch.from_numpy(fa_T)]), h=self.h)
             bootstrap_h_T = h_T.numpy()
             bootstrap_critic = [fc_T]
@@ -1018,9 +1130,25 @@ class Sampler:
             out["prior"] = torch.cat(prior).numpy()
             out["value"] = values
             out["bootstrap"] = bootstrap
+        if self.hoist_critic_anchor and plan.get("worker_anchor") and anchor_actor is None:
+            # the KL anchor's prior over this rollout, batched here on the actor's core (it would otherwise wait for
+            # the learner) instead of in the learner's hoist; the anchor's hidden state persists in this worker
+            from .ppo import anchor_prior
+            wa = getattr(self, "_wa", None)
+            if wa is None or wa[0] != plan["worker_anchor"]:
+                anet, aw_, ack = load_policy(plan["worker_anchor"])
+                anet.requires_grad_(False)
+                wa = self._wa = (plan["worker_anchor"], anet, aw_, checkpoint_infer_elo(ack))
+                self._wa_h = None
+            if reset_anchor_start or self._wa_h is None:
+                self._wa_h = torch.zeros(1, wa[1].gru.hidden_size)
+            prior_w, self._wa_h = anchor_prior(wa[1], wa[2], [out], self._wa_h, wa[3], net.has_hold)
+            out["prior_worker"] = prior_w[0].numpy()
         if plan.get("script_com"):
             self._count_script_errors()
             out["script_com"] = dict(zip(("matches", "fallbacks", "errors"), self._script_counts))
+        if is_v13:
+            out["v13_k_hist"], out["v13_lag_hist"] = d8_hist
         if opp_ticks is not None:
             # int8 [steps] each; label -1 = masked (see opp_pred_labels: also the last `horizon` ticks).
             out["opp_pred_label"], out["opp_pred_cur"] = opp_pred_labels(opp_ticks, int(opp_horizon))
@@ -1050,13 +1178,23 @@ def initialize(worker, anchor, seed, hoist_critic_anchor=False, standby_worker=N
     )
 
 
+def _game_failure(exc):
+    return isinstance(exc, Exception) and any("worker=" in str(n) for n in getattr(exc, "__notes__", ()))
+
+
 def collect(*args):
     s = _get_sampler()
-    try:
-        return s.collect(*args)
-    except BaseException:
-        s.close()
-        raise
+    for attempt in range(4):
+        try:
+            return s.collect(*args)
+        except BaseException as exc:
+            s.close()
+            if attempt < 3 and _game_failure(exc):
+                print(f"[WARN] game failed mid-rollout ({type(exc).__name__}: {exc}; "
+                      f"{' '.join(map(str, getattr(exc, '__notes__', ())))}): collecting a fresh rollout",
+                      file=sys.stderr, flush=True)
+                continue
+            raise
 
 
 def pause_standby():

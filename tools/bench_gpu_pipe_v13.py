@@ -36,7 +36,7 @@ def main():
     p.add_argument("--cpu-workers", type=int, default=0)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=None,
                    help="torch.compile the encoder (default: on for CUDA, like bc_v13)")
-    p.add_argument("--sdpa", choices=("no-cudnn", "all", "math", "efficient"), default="no-cudnn")
+    p.add_argument("--sdpa", choices=("auto", "no-cudnn", "all", "math", "efficient"), default="auto")
     p.add_argument("--compile-scope", choices=("encoder", "loss"), default="encoder")
     p.add_argument("--compile-mode", choices=("default", "reduce-overhead", "max-autotune-no-cudagraphs"), default="default")
     p.add_argument("--reset-cut", choices=("shared", "grid", "independent"), default="shared")
@@ -51,7 +51,7 @@ def main():
 
 def BC_sdpa(a):
     from soku_ai import bc_v13 as BC
-    return BC.sdpa_context(a.sdpa, a.device)
+    return BC.sdpa_context(a.sdpa, a.device, max([a.batch] + [int(v) for v in a.batches.split(",") if v]))
 
 
 class UtilSampler:

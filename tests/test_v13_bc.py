@@ -125,3 +125,30 @@ def test_resume_is_exact(tmp_path):
     a = torch.load(tmp_path / "a" / "final.pt", weights_only=False)["model"]
     b = torch.load(tmp_path / "b" / "final.pt", weights_only=False)["model"]
     assert all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_v4_recipe_from_the_v3_anchor_lr_mult_and_vertical_slice(tmp_path):
+    """init from the (pre-vertical) v3 anchor: widened on load, --lr-mult groups at 10x, resume exact, and the
+    validation reports the vertical slice."""
+    _bs()
+    from pathlib import Path
+    from soku_ai import bc_v13 as BC
+    v3 = Path("D:/thsoku/soku-ai/data/v13/bc_v3_d8/final_calibrated_v3.pt")
+    if not v3.is_file():
+        pytest.skip("no v3 anchor")
+    args = ["--blocks", str(BLOCKS), "--batch", "2", "--chunk", "16", "--workers", "0", "--threads", "2",
+            "--save-minutes", "0", "--log-every", "100", "--warmup", "2", "--calibrate-steps", "0", "--bf16", "off",
+            "--init-from", str(v3), "--delay8", "0.5,0.15", "--lr", "1e-5", "--lr-final", "1e-6",
+            "--lr-mult", "s_rel.=10,skip_=10,h_=10"]
+    BC.train(BC.parser().parse_args(args + ["--out", str(tmp_path / "a"), "--steps", "4", "--no-resume",
+                                            "--val-every", "4", "--val-steps", "1"]))
+    BC.train(BC.parser().parse_args(args + ["--out", str(tmp_path / "b"), "--steps", "2", "--no-resume", "--val-every", "0"]))
+    BC.train(BC.parser().parse_args(args + ["--out", str(tmp_path / "b"), "--steps", "4", "--val-every", "4",
+                                            "--val-steps", "1"]))
+    a = torch.load(tmp_path / "a" / "final.pt", weights_only=False)["model"]
+    b = torch.load(tmp_path / "b" / "final.pt", weights_only=False)["model"]
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert a["s_rel.0.lin.weight"].shape[1] == 96 and a["s_rel.0.lin.weight"][:, 56:66].abs().sum() > 0   # learning
+    import json
+    rows = [json.loads(l) for l in open(tmp_path / "a" / "metrics.jsonl") if '"val"' in l]
+    assert rows and any(k.startswith("vslice_") for k in rows[-1]["val"])

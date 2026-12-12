@@ -197,7 +197,7 @@ def test_pfsp_and_full_recurrent_update_resume_gui(tmp_path):
                          done=done,active=[True,False,True,True],bootstrap=.2))
     before=net.direction.weight.detach().clone()
     stats=update(net,weights,opt,roll,chunk=4,batch_chunks=2,epochs=1)
-    assert all(math.isfinite(v) for v in stats.values()) and stats["grad_norm"]>0
+    assert all(math.isfinite(v) for v in stats.values() if isinstance(v,(int,float))) and stats["grad_norm"]>0
     # Same behaviour, corrected anchor, causal reset at t=2, batched object padding.
     assert abs(stats["kl"])<1e-6 and abs(stats["policy_loss"])<1e-5
     assert not torch.equal(before,net.direction.weight)
