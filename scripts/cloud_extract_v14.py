@@ -38,6 +38,7 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from ingest_pro_replays import normalize_manifest_row  # noqa: E402
+from soku_ai import assemble_v14 as AS14_MOD  # noqa: E402
 from soku_ai import bc_v14_stream as ST14  # noqa: E402
 from soku_ai import protocol as W  # noqa: E402
 
@@ -488,8 +489,8 @@ def process_one_chunk(
     ]
     subprocess.run(cmd_stores, env=env, check=True)
     store_meta = json.loads((blk_dir / "stores_v14" / "stores_v14.json").read_text(encoding="utf-8"))
-    if not store_meta.get("complete"):
-        raise RuntimeError(f"chunk {spec.name} stores_v14 incomplete")
+    if not store_meta.get("complete") or store_meta.get("version") != AS14_MOD.STORES_V14_VERSION:
+        raise RuntimeError(f"chunk {spec.name} stores_v14 incomplete or stale: {store_meta.get('version')!r}")
 
     # 4. Compress every .npy -> .npy.zst (--rm)
     n_zst = compress_dir_zst(blk_dir, level=3, threads=0)
@@ -652,7 +653,7 @@ def run_smoke(
     assert bool(((flags_arr & W.EXT_OBJ_V3) != 0).any()), "smoke failed: missing EXT_OBJ_V3 flag in extracted frames"
     assert hasattr(blk.x, "o_sequence") and hasattr(blk.x, "o_pose"), "smoke failed: missing ExtObjV3 o_sequence/o_pose columns"
     st_meta = json.loads((smoke_blk / "stores_v14" / "stores_v14.json").read_text(encoding="utf-8"))
-    assert st_meta.get("version") == "stores_v14.2", f"unexpected stores version: {st_meta.get('version')}"
+    assert st_meta.get("version") == AS14_MOD.STORES_V14_VERSION, f"unexpected stores version: {st_meta.get('version')}"
     # Verify stores_v14 parity on sample frames
     g = min(blk.n_frames, 32)
     idx = list(range(0, g, max(1, g // 8)))[:8]

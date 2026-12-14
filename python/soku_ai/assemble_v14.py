@@ -28,6 +28,7 @@ Strict Actor vs CTDE Critic separation:
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -91,6 +92,7 @@ DIAMOND_DUST = 15
 
 # ---- Canonical V14 dimensions & exports -----------------------------------------------------------------------
 
+STORES_V14_VERSION = "stores_v14.3"
 E_ENEMY = 24
 E_BACK = 32
 EXTRA = 32
@@ -1021,30 +1023,84 @@ def _hand_slots_v14(
     return slots, cidx, n_cards
 
 
-def usable_front_at_v14(block, g, side) -> np.ndarray:
-    """bool [N]: exact `usable_now[:, 0]` at execution frames `g` for `(block, side)` (BC K-shift alignment)."""
+def _visible_weather_v14(meta: np.ndarray, *, aurora_mask: bool = AURORA_MASK) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(active, w_vis, mv_active)` matching `_assemble_v14_core` across all match states."""
+    weather = np.asarray(meta[:, 0], dtype=np.int64)
+    disp = np.asarray(meta[:, 1], dtype=np.int64)
+    active = (weather >= 0) & (weather < CLEAR)
+    aurora = active & (disp == AURORA) & bool(aurora_mask)
+    w_vis = np.where(aurora, AURORA, weather)
+    mv_active = weather == MOUNTAIN_VAPOR
+    return active, w_vis, mv_active
+
+
+def card_costs_at_v14(
+    block,
+    g,
+    side,
+    *,
+    ext_ok=None,
+    w_for_cloudy=None,
+    aurora_mask: bool = AURORA_MASK,
+    mv_mask: bool = True,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Single source of truth for V14 hand card costs: `(costs [N,5], cards [N,5], mv_active [N])`."""
     c, x = block.cache, block.x
     ga = np.asarray(g, dtype=np.int64)
     sa = np.broadcast_to(np.asarray(side, dtype=np.int64), ga.shape)
     cards = np.asarray(c.p_cards[ga, sa], dtype=np.int64)
     chars = np.asarray(c.p_i8[ga, sa, 1], dtype=np.int64)
+    eok = np.asarray(x.ok[ga], dtype=bool) if ext_ok is None else np.asarray(ext_ok, dtype=bool)
     meta = np.asarray(c.frame_meta[ga], dtype=np.int64)
-    active = meta[:, 5] == 2
-    w_vis = np.where(active, meta[:, 0], 21)
-    mv_active = active & (w_vis == MOUNTAIN_VAPOR)
-    ext_ok = np.asarray(x.ok[ga], dtype=bool)
-    cidx_raw = T.card_index(chars[:, None], cards)
-    t_cost = T.CARD_COST_V14[cidx_raw]
-    base = np.where(ext_ok[:, None], np.asarray(x.p_card_cost[ga, sa], np.int64), t_cost)
+    if w_for_cloudy is None:
+        _, w_cl, mv_raw = _visible_weather_v14(meta, aurora_mask=aurora_mask)
+    else:
+        w_cl = np.asarray(w_for_cloudy, dtype=np.int64)
+        mv_raw = meta[:, 0] == MOUNTAIN_VAPOR
+    mv_act = mv_raw if mv_mask else np.zeros(len(ga), dtype=bool)
+
+    ci_raw = T.card_index(chars[:, None], cards)
+    t_cost = T.CARD_COST_V14[ci_raw]
+    base = np.where(eok[:, None], np.asarray(x.p_card_cost[ga, sa], np.int64), t_cost)
     base = np.where(base >= T.NO_CARD, t_cost, base)
+    # Card 12 Yoi-goshi is strictly 0 cost (fix any legacy ext packet reporting 1)
     base = np.where(cards == 12, 0, base)
-    cloudy = (w_vis == CLOUDY)[:, None] & (cards >= 200) & (base > 1)
-    costs = np.where(cloudy, base - 1, base)
+    cloudy = (w_cl == CLOUDY)[:, None] & (cards >= 200) & (base > 1)
+    costs = np.minimum(np.maximum(np.where(cloudy, base - 1, base), 0), 5)
+    return costs, cards, mv_act
+
+
+def front_card_cost_at_v14(
+    block,
+    g,
+    side,
+    *,
+    aurora_mask: bool = AURORA_MASK,
+    mv_mask: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(front_pay_slots [N] in 1..5, mv_active [N])` identical to `_hand_slots_v14` cost col."""
+    costs, cards, mv_act = card_costs_at_v14(block, g, side, aurora_mask=aurora_mask, mv_mask=mv_mask)
+    vis0 = (cards[:, 0] < T.NO_CARD) & (~mv_act)
+    cost0 = np.maximum(np.where(vis0, costs[:, 0], 0), 1)
+    return cost0, mv_act
+
+
+def usable_front_at_v14(block, g, side, *, aurora_mask: bool = AURORA_MASK, mv_mask: bool = True) -> np.ndarray:
+    """bool [N]: exact `usable_now[:, 0]` at execution frames `g` for `(block, side)` (BC K-shift alignment)."""
+    c, x = block.cache, block.x
+    ga = np.asarray(g, dtype=np.int64)
+    sa = np.broadcast_to(np.asarray(side, dtype=np.int64), ga.shape)
+    chars = np.asarray(c.p_i8[ga, sa, 1], dtype=np.int64)
+    ext_ok = np.asarray(x.ok[ga], dtype=bool)
+    costs, cards, mv_active = card_costs_at_v14(
+        block, ga, sa, ext_ok=ext_ok, aurora_mask=aurora_mask, mv_mask=mv_mask,
+    )
+    cidx_raw = T.card_index(chars[:, None], cards)
     raw_valid = cards < T.NO_CARD
     vis_valid = raw_valid & (~mv_active[:, None])
     n_cards = raw_valid.sum(1).astype(np.int64)
     cidx = np.where(vis_valid, cidx_raw, 0).astype(np.int64)
-    cs = np.where(vis_valid, np.minimum(np.maximum(costs, 0), 5), 0).astype(np.int64)
+    cs = np.where(vis_valid, costs, 0).astype(np.int64)
     affordable = (vis_valid & (cs <= n_cards[:, None])) | (mv_active[:, None] & raw_valid)
     act = np.asarray(c.p_u16[ga, sa, 0], dtype=np.int64)
     y = np.asarray(c.p_f32[ga, sa, 1], dtype=np.float64)
@@ -1507,7 +1563,19 @@ def _stores_v14(block):
             pass
         return None
     sdir = Path(root) / "stores_v14"
-    if not (sdir / "stores_v14.json").exists():
+    meta_p = sdir / "stores_v14.json"
+    if not meta_p.exists():
+        try:
+            block._stores_v14 = False
+        except Exception:
+            pass
+        return None
+    try:
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if not meta.get("complete") or meta.get("version") != STORES_V14_VERSION:
+            block._stores_v14 = False
+            return None
+    except Exception:
         try:
             block._stores_v14 = False
         except Exception:
@@ -1774,24 +1842,13 @@ def _assemble_core(
     #   - Actor-fair: op_cards read from DELAYED g_opp (NEVER g_me!)
     me_char = np.asarray(c.p_i8[g_me, sides, 1], np.int64)
     op_char = np.asarray(c.p_i8[g_opp, opp, 1], np.int64)
-    me_cards = np.asarray(c.p_cards[g_me, sides], np.int64)
-    op_cards = np.asarray(c.p_cards[g_opp, opp], np.int64)
-    mv_on_me = (weather == MOUNTAIN_VAPOR) if mv_mask else np.zeros(N, dtype=bool)
-    # For opponent cards at g_opp: MV applies if MV is active on g_me OR on g_opp!
+    me_costs, me_cards, mv_on_me = card_costs_at_v14(
+        block, g_me, sides, ext_ok=ext_me, w_for_cloudy=w_vis, aurora_mask=aurora_mask, mv_mask=mv_mask,
+    )
+    op_costs, op_cards, _ = card_costs_at_v14(
+        block, g_opp, opp, ext_ok=ext_op, w_for_cloudy=w_vis, aurora_mask=aurora_mask, mv_mask=mv_mask,
+    )
     mv_on_op = ((weather == MOUNTAIN_VAPOR) | (op_weather_delayed == MOUNTAIN_VAPOR)) if mv_mask else np.zeros(N, dtype=bool)
-
-    def _dyn_cost(cards, chars, gsel, sd, eok, w_for_cloudy):
-        ci_raw = T.card_index(chars[:, None], cards)
-        t_cost = T.CARD_COST_V14[ci_raw]
-        base = np.where(eok[:, None], np.asarray(x.p_card_cost[gsel, sd], np.int64), t_cost)
-        base = np.where(base >= T.NO_CARD, t_cost, base)
-        # Card 12 Yoi-goshi is strictly 0 cost (fix any legacy ext packet reporting 1)
-        base = np.where(cards == 12, 0, base)
-        cloudy = (w_for_cloudy == CLOUDY)[:, None] & (cards >= 200) & (base > 1)
-        return np.where(cloudy, base - 1, base)
-
-    me_costs = _dyn_cost(me_cards, me_char, g_me, sides, ext_me, w_vis)
-    op_costs = _dyn_cost(op_cards, op_char, g_opp, opp, ext_op, w_vis)
 
     me_slots, ci_me, _ = _hand_slots_v14(
         me_cards, me_char, me_costs, me_eff_sk, ext_me,

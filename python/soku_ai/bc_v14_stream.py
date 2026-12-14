@@ -332,20 +332,20 @@ def _stores_labels(block: Block, seed: int) -> dict[str, Any] | None:
         return None
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-        if not meta.get("complete"):
+        if not meta.get("complete") or meta.get("version") != AS14.STORES_V14_VERSION:
+            block._stores_v14_lab = False
+            return None
+        meta_seed = meta.get("seed")
+        if meta_seed is not None and int(meta_seed) != int(seed):
             block._stores_v14_lab = False
             return None
         out: dict[str, Any] = {}
-        for k in _LAB_KEYS:
+        for k in _LAB_KEYS + ("combo_mask", "combo_continue", "combo_finish", "combo_return", "oki_value", "oki_ok", "cancel_branch"):
             fp = ldir / f"{k}.npy"
             if not fp.is_file():
                 block._stores_v14_lab = False
                 return None
             out[k] = np.load(fp, mmap_mode="r")
-        for k_opt in ("combo_mask", "combo_continue", "combo_finish", "combo_return", "oki_value", "oki_ok", "cancel_branch"):
-            fp_opt = ldir / f"{k_opt}.npy"
-            if fp_opt.is_file():
-                out[k_opt] = np.load(fp_opt, mmap_mode="r")
         bp = sdir / "bullet_cls_v14.npy"
         if not bp.is_file():
             block._stores_v14_lab = False
@@ -500,14 +500,7 @@ def assemble_episode_v14(
                     cancel_branch=np.asarray(st_lab["cancel_branch"][g0:g_obs_end, side], dtype=np.int64),
                 )
             else:
-                hits_m_seg = np.asarray(c.p_u16[g0:g1, side, 8], dtype=np.int64)
-                hp_seg = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
-                act_o_seg = np.asarray(c.p_u16[g0:g1, opp, 0], dtype=np.int64)
-                limit_o_seg = np.asarray(c.p_u16[g0:g1, opp, 6], dtype=np.int64) if c.p_u16.shape[2] > 6 else None
-                combo_extra = BC14.compute_combo_aux_targets(
-                    act_seg_m, hits_m_seg, hp_seg[:, side], act_o_seg, hp_seg[:, opp],
-                    limit_o=limit_o_seg, L_obs=L,
-                )
+                combo_extra = BC14.combo_aux_targets_from_block(block, g0, g1, side, L, f1=f1)
             aux_tg = dict(
                 opp8=np.asarray(st_lab["opp8"][g0:g_obs_end, side], dtype=np.int64),
                 opp15=np.asarray(st_lab["opp15"][g0:g_obs_end, side], dtype=np.int64),

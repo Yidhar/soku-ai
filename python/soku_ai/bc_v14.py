@@ -1425,8 +1425,9 @@ def compute_combo_aux_targets(
     hp_o: np.ndarray,
     limit_o: np.ndarray | None = None,
     L_obs: int | None = None,
+    oki_end: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """Compute training-only combo execution aux targets over segment length `L_raw` sliced to `L_obs`."""
+    """Compute training-only combo execution aux targets over `L_raw` (with optional KO tail) sliced to `L_obs`."""
     am = np.asarray(act_m, dtype=np.int64)
     hm = np.asarray(hits_m, dtype=np.int64)
     hpm = np.asarray(hp_m, dtype=np.int64)
@@ -1435,6 +1436,7 @@ def compute_combo_aux_targets(
     lo_a = np.asarray(limit_o, dtype=np.int64) if limit_o is not None else None
     L_raw = len(am)
     L = L_raw if L_obs is None else int(L_obs)
+    L_oki = L_raw if oki_end is None else int(oki_end)
 
     opp_stun = (((ao >= 50) & (ao <= 96)) & (hm >= 1)) | (ao == 143) | (ao == 145)
     self_dis = ((am >= 50) & (am <= 114)) | ((am >= 143) & (am <= 166)) | ((am >= 180) & (am <= 199))
@@ -1469,7 +1471,7 @@ def compute_combo_aux_targets(
         else:
             fin_cls = 4
         # Strict post-combo oki value: net HP diff after combo end `end_idx` (+60f / +120f), excluding combo damage itself
-        has_oki = (hp_end > 0) and ((end_idx + 120) < L_raw)
+        has_oki = (hp_end > 0) and ((end_idx + 120) < L_oki)
         if has_oki:
             o60_e = float(np.clip((diff[end_idx + 60] - diff[end_idx]) / 5000.0, -2.0, 2.0))
             o120_e = float(np.clip((diff[end_idx + 120] - diff[end_idx]) / 5000.0, -2.0, 2.0))
@@ -1484,7 +1486,7 @@ def compute_combo_aux_targets(
                 oki_ok[t] = True
                 oki_val[t, 0] = o60_e
                 oki_val[t, 1] = o120_e
-            hi_end = min(e, t + 31)
+            hi_end = min(e + (1 if hp_end <= 0 else 0), L_raw, t + 31)
             if hi_end > t + 1 and (int(hm[t + 1 : hi_end].max()) > int(hm[t]) or int(hpo[t + 1 : hi_end].min()) < int(hpo[t])):
                 c_cont[t] = 1
             else:
@@ -1510,6 +1512,66 @@ def compute_combo_aux_targets(
     )
 
 
+def combo_aux_targets_from_block(
+    block,
+    g0: int,
+    g1: int,
+    side: int,
+    L_obs: int,
+    *,
+    f1: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute combo aux targets for `[g0, g1)`, peeking at contiguous round-end KO frames `(g1..g1+1)`."""
+    c = block.cache
+    opp = 1 - int(side)
+    g0_i, g1_i = int(g0), int(g1)
+    if f1 is None:
+        if hasattr(block, "match_of") and hasattr(block, "match_end"):
+            m_idx = int(block.match_of(np.array([g0_i], dtype=np.int64))[0])
+            f_end = int(block.match_end[m_idx])
+        else:
+            f_end = g1_i
+    else:
+        f_end = int(f1)
+
+    g1_ext = g1_i
+    if g1_i > g0_i and g1_i < f_end and hasattr(c, "frame_seq") and hasattr(c, "frame_meta"):
+        prev_seq = int(c.frame_seq[g1_i - 1])
+        r_prev = c.frame_meta[g1_i - 1, 6:9]
+        for k in range(g1_i, min(g1_i + 2, f_end)):
+            seq_k = int(c.frame_seq[k])
+            if seq_k != prev_seq + 1:
+                break
+            hp_k = c.p_i16[k, :, 0]
+            is_ko = int(hp_k[0]) <= 0 or int(hp_k[1]) <= 0
+            r_k = c.frame_meta[k, 6:9]
+            same_round = (int(r_k[0]) == int(r_prev[0])) and (int(r_k[1]) == int(r_prev[1])) and (int(r_k[2]) == int(r_prev[2]))
+            if not (same_round or is_ko):
+                break
+            g1_ext = k + 1
+            prev_seq = seq_k
+            if is_ko:
+                break
+
+    act_m = np.asarray(c.p_u16[g0_i:g1_ext, side, 0], dtype=np.int64)
+    act_o = np.asarray(c.p_u16[g0_i:g1_ext, opp, 0], dtype=np.int64)
+    hp = np.asarray(c.p_i16[g0_i:g1_ext, :, 0], dtype=np.int64)
+    hits_m = (
+        np.asarray(c.p_u16[g0_i:g1_ext, side, 8], dtype=np.int64)
+        if c.p_u16.shape[2] > 8
+        else np.zeros(g1_ext - g0_i, dtype=np.int64)
+    )
+    limit_o = (
+        np.asarray(c.p_u16[g0_i:g1_ext, opp, 6], dtype=np.int64)
+        if c.p_u16.shape[2] > 6
+        else None
+    )
+    return compute_combo_aux_targets(
+        act_m, hits_m, hp[:, side], act_o, hp[:, opp],
+        limit_o=limit_o, L_obs=int(L_obs), oki_end=int(g1_i - g0_i),
+    )
+
+
 def align_my_cast_legality_for_k(
     block,
     g_me: np.ndarray,
@@ -1524,43 +1586,36 @@ def align_my_cast_legality_for_k(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build `(my_ch1 [L,5], m1_my [L,5])` mapping execution-time `u = t + K` card cast/payment to `t` slots.
 
+    Uses the single source of truth `assemble_v14.front_card_cost_at_v14` for BOTH `K_seg == 0` and
+    `K_seg > 0` so weather (e.g. Cloudy == 2), Mountain Vapor, card 12, and Aurora masking always agree.
     When `K_seg > 0` and CycleCard rotates the hand between `t` and `t + K`, cleanly remaps the paid
-    slots back to the visible decision-time slots at `t`. If cards are consumed/drawn in the pending
-    queue and cannot be uniquely mapped, masks `m1_my` to False instead of teaching wrong slots.
+    slots back to the visible decision-time slots at `t`. If cards are consumed/drawn or MV activates
+    in the pending queue, masks `m1_my` to False instead of teaching wrong slots.
     """
+    from . import assemble_v14 as AS14
     from . import tables_v14 as T14
 
     L = len(t_obs)
     my_cast_legal = (np.asarray(shifted_intent, dtype=np.int64) == M14.USE_CARD_INTENT) & np.asarray(card_ready, dtype=bool)
     my_ch1 = np.zeros((L, 5), dtype=bool)
 
-    if int(K_seg) <= 0:
-        my_cost0 = np.maximum(np.rint(cs_t[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
+    g_me_arr = np.asarray(g_me, dtype=np.int64)
+    k_int = max(0, int(K_seg))
+    g_u = g_me_arr + k_int
+    cost_u, mv_u = AS14.front_card_cost_at_v14(block, g_u, side)
+
+    if k_int <= 0:
         my_ch1[:, 0] = my_cast_legal
         for sq in range(1, 5):
-            my_ch1[:, sq] = my_cast_legal & (sq < my_cost0)
+            my_ch1[:, sq] = my_cast_legal & (sq < cost_u)
         return my_ch1, np.ones((L, 5), dtype=bool)
 
-    c, x = block.cache, block.x
-    g_u = np.asarray(g_me, dtype=np.int64) + int(K_seg)
-    cards_u = np.asarray(c.p_cards[g_u, side], dtype=np.int64)
-    chars_u = np.asarray(c.p_i8[g_u, side, 1], dtype=np.int64)
-    front_u = cards_u[:, 0]
-    cidx_u = T14.card_index(chars_u, front_u)
-    t_cost = T14.CARD_COST_V14[cidx_u]
-    ext_u = np.asarray(x.ok[g_u], dtype=bool)
-    base = np.where(ext_u, np.asarray(x.p_card_cost[g_u, side, 0], dtype=np.int64), t_cost)
-    base = np.where(base >= T14.NO_CARD, t_cost, base)
-    base = np.where(front_u == 12, 0, base)
-    meta_u = np.asarray(c.frame_meta[g_u], dtype=np.int64)
-    w_u = np.where(meta_u[:, 5] == 2, meta_u[:, 0], 21)
-    cloudy_u = (w_u == 5) & (front_u >= 200) & (base > 1)
-    cost_u = np.maximum(np.where(cloudy_u, base - 1, base), 1)
-
     no_card = int(T14.NO_CARD)
+    mv_t = np.asarray(block.cache.frame_meta[g_me_arr, 0], dtype=np.int64) == AS14.MOUNTAIN_VAPOR
+    mv_became_active = mv_u & (~mv_t)
     h_t = np.asarray(me_cards_seg[t_obs], dtype=np.int64)
-    h_u = np.asarray(me_cards_seg[t_obs + int(K_seg)], dtype=np.int64)
-    same = np.all(h_t == h_u, axis=1)
+    h_u = np.asarray(me_cards_seg[t_obs + k_int], dtype=np.int64)
+    same = np.all(h_t == h_u, axis=1) & (~mv_became_active)
 
     m1_my = np.zeros((L, 5), dtype=bool)
     if same.any():
@@ -1569,7 +1624,7 @@ def align_my_cast_legality_for_k(
         for sq in range(1, 5):
             my_ch1[same, sq] = my_cast_legal[same] & (sq < cost_u[same])
 
-    diff_idx = np.flatnonzero(~same)
+    diff_idx = np.flatnonzero((~same) & (~mv_became_active))
     for i in diff_idx.tolist():
         ht_occ = [int(v) for v in h_t[i] if int(v) < no_card]
         hu_occ = [int(v) for v in h_u[i] if int(v) < no_card]
@@ -1647,17 +1702,7 @@ def _compute_segment_aux_targets(
     bullet_raw = BC13.bullet_classes(contact, ext_ok_raw)
     bullet = bullet_raw[:L_obs]
     bullet_threat = (bullet >= 0) & (bullet <= 1) & ~((act_o[:L_obs] >= 300) & (act_o[:L_obs] < 700))
-    hits_m = (
-        np.asarray(c.p_u16[g0:g1, side, 8], dtype=np.int64)
-        if c.p_u16.shape[2] > 8
-        else np.zeros(L_raw, dtype=np.int64)
-    )
-    limit_o = (
-        np.asarray(c.p_u16[g0:g1, opp, 6], dtype=np.int64)
-        if c.p_u16.shape[2] > 6
-        else None
-    )
-    combo_tg = compute_combo_aux_targets(act_m, hits_m, hp[:, side], act_o, hp[:, opp], limit_o=limit_o, L_obs=L_obs)
+    combo_tg = combo_aux_targets_from_block(block, g0, g1, side, L_obs)
     k_s = max(0, int(K_shift))
     be_pre = compute_be_pre_mask(act_m, L_obs=L_raw)[k_s : k_s + int(L_obs)]
 

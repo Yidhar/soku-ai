@@ -568,3 +568,150 @@ def test_wave_a7_anon_split_oki_finish_and_k_alignment(tmp_path):
     be4 = be0[K_seg : K_seg + 40]
     assert bool(be4[20]) is True and bool(be4[31]) is True and bool(be4[32]) is False
 
+
+
+def test_v14_card_cost_k0_vs_k2_weather_parity(tmp_path: Path):
+    """Exact same cast event at u must produce identical cost & readiness across K=0, 2, 4 and all weathers."""
+    import soku_ai.assemble_v14 as AS14
+    import soku_ai.bc_v14 as BC14
+    import soku_ai.model_v14 as M14
+    from soku_ai.blocks_v13 import Block
+    from soku_ai.weather_table import AURORA, CLEAR, CLOUDY, MOUNTAIN_VAPOR
+
+    SPRING_HAZE = 5
+    bdir = _make_on_disk_v14_block(tmp_path / "k_weather_blk")
+    blk = Block(bdir, mmap=False)
+    blk.cache.p_i8[:, :, 1] = 0  # Reimu
+    blk.cache.p_u16[:, 0, 0] = 0
+    blk.cache.p_f32[:, 0, 1] = 0.0
+    blk.x.p_frame_flags[:, 0] = 0x20
+    blk.x.p_hitstop[:, 0] = 0
+    blk.x.p_card_cost[:, 0, 0] = 3  # spell cost 3 -> 2 under Cloudy(2), still 3 under Spring Haze(5)
+    blk.cache.p_cards[:, 0] = [207, 102, 103, 104, 105]
+
+    cases = [
+        (30, CLOUDY, 2, 2, 2),         # Cloudy active -> cost=2
+        (45, SPRING_HAZE, 5, 2, 3),    # Spring Haze (id=5 != CLOUDY!) -> cost=3
+        (60, CLOUDY, AURORA, 2, 3),    # Aurora masks Cloudy -> cost=3
+        (75, CLOUDY, 2, 1, 2),         # Cloudy in ms=1 -> cost=2 (consistent with _assemble_v14_core!)
+        (90, CLEAR, 21, 2, 3),         # Clear -> cost=3
+    ]
+    s_off = int(AS14.CARD_STATIC_DIM)
+    mc = np.asarray(blk.cache.p_cards[0:120, 0], dtype=np.int64)
+    for u_abs, w, disp, ms, exp_cost in cases:
+        blk.cache.frame_meta[u_abs - 5 : u_abs + 2, 0] = w
+        blk.cache.frame_meta[u_abs - 5 : u_abs + 2, 1] = disp
+        blk.cache.frame_meta[u_abs - 5 : u_abs + 2, 5] = ms
+
+    for u_abs, w, disp, ms, exp_cost in cases:
+        outputs = []
+        for K_seg in (0, 2, 4):
+            t_abs = u_abs - K_seg
+            g_me = np.array([t_abs], dtype=np.int64)
+            xb = AS14.assemble_v14(blk, g_me, np.array([0], np.int64), g_me, np.array([True]), K=np.array([K_seg], np.int64))
+            cs = xb["card_slots"]
+            cr = (cs[:, 0, s_off + 13] > 0.5) if K_seg == 0 else AS14.usable_front_at_v14(blk, g_me + K_seg, 0)
+            my_ch1, m1_my = BC14.align_my_cast_legality_for_k(
+                blk, g_me, 0, K_seg, cs, mc, np.array([t_abs], dtype=np.int64),
+                np.array([M14.USE_CARD_INTENT], dtype=np.int64), cr, s_off,
+            )
+            outputs.append((bool(cr[0]), bool(m1_my[0].all()), int(my_ch1[0].sum()), my_ch1[0].tolist()))
+        assert all(o == (True, True, exp_cost, [i < exp_cost for i in range(5)]) for o in outputs), f"u={u_abs} w={w} disp={disp} ms={ms}: {outputs}"
+
+    # Mountain Vapor activating during K=2 delay must mask payment slots (m1_my=False)
+    blk.cache.frame_meta[100:103, 0] = CLEAR
+    blk.cache.frame_meta[102:105, 0] = MOUNTAIN_VAPOR
+    cr_mv = AS14.usable_front_at_v14(blk, np.array([102], dtype=np.int64), 0)
+    xb_mv = AS14.assemble_v14(blk, np.array([100], dtype=np.int64), np.array([0], np.int64), np.array([100], np.int64), np.array([True]), K=np.array([2], np.int64))
+    _, m1_mv = BC14.align_my_cast_legality_for_k(
+        blk, np.array([100], dtype=np.int64), 0, 2, xb_mv["card_slots"], mc, np.array([100], np.int64),
+        np.array([M14.USE_CARD_INTENT], dtype=np.int64), cr_mv, s_off,
+    )
+    assert bool(cr_mv[0]) is True
+    assert bool(m1_mv[0].any()) is False
+
+
+def test_v14_combo_ko_boundary_and_stale_stores_invalidation(tmp_path: Path):
+    """Real KO at segment boundary g1+1 gets KO label; non-KO drop before lethal frame does not; v14.2 stores rejected."""
+    import soku_ai.assemble_v14 as AS14
+    import soku_ai.bc_v14 as BC14
+    import soku_ai.bc_v14_stream as ST14
+    from soku_ai.blocks_v13 import Block
+    from soku_ai.wire_cache import playable_segments_from_cache
+
+    bdir = _make_on_disk_v14_block(tmp_path / "ko_blk")
+    blk = Block(bdir, mmap=False)
+    # Match 0 spans [0..120), Match 1 spans [120..240)
+    # Clear fixture's default round_idx/wins changes so playable segments stay contiguous
+    blk.cache.frame_meta[:, 6] = 0
+    blk.cache.frame_meta[:, 7] = 0
+    blk.cache.frame_meta[:, 8] = 0
+    # Match 0: Round ends with lethal KO at g=95 (playable segment ends at g1=94)!
+    blk.cache.frame_meta[0:95, 5] = 2
+    blk.cache.frame_meta[95:120, 5] = 3
+    blk.cache.frame_meta[95:120, 7] = 1
+    blk.cache.p_i16[0:95, 1, 0] = 8000
+    blk.cache.p_i16[30:94, 1, 0] = 600
+    blk.cache.p_i16[94, 1, 0] = 200
+    blk.cache.p_i16[95:120, 1, 0] = 0
+    blk.cache.p_u16[:, :, 0] = 0
+    blk.cache.p_u16[40:95, 1, 0] = 55   # in hitstun through last playable frame 94
+    blk.cache.p_u16[95:120, 1, 0] = 71  # knockdown/KO anim
+    blk.cache.p_u16[:, :, 8] = 0
+    blk.cache.p_u16[40:96, 0, 8] = 3
+
+    # Match 1: Combo drops at g=200 (opp returns to neutral act=0), separate stray KO later at 210 -> NOT KO for combo 150..199!
+    blk.cache.frame_meta[120:210, 5] = 2
+    blk.cache.frame_meta[210:240, 5] = 3
+    blk.cache.frame_meta[210:240, 7] = 1
+    blk.cache.p_i16[120:210, 1, 0] = 500
+    blk.cache.p_i16[210:240, 1, 0] = 0
+    blk.cache.p_u16[150:200, 1, 0] = 55
+    blk.cache.p_u16[150:200, 0, 8] = 2
+    blk.cache.p_u16[200:210, 1, 0] = 0  # dropped!
+
+    np.save(bdir / "frame_meta.npy", blk.cache.frame_meta, allow_pickle=False)
+    np.save(bdir / "p_i16.npy", blk.cache.p_i16, allow_pickle=False)
+    np.save(bdir / "p_u16.npy", blk.cache.p_u16, allow_pickle=False)
+    blk = Block(bdir, mmap=False)
+
+    segs0 = playable_segments_from_cache(blk.cache, 0, 120)
+    assert segs0 == [(0, 94)]
+    ct0 = BC14.combo_aux_targets_from_block(blk, 0, 94, 0, 94, f1=120)
+    assert bool(ct0["combo_mask"][40]) is True
+    assert int(ct0["combo_finish"][40]) == 0
+    assert bool(ct0["oki_ok"][40]) is False
+    assert float(ct0["combo_return"][40]) == pytest.approx(600.0 / 5000.0)
+    assert int(ct0["combo_continue"][93]) == 1
+
+    segs1 = playable_segments_from_cache(blk.cache, 120, 240)
+    assert segs1 == [(0, 89)]  # 120..209
+    ct1 = BC14.combo_aux_targets_from_block(blk, 120, 209, 0, 89, f1=240)
+    assert bool(ct1["combo_mask"][30]) is True
+    assert int(ct1["combo_finish"][30]) == 4  # dropped to neutral before KO!
+
+    # Build stores_v14.3 and verify KO label is persisted cleanly
+    meta = BVS.build_stores_for_block(bdir, seed=14, workers=1)
+    assert meta["version"] == BVS.STORES_VERSION == AS14.STORES_V14_VERSION == "stores_v14.3"
+    cf_store = np.load(bdir / "stores_v14" / "labels_k0_seed14" / "combo_finish.npy")
+    assert int(cf_store[40, 0]) == 0
+    assert int(cf_store[150, 0]) == 4
+
+    # Poison version back to stale "stores_v14.2" + wrong combo_finish=4 -> MUST be invalidated cleanly!
+    st_meta_p = bdir / "stores_v14" / "stores_v14.json"
+    bad_meta = json.loads(st_meta_p.read_text(encoding="utf-8"))
+    bad_meta["version"] = "stores_v14.2"
+    st_meta_p.write_text(json.dumps(bad_meta), encoding="utf-8")
+    cf_poison = cf_store.copy()
+    cf_poison[40, 0] = 4
+    np.save(bdir / "stores_v14" / "labels_k0_seed14" / "combo_finish.npy", cf_poison)
+
+    blk_stale = Block(bdir, mmap=False)
+    assert AS14._stores_v14(blk_stale) is None
+    assert ST14._stores_labels(blk_stale, 14) is None
+    ep0 = ST14.assemble_episode_v14(
+        blk_stale, blk_stale.matches[0], 0,
+        rng=np.random.default_rng(14), fixed_k=0, seed=14, sample_net_lag=False,
+    )
+    assert ep0 is not None
+    assert int(ep0.tg_seq["combo_finish"][40]) == 0

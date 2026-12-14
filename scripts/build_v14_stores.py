@@ -7,7 +7,7 @@ Precomputes per-frame / per-object caches for one `extcols_v2` (or `extcols_v1`)
   - `obj_kn4.npy`         float16 [E, 4]       game_knowledge object properties per ext object row
   - `obj_act3.npy`        float16 [E, 3]       object_activation probabilities per ext object row
   - `labels_k0_seed14/`   compact per-frame K=0 `v14_action.build_labels_v14` + segment aux arrays
-  - `stores_v14.json`     schema version `"stores_v14.2"` and metadata
+  - `stores_v14.json`     schema version `"stores_v14.3"` and metadata
 
 Usage:
   python scripts/build_v14_stores.py --block /tmp/v14_work/part0_000/blk --workers 8
@@ -37,7 +37,7 @@ from soku_ai.opp_pred import ACTION_CLASS_V14_LUT  # noqa: E402
 from soku_ai.opponent_profile_v14 import profile_match_v14  # noqa: E402
 from soku_ai.wire_cache import playable_segments_from_cache  # noqa: E402
 
-STORES_VERSION = "stores_v14.2"
+STORES_VERSION = AS14.STORES_V14_VERSION
 DEFAULT_SEED = 14
 
 
@@ -212,13 +212,7 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
                 hp60_arr[g0:g1, side] = np.where(ok60, (diff[j60] - diff) / 10000.0, 0.0).astype(np.float16)
                 hp60_ok_arr[g0:g1, side] = ok60
 
-                limit_all = np.asarray(c.p_u16[g0:g1, :, 6], dtype=np.int64) if c.p_u16.shape[2] > 6 else None
-                ct = BC14.compute_combo_aux_targets(
-                    act_all[:, side], hits_all[:, side], hp_all[:, side],
-                    act_all[:, opp], hp_all[:, opp],
-                    limit_o=limit_all[:, opp] if limit_all is not None else None,
-                    L_obs=L_raw,
-                )
+                ct = BC14.combo_aux_targets_from_block(block, g0, g1, side, L_raw, f1=f1)
                 combo_mask_arr[g0:g1, side] = ct["combo_mask"]
                 combo_continue_arr[g0:g1, side] = ct["combo_continue"].astype(np.int8)
                 combo_finish_arr[g0:g1, side] = ct["combo_finish"].astype(np.int8)
