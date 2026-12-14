@@ -88,6 +88,7 @@ AIR_COMBO_LOCK_ENABLED = False
 BLOCKSTUN_LO, BLOCKSTUN_HI = 150, 166
 ATTACK_LO, ATTACK_HI = 300, 599
 SHOT_LO, SHOT_HI = 400, 499
+PROJ_CANCEL_LO, PROJ_CANCEL_HI = 400, 599
 JUMP_START_LO, JUMP_START_HI = 6, 8
 HITSTUN_LO, HITSTUN_HI = 50, 96
 LANDING_ACTION = 10
@@ -95,7 +96,8 @@ WAKEUP_BUFFER_ACTIONS = frozenset((197, 198, 199))
 KD_WAKEUP_ACTIONS = frozenset((97, 98, 99, 197, 198, 199))
 SOFT_KD_ACTIONS = frozenset((97, 98))
 HARD_KD_ACTIONS = frozenset((88, 89))
-GRABBED_ACTIONS = frozenset((100, 102, 107))
+GRABBED_LO, GRABBED_HI = 100, 114
+GRABBED_ACTIONS = frozenset(range(100, 115))
 
 # Broadened 66/44 matcher in env.DIR indices:
 #   env.DIR = ((0,0), (-1,1), (0,1), (1,1), (-1,0), (1,0), (-1,-1), (0,-1), (1,-1))
@@ -542,30 +544,34 @@ def cancellable_window_mask_batch(
     char=None,
     card_id=None,
     y=None,
+    mv_active=None,
 ) -> np.ndarray:
     """bool [L]: True on legal cancellable / actionable frames for BC v14 & PPO KL windows:
-      - can_act (frame_flags & 0x20 != 0; fallback action < 50 or 200..215 without ext)
+      - can_act (frame_flags & 0x20 != 0; fallback action < 50, 200..215 excl. 201/205, or 218 without ext)
       - blockstun (150..166: BE D / guard-cancel card; final actionable guard-recovery also allows normal cards)
       - KD/tech wakeup buffer (97, 98, 99, 197, 198, 199)
       - attack hitstop cancel window (300..599 with hitstop > 0)
-      - bullet/shot attack cancel window (400..499: legal shot-to-skill/spell/system card cancels even with hitstop==0)
+      - bullet/projectile-skill cancel window (400..599: legal shot/skill-to-card cancels even with hitstop==0)
       - jump-startup cancel window (6..8: legal air-card cancels)
 
     When `card_id` is supplied (card-aware mode), applies the exact `assemble_v14.usable_now` legality rules:
       - Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., `12` Yoi-goshi & `13` Feather Robe) are legal
-        ONLY inside `in_block` (150..166) and strictly False in `in_wu` (even though `13` has `invincible=1`),
-        `can_act`, `hs_cancel`, `in_shot`, and `in_jmp`.
-      - `CARD_HAS_GROUND_ACT_V14` and `CARD_HAS_AIR_ACT_V14` gate BOTH system cards (`kind == 0`) AND spells
-        (`kind == 2`); skills (`kind == 1`) remain ground+air usable.
-      - Final actionable guard-recovery frames (`in_block & can_act`) permit both `guard_ok` and `normal_ok`.
+        ONLY on right-block `150..157` (plus grounded `158` for `12` Yoi-goshi; strictly False on wrong-block
+        `159..166`, air-guard `158` for `13`, `in_wu` even though `13` has `invincible=1`, `can_act`, `hs_cancel`,
+        `in_shot`, and `in_jmp`).
+      - `CARD_HAS_GROUND_ACT_V14` and `CARD_HAS_AIR_ACT_V14` gate ALL 3 card kinds (system, skill, spell).
+      - Final actionable guard-recovery frames (`in_block & can_act`) permit both `guard_ctx_ok` and `normal_ok`.
+      - Under Mountain Vapor (`mv_active=True`), blind casts are legal on any occupied card in actionable /
+        cancel / guard / wakeup contexts without peeking at card identity.
     """
     act = np.asarray(action, dtype=np.int64)
     in_block = (act >= BLOCKSTUN_LO) & (act <= BLOCKSTUN_HI)
+    in_right_gnd_block = (act >= BLOCKSTUN_LO) & (act <= 157)
     in_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
     in_atk = (act >= ATTACK_LO) & (act <= ATTACK_HI)
-    in_shot = (act >= SHOT_LO) & (act <= SHOT_HI)
+    in_shot = (act >= PROJ_CANCEL_LO) & (act <= PROJ_CANCEL_HI)
     in_jmp = (act >= JUMP_START_LO) & (act <= JUMP_START_HI)
-    fallback_act = (act < 50) | ((act >= 200) & (act <= 215))
+    fallback_act = (act < 50) | ((act >= 200) & (act <= 215) & (act != 201) & (act != 205)) | (act == 218)
     if frame_flags is not None and ext_ok is not None:
         eok = np.asarray(ext_ok, dtype=bool)
         can_act = np.where(eok, (np.asarray(frame_flags, dtype=np.int64) & 0x20) != 0, fallback_act)
@@ -576,27 +582,29 @@ def cancellable_window_mask_batch(
         hs_cancel = eok & in_atk & (np.asarray(hitstop, dtype=np.int64) > 0)
     else:
         hs_cancel = np.zeros_like(in_block)
+    base_win = can_act | in_block | in_wu | hs_cancel | in_shot | in_jmp
     if card_id is None:
-        return can_act | in_block | in_wu | hs_cancel | in_shot | in_jmp
+        return base_win
 
     from . import tables_v14 as T
 
     cid_a = np.broadcast_to(np.asarray(card_id, dtype=np.int64), act.shape)
     ch_a = np.zeros_like(act) if char is None else np.broadcast_to(np.asarray(char, dtype=np.int64), act.shape)
     cidx = T.card_index(ch_a, cid_a)
-    valid_card = (cid_a >= 0) & (cid_a < T.NO_CARD) & (cidx > 0)
-    kind_i = T.CARD_KIND_V14[cidx]
+    has_card = (cid_a >= 0) & (cid_a < T.NO_CARD)
+    valid_card = has_card & (cidx > 0)
     guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
     invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
-    air_ok = (kind_i == 1) | (T.CARD_HAS_AIR_ACT_V14[cidx] != 0)
-    ground_ok = (kind_i == 1) | (T.CARD_HAS_GROUND_ACT_V14[cidx] != 0)
+    air_ok = T.CARD_HAS_AIR_ACT_V14[cidx] != 0
+    ground_ok = T.CARD_HAS_GROUND_ACT_V14[cidx] != 0
     guard_only = guard_ok & (~ground_ok) & (~air_ok)
     wu_ok = invul_or_rev & (~guard_only) & ground_ok
     airborne = np.zeros_like(in_block) if y is None else (np.broadcast_to(np.asarray(y, dtype=np.float64), act.shape) > 0.0)
     normal_ok = np.where(airborne, air_ok, ground_ok)
+    guard_ctx_ok = guard_ok & (in_right_gnd_block | ((act == 158) & (~airborne) & (cid_a == 12)))
     ctx_ok = np.where(
         in_block,
-        guard_ok | (can_act & normal_ok),
+        guard_ctx_ok | (can_act & normal_ok),
         np.where(
             in_wu,
             wu_ok,
@@ -607,7 +615,11 @@ def cancellable_window_mask_batch(
             ),
         ),
     )
-    return valid_card & ctx_ok
+    res = valid_card & ctx_ok
+    if mv_active is not None:
+        mv_a = np.broadcast_to(np.asarray(mv_active, dtype=bool), act.shape)
+        res = np.where(mv_a, has_card & base_win, res)
+    return res
 
 
 def _ego_dir_batch(kx, ky, face) -> np.ndarray:
@@ -641,7 +653,7 @@ def _self_base_interrupts_batch(act: np.ndarray, face: np.ndarray) -> np.ndarray
         return out
     t6 = face[1:] != face[:-1]
     blk = (act >= BLOCKSTUN_LO) & (act <= BLOCKSTUN_HI)
-    rec = ((act >= 50) & (act <= 99)) | np.isin(act, (100, 143, 145, 180, 181, 197, 198, 199))
+    rec = ((act >= 50) & (act <= 114)) | np.isin(act, (143, 145, 180, 181, 197, 198, 199))
     t5 = (blk[1:] & (act[1:] != act[:-1])) | (blk[:-1] & ~blk[1:]) | (rec[:-1] & ~rec[1:])
     out[1:] = t6 | t5
     return out

@@ -6,8 +6,9 @@ A PB overflow remains subject to the original background capacity.
 
 Modes:
   - off          no latent carrier admission
-  - carrier9_v1  V13: 9 verified base latent carriers
-  - v14_all      V14: all 9 base + 13 verified PAIRS + 7 COLLISION_ONLY + Reisen 10|847 + 6 startup carriers (36 pairs)
+  - carrier9_v1  V13: 9 verified base latent carriers (untouched)
+  - v14_all      V14: 9 base + 13 verified PAIRS + 7 COLLISION_ONLY + Reisen 10|847 + 6 startup carriers
+                 + 16 Wave-2 verified pairs (52 char pairs) + 2 char-agnostic system traps (*|1016, *|1020)
 """
 from __future__ import annotations
 
@@ -25,12 +26,26 @@ COLLISION_ONLY = frozenset(((1, 802), (1, 820), (3, 815), (3, 853), (8, 820), (1
 REISEN_PHANTOM = frozenset(((10, 847),))
 SHANGHAI_STARTUP = frozenset(((3, 849),))
 STARTUP_CARRIERS_V14 = frozenset(((3, 849), (3, 821), (4, 815), (7, 815), (10, 815), (18, 803)))
+WAVE2_CARRIERS_V14 = frozenset((
+    (2, 850), (2, 860),
+    (4, 857),
+    (5, 800), (5, 801),
+    (6, 816),
+    (7, 820),
+    (8, 801),
+    (14, 811), (14, 815), (14, 817),
+    (16, 806), (16, 808),
+    (17, 802),
+    (18, 863),
+    (19, 816),
+))
+SYS_CARRIERS_V14 = frozenset((1016, 1020))  # Char-agnostic system card traps: Frozen Frog (16) & Catfish (20)
 assert len(PAIRS) == 23 and not PAIRS.intersection(COLLISION_ONLY)
 VERIFIED = PAIRS - {(8, 826)}
 CARRIER9_PAIRS = BASE_PAIRS - {(8, 826)}
 assert len(CARRIER9_PAIRS) == 9 and len(VERIFIED) == 22
-V14_PAIRS = VERIFIED | COLLISION_ONLY | REISEN_PHANTOM | STARTUP_CARRIERS_V14
-assert len(V14_PAIRS) == 36
+V14_PAIRS = VERIFIED | COLLISION_ONLY | REISEN_PHANTOM | STARTUP_CARRIERS_V14 | WAVE2_CARRIERS_V14
+assert len(V14_PAIRS) == 52
 
 # Append-only: indices are persistent uint8 checkpoint tags, never reorder.
 MODES = ("off", "carrier_v1", "wide_v1", "carrier_v2", "wide_v2", "carrier_v3", "carrier9_v1", "v14_all")
@@ -142,7 +157,7 @@ def _carrier_match_mask(raw, char, act, image, setting, frame, ff, af, hurt):
             ((act == 805) & (af == 0x43040E)) | ((act == 811) & (af == 0x430C0E))
         ))
     )
-    fire = (char == 9) & (act == 815) & (im == 265) & first & (ff == 0) & plain
+    fire = (char == 9) & (act == 815) & ((im == 265) | (im == 218) | (im == 187)) & first & (ff == 0) & plain
     mist = (char == 12) & zero & plain & (im == 311) & (ff == 1) & (frame >= 1) & (
         ((act == 821) & (frame <= 25)) | ((act == 861) & (frame <= 15))
     )
@@ -178,28 +193,85 @@ def _carrier_match_mask(raw, char, act, image, setting, frame, ff, af, hurt):
     alice_821 = (char == 3) & (act == 821) & first & (ff == 0) & (af == 0x42000E) & (hurt == 0) & (
         (im == 197) | (im == 315) | (im == 316)
     ) & (frame <= 8)
+    # Alice 3|858 (Hourai doll) widened v14_all phases (keeps base carrier9_v1 314..316 untouched)
+    alice_858_ext = (char == 3) & (act == 858) & zero & (ff == 0) & (hurt == 0) & (
+        ((af == 0x42000E) & ((im == 196) | (im == 360)))
+        | (plain & (im == 156))
+    )
     # Patchouli 4|815 pre-eruption startup carrier: im == 387, limit == 0, ff == 0, af == 0, hurt == 0
     # (100% pure pre-attack; strictly excludes post-eruption rock debris with af == 0x830c0e).
     patchy_815 = (char == 4) & (act == 815) & (im == 387) & zero & (ff == 0) & plain & (hurt == 0)
+    # Patchouli 4|857 Satellite Sunflower (cid=207) orbiting launchers: im in 751..754, limit == 0, ff == 0, af == 0, hurt == 0
+    patchy_857 = (char == 4) & (act == 857) & (im >= 751) & (im <= 754) & zero & (ff == 0) & plain & (hurt == 0)
     # Yuyuko 7|815 (520/521/522/523 spirit beam): 20f startup beam (im=182) + warning line telegraph (im=184), fr <= 20.
     yuyuko_815 = (char == 7) & (act == 815) & (limit == 5) & (hurt == 0) & (frame <= 20) & (
         ((im == 182) & (ff == 0x1C00000) & (af == 0x1410C0E))
         | ((im == 184) & (ff == 0) & plain)
     )
+    # Yuyuko 7|820 (540-543 orbiting spirits): im == 180, limit == 3, ff == 0, af == 0, hurt == 0
+    yuyuko_820 = (char == 7) & (act == 820) & (im == 180) & (limit == 3) & (ff == 0) & plain & (hurt == 0)
     # Reisen 10|815 (520/521 mind-eye laser): 5f beam startup (im=213..217) + targeting telegraph (im=261, 263).
     reisen_815 = (char == 10) & (act == 815) & (limit == 10) & (ff == 1) & plain & (hurt == 0) & (
         (((im >= 213) & (im <= 217)) & (frame <= 5)) | (im == 261) | (im == 263)
     )
     # Utsuho 18|803 growing sunball orb startup carrier: im == 187 (max 2/frame); strictly excludes im == 188 sparkles!
     utsuho_803 = (char == 18) & (act == 803) & (im == 187) & zero & (ff == 0x1000000) & (af == 0x43000F) & (hurt == 0)
-    # Reisen 10|847 illusion clone mirrors Reisen's frame data across multiple attacks (do not drop on ct != 0!)
+    # Utsuho 18|863 Nuclear Heat Visor (cid=213) dormant barrier ring: im in 368..376, limit == 0, ff == 0, af == 0x43140E, hurt == 0
+    utsuho_863 = (char == 18) & (act == 863) & (im >= 368) & (im <= 376) & zero & (ff == 0) & (af == 0x43140E) & (hurt == 0)
+    # Wave-2 verified enemy threats & own setups (100% verified on ext_corpus_v2):
+    # System Card 16 Frozen Frog (*|1016, char-agnostic): unblockable trap im=31 & dormant/armed im=32..33
+    sys_frog = (act == 1016) & (ff == 0) & (hurt == 0) & (
+        ((im == 31) & first & (af == 0xD20010))
+        | (((im == 32) | (im == 33)) & zero & (af == 0xD20004))
+    )
+    # System Card 20 Catfish (*|1020, char-agnostic): im=32 ground quake (excludes im=57/82 af=0 dust VFX)
+    sys_catfish = (act == 1020) & (im == 32) & zero & (ff == 0) & (hurt == 0) & ((af == 0xC0040C) | (af == 0xD0040C))
+    # Yukari 8|801 (90°-turn C-shot): im == 167, limit == 1, ff == 0, af == 0, hurt == 0
+    yukari_801 = (char == 8) & (act == 801) & (im == 167) & first & (ff == 0) & plain & (hurt == 0)
+    # Tenshi 14|817 (530 keystone), 14|815 (520-523 keystones), 14|811 (60f pillar marker)
+    tenshi_ks = (char == 14) & zero & (ff == 0) & (hurt == 0) & (
+        ((act == 817) & (((im == 217) & (af == 0xC20C04)) | (((im == 213) | (im == 214)) & plain)))
+        | ((act == 815) & (im == 216) & plain)
+        | ((act == 811) & ((im == 216) | (im == 213) | (im == 214)) & plain)
+    )
+    # Sakuya 2|850 (Spell 600 stopped knives) & 2|860 (Spell 610 clock/knives)
+    sakuya_kn = (char == 2) & (hurt == 0) & (
+        ((act == 850) & (im == 196) & first & (ff == 0) & plain)
+        | ((act == 860) & zero & (
+            (((im == 202) | (im == 203)) & (ff == 0) & plain)
+            | ((im == 196) & (ff == 0x1C00000) & (af == 0x41100E))
+        ))
+    )
+    # Remilia 6|816 (525-528 bat/ride): im=239..242 lim=1 af=0x41040E | im=241 lim=0 af=0x430C0E
+    remilia_816 = (char == 6) & (act == 816) & (ff == 0x800000) & (hurt == 0) & (
+        (((im >= 239) & (im <= 242)) & first & (af == 0x41040E))
+        | ((im == 241) & zero & (af == 0x430C0E))
+    )
+    # Youmu 5|800 & 5|801 (B/C-shot spawners): im == 382 lim=0 | (act==801 & im==204 & lim=1)
+    youmu_80x = (char == 5) & ((act == 800) | (act == 801)) & (ff == 0) & plain & (hurt == 0) & (
+        ((im == 382) & zero) | ((act == 801) & (im == 204) & first)
+    )
+    # Meiling 17|802 (2B chi shot): im == 320, limit == 1, ff == 0x1C00000, af == 0x43000F, hurt == 0
+    meiling_802 = (char == 17) & (act == 802) & (im == 320) & first & (ff == 0x1C00000) & (af == 0x43000F) & (hurt == 0)
+    # Cirno 16|808 (2C thrown ice) & 16|806 (delayed ice mines)
+    cirno_ice = (char == 16) & (hurt == 0) & (
+        ((act == 808) & (im == 168) & first & ((ff == 0x1000000) | (ff == 0x1000040)) & (af == 0x41040F))
+        | ((act == 806) & zero & (
+            ((im == 161) & (ff == 1) & plain)
+            | ((im == 165) & (ff == 0x1C00000) & (af == 0x41000F))
+        ))
+    )
+    # Reisen 10|847 illusion clone & Suwako 19|816 code-box attack (both persist across ct != 0!)
     reisen_clone = (char == 10) & (act == 847)
+    suwako_codebox = (char == 19) & (act == 816) & (ff == 1) & (af == 0x400C0E) & (hurt == 0)
 
     hit = (
         hit | blast_doll | mark_ | ground | device | frog | fire | mist | moon | wind | ice | slow | coll
-        | shanghai | alice_821 | patchy_815 | yuyuko_815 | reisen_815 | utsuho_803
+        | shanghai | alice_821 | alice_858_ext | patchy_815 | patchy_857 | yuyuko_815 | yuyuko_820
+        | reisen_815 | utsuho_803 | utsuho_863 | sys_frog | sys_catfish | yukari_801 | tenshi_ks
+        | sakuya_kn | remilia_816 | youmu_80x | meiling_802 | cirno_ice
     )
-    return ((ct == 0) & hit) | reisen_clone
+    return ((ct == 0) & hit) | reisen_clone | suwako_codebox
 
 
 def extra_mask(own, raw, char, act, image, old, setting, frame=None, ff=None, af=None, hurt=None):
@@ -231,8 +303,11 @@ def _carrier_match_one(
     frame: int = 0, ff: int = 0, af: int = 0, hurt: int = 0,
 ) -> bool:
     """Plain-Python scalar twin of `_carrier_match_mask`."""
-    if setting == "v14_all" and char == 10 and act == 847:
-        return True
+    if setting == "v14_all":
+        if char == 10 and act == 847:
+            return True
+        if char == 19 and act == 816 and ff == 1 and af == 0x400C0E and hurt == 0:
+            return True
     if ct != 0:
         return False
     im = image & 0xFFFF
@@ -262,7 +337,12 @@ def _carrier_match_one(
     if setting == "carrier9_v1":
         return False
 
-    # V14 13 verified PAIRS + 7 COLLISION_ONLY + 6 verified startup carriers
+    # V14 13 verified PAIRS + 7 COLLISION_ONLY + 6 startup carriers + 16 Wave-2 pairs + 2 sys traps (*|1016, *|1020)
+    if act == 1016 and ff == 0 and hurt == 0:
+        if (im == 31 and limit == 1 and af == 0xD20010) or (im in (32, 33) and limit == 0 and af == 0xD20004):
+            return True
+    if act == 1020 and im == 32 and limit == 0 and ff == 0 and hurt == 0 and af in (0xC0040C, 0xD0040C):
+        return True
     if (char, act) in COLLISION_ONLY:
         return True
     if char == 3 and act == 849 and hurt == 0:
@@ -272,15 +352,53 @@ def _carrier_match_one(
             return True
     if char == 3 and act == 821 and limit == 1 and ff == 0 and af == 0x42000E and hurt == 0 and im in (197, 315, 316) and frame <= 8:
         return True
+    if char == 3 and act == 858 and limit == 0 and ff == 0 and hurt == 0:
+        if (af == 0x42000E and im in (196, 360)) or (af == 0 and im == 156):
+            return True
     if char == 4 and act == 815 and im == 387 and limit == 0 and ff == 0 and af == 0 and hurt == 0:
+        return True
+    if char == 4 and act == 857 and 751 <= im <= 754 and limit == 0 and ff == 0 and af == 0 and hurt == 0:
         return True
     if char == 7 and act == 815 and limit == 5 and hurt == 0 and frame <= 20:
         if (im == 182 and ff == 0x1C00000 and af == 0x1410C0E) or (im == 184 and ff == 0 and af == 0):
             return True
+    if char == 7 and act == 820 and im == 180 and limit == 3 and ff == 0 and af == 0 and hurt == 0:
+        return True
     if char == 10 and act == 815 and limit == 10 and ff == 1 and af == 0 and hurt == 0:
         if ((213 <= im <= 217) and frame <= 5) or im in (261, 263):
             return True
     if char == 18 and act == 803 and im == 187 and limit == 0 and ff == 0x1000000 and af == 0x43000F and hurt == 0:
+        return True
+    if char == 18 and act == 863 and 368 <= im <= 376 and limit == 0 and ff == 0 and af == 0x43140E and hurt == 0:
+        return True
+    if char == 2 and hurt == 0:
+        if act == 850 and im == 196 and limit == 1 and ff == 0 and af == 0:
+            return True
+        if act == 860 and limit == 0:
+            if (im in (202, 203) and ff == 0 and af == 0) or (im == 196 and ff == 0x1C00000 and af == 0x41100E):
+                return True
+    if char == 5 and act in (800, 801) and ff == 0 and af == 0 and hurt == 0:
+        if (im == 382 and limit == 0) or (act == 801 and im == 204 and limit == 1):
+            return True
+    if char == 6 and act == 816 and ff == 0x800000 and hurt == 0:
+        if (239 <= im <= 242 and limit == 1 and af == 0x41040E) or (im == 241 and limit == 0 and af == 0x430C0E):
+            return True
+    if char == 8 and act == 801 and im == 167 and limit == 1 and ff == 0 and af == 0 and hurt == 0:
+        return True
+    if char == 14 and limit == 0 and ff == 0 and hurt == 0:
+        if act == 817 and ((im == 217 and af == 0xC20C04) or (im in (213, 214) and af == 0)):
+            return True
+        if act == 815 and im == 216 and af == 0:
+            return True
+        if act == 811 and im in (216, 213, 214) and af == 0:
+            return True
+    if char == 16 and hurt == 0:
+        if act == 808 and im == 168 and limit == 1 and ff in (0x1000000, 0x1000040) and af == 0x41040F:
+            return True
+        if act == 806 and limit == 0:
+            if (im == 161 and ff == 1 and af == 0) or (im == 165 and ff == 0x1C00000 and af == 0x41000F):
+                return True
+    if char == 17 and act == 802 and im == 320 and limit == 1 and ff == 0x1C00000 and af == 0x43000F and hurt == 0:
         return True
     if char == 3 and act == 817 and limit == 1 and af == 0:
         if (im in (337, 338) and ff == 0) or (339 <= im <= 342 and ff == 0x40):
@@ -307,7 +425,7 @@ def _carrier_match_one(
         if 216 <= im <= 218 and limit == 1 and ff == 0x1000000:
             if (act == 805 and af == 0x43040E) or (act == 811 and af == 0x430C0E):
                 return True
-    if char == 9 and act == 815 and im == 265 and limit == 1 and ff == 0 and af == 0:
+    if char == 9 and act == 815 and im in (265, 218, 187) and limit == 1 and ff == 0 and af == 0:
         return True
     if char == 12 and limit == 0 and af == 0 and im == 311 and ff == 1 and frame >= 1:
         if (act == 821 and frame <= 25) or (act == 861 and frame <= 15):

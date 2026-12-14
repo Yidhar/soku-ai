@@ -502,6 +502,7 @@ def build_v14_kl_context_masks(
     has_ground_card: torch.Tensor | None = None,
     is_airborne: torch.Tensor | None = None,
     front_card_idx: torch.Tensor | None = None,
+    mv_active: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build mutually clear context masks for V14 context-gated reverse KL.
 
@@ -509,17 +510,28 @@ def build_v14_kl_context_masks(
     NEVER receive any card reverse-KL gradient.
 
     Aligned 100% with `assemble_v14.usable_now`, `live_v14`, and `v14_action.cancellable_window_mask_batch`:
-      - **P0-8**: Shot / bullet attacks (`400..499`) incur hitstop on the projectile (`me.hitstop == 0`),
-        yet are legally cancellable into skill/spell/system cards (`hitstop_cancel_card`).
-      - **Addendum A/B (Guard-only & system-card ground/air legality)**:
-        * `has_air_card` / `has_ground_card` (or `front_card_idx` table lookup) apply to BOTH system
-          cards (`kind == 0`) AND spells (`kind == 2`); skills (`kind == 1`) remain ground+air legal.
+      - **P0-8 + Wave 2 (`#157` M1 / `#158` M9)**: Shot / bullet (`400..499`) AND projectile-skill (`500..599`)
+        attacks incur hitstop on the spawned projectile (`me.hitstop == 0`), yet are legally cancellable into
+        skill/spell/system cards (`hitstop_cancel_card`).
+      - **Addendum A/B + Wave 2 (`#158` M2/M6/M7)**:
+        * `has_air_card` / `has_ground_card` (or `front_card_idx` table lookup) apply uniformly to ALL 3 card
+          kinds (system `kind == 0`, skill `kind == 1` — 130/243 skills are strictly ground-only in `th123.exe`! —
+          AND spell `kind == 2`).
         * Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., `12` Yoi-goshi & `13` Feather Robe)
-          are strictly legal ONLY in `in_blockstun` (`guard_cancel_card`) — NEVER in wakeup (even though
-          `13` has `invincible=1`!), neutral, jump-startup, or hitstop/shot cancel windows!
+          are strictly legal ONLY in right-block (`150..157` for `13`; `150..157` or `(158 & ~airborne)` for `12`;
+          strictly `False` on wrong-block `159..166`, airborne `158`, wakeup even though `13` has `invincible=1`,
+          neutral, jump-startup, and hitstop/shot cancel windows!).
+        * Mountain Vapor (`mv_active=True`, `w == 11`): `card_idx == 0` is identity-masked (Actor-fair) while
+          `usable_now[:, 0] == 1.0` (`card_ready=True`); blind-cast legality is preserved across all actionable,
+          cancel, jump-startup, blockstun (`150..166`), and wakeup contexts without peeking at card identity.
         * Jump startup (`6..8`) requires `air_ok`.
         * Final actionable guard-recovery (`in_blockstun & (me_frame_flags & 0x20 != 0)`) admits normal
           ground/air-legal cards into `neutral_card` (strictly excluding guard-only cards `12`/`13`).
+      - **Wave 2 (`#157` M3 + `#163`)**: `neutral_base` strictly excludes non-neutral states (`100..114`
+        grabbed, `143/145` guard crush, `180/181` air-tech, `220..226` Border Escape, `600..699` mid-spell);
+        when `me_frame_flags` is provided, `can_act | in_jump_startup` decides dash/movement frames `200..219`
+        (preserving actionable `204` ground-dash recovery & late `201`/`215` frames); in the no-ext fallback,
+        uses `(0..49) | (200..214 excl. 201/205) | 218` (excluding `201/205/215/219` while keeping `204/218`).
     """
     act = torch.as_tensor(me_action, dtype=torch.long)
     dev = act.device
@@ -527,61 +539,86 @@ def build_v14_kl_context_masks(
     ready = torch.as_tensor(card_ready, dtype=torch.bool, device=dev)
 
     in_blockstun = (act >= A14.BLOCKSTUN_LO) & (act <= A14.BLOCKSTUN_HI)
+    in_right_gnd_block = (act >= 150) & (act <= 157)
+    in_air_block = act == 158
     in_hitstun = (act >= 50) & (act <= 96)
     in_wakeup = (
         (act == 97) | (act == 98) | (act == 99)
         | (act == 197) | (act == 198) | (act == 199)
     )
+    in_grabbed = (act >= A14.GRABBED_LO) & (act <= A14.GRABBED_HI)
+    in_crush = (act == 143) | (act == 145)
+    in_airtech = (act == 180) | (act == 181)
+    in_be = (act >= 220) & (act <= 226)
+    in_spell = (act >= 600) & (act <= 699)
     in_jump_startup = (act >= A14.JUMP_START_LO) & (act <= A14.JUMP_START_HI)
     in_attack = (act >= A14.ATTACK_LO) & (act <= A14.ATTACK_HI)
-    in_shot_atk = (act >= A14.SHOT_LO) & (act <= A14.SHOT_HI)
+    in_shot_cancel = (act >= A14.PROJ_CANCEL_LO) & (act <= A14.PROJ_CANCEL_HI)
     if in_combo_cancel is not None:
         hitstop_win = in_attack & torch.as_tensor(in_combo_cancel, dtype=torch.bool, device=dev)
     else:
-        hitstop_win = (in_attack & (hs > 0)) | in_shot_atk
+        hitstop_win = (in_attack & (hs > 0)) | in_shot_cancel
 
+    is_c12 = torch.zeros_like(ready)
     if front_card_idx is not None:
         from . import tables_v14 as T14
         cidx = torch.as_tensor(front_card_idx, dtype=torch.long, device=dev).clamp(0, T14.N_CARD - 1)
         cidx_np = cidx.detach().cpu().numpy()
         has_c = cidx > 0
-        kind_t = torch.as_tensor(T14.CARD_KIND_V14[cidx_np], dtype=torch.long, device=dev)
+        is_c12 = cidx == int(T14.card_row(0, 12))
         t_guard = has_c & torch.as_tensor(T14.CARD_USABLE_IN_GUARD_V14[cidx_np] != 0, dtype=torch.bool, device=dev)
         t_invul = has_c & torch.as_tensor(
             (T14.CARD_INVINCIBLE_V14[cidx_np] != 0) | (T14.CARD_IS_REVERSAL_V14[cidx_np] != 0),
             dtype=torch.bool, device=dev,
         )
-        t_air = has_c & ((kind_t == 1) | torch.as_tensor(T14.CARD_HAS_AIR_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev))
-        t_ground = has_c & ((kind_t == 1) | torch.as_tensor(T14.CARD_HAS_GROUND_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev))
+        t_air = has_c & torch.as_tensor(T14.CARD_HAS_AIR_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev)
+        t_ground = has_c & torch.as_tensor(T14.CARD_HAS_GROUND_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev)
     else:
         t_guard = t_invul = t_air = t_ground = torch.ones_like(ready)
 
-    guard_ok = t_guard if sys_usable_in_guard is None else torch.as_tensor(sys_usable_in_guard, dtype=torch.bool, device=dev)
-    invul_ok = t_invul if has_invul_card is None else torch.as_tensor(has_invul_card, dtype=torch.bool, device=dev)
-    air_ok = t_air if has_air_card is None else torch.as_tensor(has_air_card, dtype=torch.bool, device=dev)
-    ground_ok = t_ground if has_ground_card is None else torch.as_tensor(has_ground_card, dtype=torch.bool, device=dev)
+    mv_a = torch.zeros_like(ready) if mv_active is None else torch.as_tensor(mv_active, dtype=torch.bool, device=dev)
+    guard_ok = (t_guard if sys_usable_in_guard is None else torch.as_tensor(sys_usable_in_guard, dtype=torch.bool, device=dev)) | mv_a
+    invul_ok = (t_invul if has_invul_card is None else torch.as_tensor(has_invul_card, dtype=torch.bool, device=dev)) | mv_a
+    air_ok = (t_air if has_air_card is None else torch.as_tensor(has_air_card, dtype=torch.bool, device=dev)) | mv_a
+    ground_ok = (t_ground if has_ground_card is None else torch.as_tensor(has_ground_card, dtype=torch.bool, device=dev)) | mv_a
 
-    guard_only = guard_ok & (~ground_ok) & (~air_ok)
+    guard_only = guard_ok & (~ground_ok) & (~air_ok) & (~mv_a)
     if is_airborne is not None:
         airborne = torch.as_tensor(is_airborne, dtype=torch.bool, device=dev)
         normal_ok = torch.where(airborne, air_ok, ground_ok)
     else:
+        airborne = torch.zeros_like(ready)
         normal_ok = ground_ok
 
-    guard_cancel_card = ready & in_blockstun & guard_ok
+    # Wave 2 (#158 M6/M7): 13 Feather Robe strictly 150..157; 12 Yoi-goshi strictly 150..157 or (158 & ~airborne);
+    # neither is legal on wrong-block 159..166 or airborne 158; under Mountain Vapor (mv_a), blind casts span 150..166.
+    guard_block_win = torch.where(mv_a, in_blockstun, in_right_gnd_block | (is_c12 & in_air_block & (~airborne)))
+    guard_cancel_card = ready & guard_block_win & guard_ok
     wakeup_reversal_card = ready & in_wakeup & invul_ok & (~guard_only) & ground_ok
     hitstop_cancel_card = ready & hitstop_win & (~guard_only) & normal_ok
 
-    # Neutral card window excludes blockstun, wakeup, hitstun, and attack animations; jump startup (6..8)
-    # requires air_ok; final actionable guard-recovery (in_blockstun & ff & 0x20) allows normal non-guard-only cards.
-    neutral_base = ready & (~in_blockstun) & (~in_wakeup) & (~in_attack) & (~in_hitstun)
-    neutral_main = neutral_base & (~guard_only) & torch.where(in_jump_startup, air_ok, normal_ok)
+    # Wave 2 (#157 M3 + #163): Neutral card window excludes non-neutral states; when me_frame_flags is provided,
+    # can_act decides dash/movement frames (incl. 204 ground-dash recovery); jump startup (6..8) requires air_ok;
+    # final actionable guard-recovery (in_blockstun & ff & 0x20) allows normal non-guard-only cards.
+    in_non_neutral = (
+        in_blockstun | in_wakeup | in_attack | in_hitstun
+        | in_grabbed | in_crush | in_airtech | in_be | in_spell
+    )
     if me_frame_flags is not None:
         can_act = (torch.as_tensor(me_frame_flags, dtype=torch.long, device=dev) & 0x20) != 0
+        neutral_base = ready & (~in_non_neutral) & (can_act | in_jump_startup)
+        neutral_main = neutral_base & (~guard_only) & torch.where(in_jump_startup, air_ok, normal_ok)
         block_rec_normal = ready & in_blockstun & can_act & (~guard_ok) & (~guard_only) & normal_ok
         neutral_card = neutral_main | block_rec_normal
     else:
-        neutral_card = neutral_main
+        in_unact_dash_fallback = (act == 201) | (act == 205) | (act == 215) | (act == 219)
+        fallback_neutral = (
+            ((act >= 0) & (act < 50))
+            | ((act >= 200) & (act <= 214) & (~in_unact_dash_fallback))
+            | (act == 218)
+        )
+        neutral_base = ready & (~in_non_neutral) & fallback_neutral
+        neutral_card = neutral_base & (~guard_only) & torch.where(in_jump_startup, air_ok, normal_ok)
 
     eff_ready = ready & (neutral_card | guard_cancel_card | wakeup_reversal_card | hitstop_cancel_card)
 

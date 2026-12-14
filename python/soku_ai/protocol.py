@@ -147,7 +147,7 @@ class ExtPlayerV14:
     magic_potion_timer:float=0.0          # +0x848 f32: magicPotionTimeLeft (frames; verified th123.exe 0x4864d7/0x488ce0:
                                           #             starts at 360.0f on use, decrements by 1.0f/frame while adding +10 spirit/frame)
     stopwatch_timer:int=0                 # +0x84C i16: stopwatchTimeLeft (frames; verified th123.exe 0x485fe9: starts at 50)
-    skill_levels_raw:bytes=bytes(16)      # +0x6A4 u8[16]: effectiveSkillLevel (distinct from +0x6C4 skills; includes Spring Haze Lv4!)
+    skill_levels_raw:bytes=bytes(16)      # +0x6A4 u8[16]: effectiveSkillLevel (distinct from +0x6C4 skills; includes Sprinkle Lv4!)
     charged_attack:int=0                  # +0x7F4 u8: chargedAttack (0/1; guard-crush 6A/3A charge telegraph)
     red_hp:int=0                          # +0x498 i16: redHP (0..10000; HUD recoverable red HP)
     flight_speed:float=0.0                # +0x7DC f32: flightSpeed (px/frame; true +0x7DC bypassing Player.hpp +0x10 bug)

@@ -1348,7 +1348,7 @@ def _compute_segment_aux_targets(
     AS14,
 ) -> dict[str, np.ndarray]:
     """Compute true-frame segment-bounded aux targets (`opp8`, `opp15`, `risk`, `hp60`, `bullet`, `bullet_threat`)."""
-    from .opp_pred import action_class
+    from .opp_pred import ACTION_CLASS_V14_LUT
 
     c = block.cache
     opp = 1 - int(side)
@@ -1357,7 +1357,7 @@ def _compute_segment_aux_targets(
     act_m = np.asarray(c.p_u16[g0:g1, side, 0], dtype=np.int64)
     hp = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
 
-    lut = np.asarray([action_class(a) for a in range(1024)], dtype=np.int64)
+    lut = ACTION_CLASS_V14_LUT
     i = np.arange(L_obs, dtype=np.int64)
 
     def _at(off: int):

@@ -1020,10 +1020,14 @@ def test_p0_10_p1_7_p2_1_p2_2_p2_4_features_and_causal_opp_hud():
     assert xa["self"][0, fcol["red_hp"]] == pytest.approx(0.65)
     assert xa["self"][0, fcol["flight_speed"]] == pytest.approx(12.0 / 20.0)
     assert xa["self"][0, fcol["flight_angle"]] == pytest.approx(-90.0 / 180.0)
-    # Sprinkle skill_levels_raw -> skill_lv0/1 == 1.0 AND card slot 0/1 at_lv4_cap == 1.0
+    # Sprinkle skill_levels_raw -> fighter skill_lv0/1 == 1.0 & cur_slot_lv == 1.0, while M8 upgrade/cap uses base +0x6C4 (lv=2 < 4)!
     at_lv4 = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("at_lv4_cap")
+    up_col = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("is_same_var_upgrade")
+    csl_col = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("cur_slot_lv")
     assert xa["self"][0, fcol["skill_lv0"]] == 1.0 and xa["self"][0, fcol["skill_lv1"]] == 1.0
-    assert xa["card_slots"][0, 0, at_lv4] == 1.0 and xa["card_slots"][0, 1, at_lv4] == 1.0
+    assert xa["card_slots"][0, 0, csl_col] == 1.0 and xa["card_slots"][0, 1, csl_col] == 1.0
+    assert xa["card_slots"][0, 0, at_lv4] == 0.0 and xa["card_slots"][0, 1, at_lv4] == 0.0
+    assert xa["card_slots"][0, 0, up_col] == 1.0 and xa["card_slots"][0, 1, up_col] == 1.0
     # card_gauge=530 clipped -> my_gauge == 1.0, my_gauge_rem == 0.0 (never negative!)
     assert xa["card_global"][0, 0] == 1.0 and xa["card_global"][0, 2] == 0.0
     assert xa["card_global"][0, 4] == 1.0 and xa["card_global"][0, 6] == 0.0
@@ -1043,13 +1047,13 @@ def test_p0_10_p1_7_p2_1_p2_2_p2_4_features_and_causal_opp_hud():
 
 
 def test_addendum_b_usable_now_guard_only_system_cards_and_guard_recovery():
-    """Addendum B + #148:
+    """Addendum B + #148 + Wave 2 M1/M2/M7/M9:
       - CARD_STATIC_DIM==62, CARD_SLOT_DIM==76, OBJ_DIM==69, REL_DIM_V14==78.
-      - Guard-only cards (12 Yoi-goshi & 13 Feather Robe) usable_now==1 ONLY in in_block (150..166),
-        strictly 0 in in_wu (even though 13 has invincible=1!), can_act, in_hs_atk, in_shot_cancel, in_jump_start.
-      - Final actionable guard-recovery (act=150, ff=0x20) allows BOTH guard_ok (12/13) AND normal ground cards (0, 16, 100).
-      - System cards (kind==0) respect CARD_HAS_GROUND_ACT_V14 & CARD_HAS_AIR_ACT_V14 (ground-only -> 0 when airborne or jump-start).
-      - Skills (kind==1) stay ground+air usable.
+      - Guard-only `13` (Feather Robe) legal ONLY on right ground block 150..157 (strictly 0 on 158, 159..166, in_wu, etc.);
+        `12` (Yoi-goshi) legal ONLY on 150..157 + grounded 158 (strictly 0 on airborne 158, 159..166, in_wu, etc.).
+      - Final actionable guard-recovery (150..166 & ff&0x20) allows normal cards (`0`, skills, spells), keeping 12/13 guard-only.
+      - ALL 3 card kinds obey CARD_HAS_GROUND_ACT_V14 & CARD_HAS_AIR_ACT_V14 (Youmu skill 100 ground-only, 111 air-legal!).
+      - Projectile-skill cancel window covers 400..599 (even at hitstop==0).
       - Suwako 207 (air-only invul spell) strictly 0 on ground wakeup 197.
       - Exact parity across assemble_v14, LiveV14.features, and card-aware cancellable_window_mask_batch."""
     from soku_ai.live_v14 import LiveV14
@@ -1059,17 +1063,23 @@ def test_addendum_b_usable_now_guard_only_system_cards_and_guard_recovery():
     assert A14.GROUP_DIMS["card_slots"] == 76 and A14.GROUP_DIMS["obj"] == 69 and A14.GROUP_DIMS["rel"] == 78
     assert A14.CRITIC_GROUP_DIMS["card_slots"] == 76 and A14.CRITIC_GROUP_DIMS["obj"] == 69 and A14.CRITIC_GROUP_DIMS["rel"] == 78
 
-    hand = (12, 13, 0, 16, 100)  # Yoi-goshi, Feather Robe, Spirit Strike Orb, Frozen Frog, Skill 100
-    # 8 contexts: (act, ff, hs, y, expected_usable_5)
+    # Youmu (char=5): 12=Yoi-goshi, 13=Feather Robe, 0=Spirit Strike, 100=ground-only skill, 111=sole air-legal skill!
+    hand = (12, 13, 0, 100, 111)
+    # 13 contexts: (act, ff, hs, y, expected_usable_5)
     ctxs = [
-        (155, 0x00,   0,  0.0, [1.0, 1.0, 0.0, 0.0, 0.0]),  # 0: true blockstun -> ONLY guard_ok (12, 13)
-        (150, 0x20,   0,  0.0, [1.0, 1.0, 1.0, 1.0, 1.0]),  # 1: final guard recovery (#148) -> guard_ok | normal_ok
-        (197, 0x00,   0,  0.0, [0.0, 0.0, 1.0, 0.0, 0.0]),  # 2: ground wakeup -> 12/13 strictly 0 (even 13 invul!), 0=1
-        (0,   0x20,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 3: grounded neutral -> 12/13 strictly 0, sys/skill=1
-        (0,   0x20,   0, 80.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 4: airborne neutral -> sys air=0, skill air=1
-        (301, 0x00,   5,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 5: grounded hitstop cancel -> 12/13=0, sys/skill=1
-        (410, 0x41,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 6: grounded shot cancel -> 12/13=0, sys/skill=1
-        (8,   0x1004, 0,  0.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 7: jump startup -> air_ok only -> skill=1, sys=0
+        (155, 0x00,   0,  0.0, [1.0, 1.0, 0.0, 0.0, 0.0]),  # 0: right ground blockstun -> 12, 13
+        (158, 0x00,   0,  0.0, [1.0, 0.0, 0.0, 0.0, 0.0]),  # 1: grounded 158 -> ONLY 12 (13 strictly 0!)
+        (158, 0x00,   0, 60.0, [0.0, 0.0, 0.0, 0.0, 0.0]),  # 2: airborne 158 -> BOTH 12 & 13 strictly 0!
+        (160, 0x00,   0,  0.0, [0.0, 0.0, 0.0, 0.0, 0.0]),  # 3: wrong-block 160 -> BOTH 12 & 13 strictly 0!
+        (150, 0x20,   0,  0.0, [1.0, 1.0, 1.0, 1.0, 1.0]),  # 4: final right-block recovery (#148) -> guard | normal
+        (160, 0x20,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 5: final wrong-block recovery -> normal only (12/13=0)
+        (197, 0x00,   0,  0.0, [0.0, 0.0, 1.0, 0.0, 0.0]),  # 6: ground wakeup -> 12/13 strictly 0 (even 13 invul!), 0=1
+        (0,   0x20,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 7: grounded neutral -> 12/13=0, sys/skills=1
+        (0,   0x20,   0, 80.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 8: airborne neutral -> sys=0, ground-only skill 100=0, 111=1!
+        (301, 0x00,   5,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 9: grounded hitstop cancel -> 12/13=0, sys/skills=1
+        (410, 0x41,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 10: grounded shot cancel -> 12/13=0, sys/skills=1
+        (520, 0x41,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 11: projectile-skill 500..599 cancel (hs=0)!
+        (8,   0x1004, 0,  0.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 12: jump startup -> air_ok only -> ONLY 111=1!
     ]
     frames, exts = [], []
     for i, (act, ff, hs, y, _) in enumerate(ctxs):
@@ -1259,4 +1269,213 @@ def test_addendum_b_opp_rel_obj_geometry_own_setup_pb_summary_and_zero_ctde_leak
         assert np.all(xb["obj_b"][0, :exp_cnt, ocol["opp_near"]] > 0.0)
         for k in xb:
             np.testing.assert_allclose(xlc[k], xb[k], atol=0.0, err_msg=f"char={ch} live parity mismatch on {k}")
+
+
+def test_wave2_cosmetics_grabbed114_movement_dd_mv_sprinkle_and_sys_traps():
+    """Wave 2 (#159 + #161 Option B) comprehensive verification with 0.00e+00 batch==live parity:
+      - #1: Permanent cosmetics (15|996, 18|990, 19|990, 0|998) gated out of is_own_setup & rel[73..77].
+      - #8: System traps 1016 (Frozen Frog -> 890) & 1020 (Catfish -> 891) match batch==live obj_act_row.
+      - #9: Grabbed 100..114 (incl. 101 Remilia & 113 Utsuho/Meiling) across V14 + rewards; V9-V13 legacy untouched.
+      - #10: action_class_v14(11)==1, (218/219)==4, (113)==6; postbs_jump_or_airdash & no-ext fallback_can.
+      - #11: Diamond Dust (w_vis==15) sets is_hard_kd=1 on 97/98 untech<16384 (Aurora-fair!) & skips opp_profile gkd.
+      - #12: Mountain Vapor (w==11) sets affordable=1 on occupied slots, usable_now=1 on slot 0 in legal contexts (0 in hitstun & slots 1..4), keeping identity/cost/static==0.
+      - #13: Sprinkle (w_vis==9) boosts fighter/slot/trigger skills to Lv4 on legacy non-V14 blocks while at_lv4_cap/upgrade uses base +0x6C4."""
+    from soku_ai import model as M_LEG
+    from soku_ai import opp_pred as OP
+    from soku_ai import rewards as REW
+    from soku_ai.live_v14 import LiveV14
+    from soku_ai.opponent_profile_v14 import profile_match_v14
+
+    fcol = {n: i for i, n in enumerate(A14.FIGHTER_COLS_V14)}
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+    s_off = A14.CARD_STATIC_DIM
+    aff_col = s_off + A14.CARD_DYN_COLS.index("affordable")
+    usable_col = s_off + A14.CARD_DYN_COLS.index("usable_now")
+    up_col = s_off + A14.CARD_DYN_COLS.index("is_same_var_upgrade")
+    csl_col = s_off + A14.CARD_DYN_COLS.index("cur_slot_lv")
+    lv4_col = s_off + A14.CARD_DYN_COLS.index("at_lv4_cap")
+    mv_col = s_off + A14.CARD_DYN_COLS.index("mv_masked")
+    cost_col = s_off + A14.CARD_DYN_COLS.index("cost")
+
+    # #9 & #10: action_class_v14 vs preserved legacy action_class & model.is_grabbed (Option B)
+    assert OP.action_class_v14(11) == 1 and OP.action_class(11) == 11
+    assert OP.action_class_v14(218) == 4 and OP.action_class_v14(219) == 4 and OP.action_class(218) == 11
+    assert OP.action_class_v14(101) == 6 and OP.action_class_v14(113) == 6 and OP.action_class_v14(114) == 6
+    assert OP.action_class(113) == 11 and not M_LEG.is_grabbed(108)
+    assert REW.is_grabbed(101) and REW.is_grabbed(113) and REW.is_grabbed(114) and not REW.is_grabbed(115)
+    assert REW.is_hitstun_chaseable(113) and REW.is_in_hit_combo(113) and not REW.is_knockdown(101)
+
+    # #10: No-ext fallback_can excludes 201 & 205 (and 219), includes 218
+    cm_noext = cancellable_window_mask_batch([0, 200, 201, 205, 218, 219, 520])
+    assert cm_noext.tolist() == [True, True, False, False, True, False, True]
+
+    # #1: Permanent zero-attack cosmetics (Sanae 15|996, Utsuho 18|990, Suwako 19|990, Reimu 0|998) MUST NOT count as own setups!
+    ep = w.ExtFighter(frame=5, frame_flags=0x20, card_count=4, skills=bytes([2, 4, 0, 1] + [0xFF] * 12))
+    for ch, cos_act in ((15, 996), (18, 990), (19, 990), (0, 998)):
+        cos_objs = tuple(
+            w.ExtObject(id=800 + j, x=880.0, y=50.0, frame=100, image=10, frame_flags=0, attack_flags=0,
+                        action=cos_act, hp=0, hitstop=0, direction=1, n_attack=0, n_hurt=0, active=1,
+                        collision_type=0, collision_limit=0)
+            for j in range(4)
+        )
+        fc = w.Frame(seq=1, weather=21, match_state=2, players=(
+            w.Fighter(character=ch, face=1, x=400.0, y=0.0, action=0),
+            w.Fighter(character=0, face=-1, x=900.0, y=0.0, action=0),
+        ))
+        ec = w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep),
+                   objects=(cos_objs, ()), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+        bc = make_synthetic_v14_block([fc], [ec])
+        xb = A14.assemble_v14(bc, [0], [0], g_opp=[0], ready=[True])
+        lvc = LiveV14(); lvc.new_segment(); lvc.push(fc, ec)
+        xlc = lvc.features(0, lag=0, K=0, pending=())
+        assert xb["rel"][0, rcol["own_setup_count"]] == 0.0, f"{ch}|{cos_act} leaked into own_setup_count!"
+        assert np.all(xb["rel"][0, 73:78] == 0.0)
+        for k in xb:
+            np.testing.assert_allclose(xlc[k], xb[k], atol=0.0, err_msg=f"{ch}|{cos_act} parity mismatch on {k}")
+
+    # #8 + #9 + #11 + #12 + #13 combined multi-frame batch==live parity test:
+    #   f0: Diamond Dust (w=15), me act=97 untech=50 -> is_hard_kd=1.0; opp act=113 -> is_grabbed=1.0
+    #   f1: Aurora -> Diamond Dust (w=15, disp=19), me act=97 untech=50 -> Actor is_hard_kd=0.0 (Aurora-fair!), Critic is_hard_kd=1.0!
+    #   f2: Mountain Vapor (w=11), me act=0 ff=0x20, 3 cards -> affordable=1.0 on 0..2, usable_now=1.0 ONLY on slot 0, static[:62]==0!
+    #   f3: Mountain Vapor (w=11), me act=70 (hitstun) ff=0 -> affordable=1.0 on 0..2, usable_now=0.0 on ALL slots!
+    #   f4: Sprinkle (w=9), legacy non-V14 ext (no EXT_V14!) -> fighter skill_lv0=1.0, cur_slot_lv=1.0, base-lv2 at_lv4_cap=0.0 & upgrade=1.0, base-lv4 at_lv4_cap=1.0!
+    #       PLUS enemy Frozen Frog 1016 & own Catfish 1020 -> obj_act_index == 890 / 891 identically in batch & live!
+    frog_en = w.ExtObject(id=910, x=550.0, y=0.0, frame=10, image=31, frame_flags=0, attack_flags=0xD20010,
+                          action=1016, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0, active=1,
+                          collision_type=0, collision_limit=1)
+    visor_en = w.ExtObject(id=912, x=700.0, y=50.0, frame=12, image=369, frame_flags=0, attack_flags=0x43140E,
+                           action=863, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0, active=1,
+                           collision_type=0, collision_limit=0)
+    catfish_own = w.ExtObject(id=911, x=850.0, y=20.0, frame=10, image=32, frame_flags=0, attack_flags=0xC0040C,
+                              action=1020, hp=0, hitstop=0, direction=1, n_attack=0, n_hurt=0, active=1,
+                              collision_type=0, collision_limit=0)
+    ep_hs = w.ExtFighter(frame=5, frame_flags=0x00, card_count=3, skills=bytes([2, 4, 0, 1] + [0xFF] * 12))
+    ep_u18 = w.ExtFighter(frame=5, frame_flags=0x20, card_count=3, tail=bytes(160), tail_len=64)
+    frames = [
+        w.Frame(seq=1, weather=15, displayed_weather=15, weather_counter=500, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=97, untech=50, cards=(100, 101, 200, 65535, 65535)),
+            w.Fighter(character=18, face=-1, x=700.0, y=0.0, action=113, untech=0, cards=(100, 200, 65535, 65535, 65535)),
+        )),
+        w.Frame(seq=2, weather=15, displayed_weather=AURORA, weather_counter=500, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=97, untech=50, cards=(100, 101, 200, 65535, 65535)),
+            w.Fighter(character=18, face=-1, x=700.0, y=0.0, action=101, untech=0, cards=(100, 200, 65535, 65535, 65535)),
+        )),
+        w.Frame(seq=3, weather=MOUNTAIN_VAPOR, displayed_weather=MOUNTAIN_VAPOR, weather_counter=500, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0, cards=(205, 100, 101, 65535, 65535)),
+            w.Fighter(character=18, face=-1, x=700.0, y=0.0, action=0, cards=(205, 65535, 65535, 65535, 65535)),
+        )),
+        w.Frame(seq=4, weather=MOUNTAIN_VAPOR, displayed_weather=MOUNTAIN_VAPOR, weather_counter=499, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=70, cards=(205, 100, 101, 65535, 65535)),
+            w.Fighter(character=18, face=-1, x=700.0, y=0.0, action=0, cards=(205, 65535, 65535, 65535, 65535)),
+        )),
+        w.Frame(seq=5, weather=9, displayed_weather=9, weather_counter=500, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0, cards=(100, 101, 200, 65535, 65535)),
+            w.Fighter(character=18, face=-1, x=700.0, y=0.0, action=0, cards=(100, 200, 65535, 65535, 65535)),
+        )),
+    ]
+    exts = [
+        w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        w.Ext(seq=2, time=2, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        w.Ext(seq=3, time=3, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        w.Ext(seq=4, time=4, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep_hs, ep), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        w.Ext(seq=5, time=5, flags=w.EXT_OBJ_V2, players=(ep, ep_u18), objects=((catfish_own,), (frog_en, visor_en))),  # legacy non-V14!
+    ]
+    blk = make_synthetic_v14_block(frames, exts)
+    idx = list(range(len(frames)))
+    ba = A14.assemble_v14(blk, idx, [0] * len(frames), g_opp=idx, ready=[True] * len(frames))
+    bc = A14.assemble_critic_v14(blk, idx, [0] * len(frames))
+
+    lv = LiveV14(); lv.new_segment()
+    for i in idx:
+        lv.push(frames[i], exts[i])
+        la = lv.features(0, lag=0, K=0, pending=())
+        lc = lv.critic_features(0)
+        for k in ba:
+            np.testing.assert_allclose(la[k], ba[k][i : i + 1], atol=0.0, err_msg=f"frame {i} actor mismatch on {k}")
+        for k in bc:
+            np.testing.assert_allclose(lc[k], bc[k][i : i + 1], atol=0.0, err_msg=f"frame {i} critic mismatch on {k}")
+
+    # f0: Diamond Dust hard KD + opp 113 grabbed
+    assert ba["self"][0, fcol["is_soft_kd"]] == 1.0 and ba["self"][0, fcol["is_hard_kd"]] == 1.0
+    assert ba["opp"][0, fcol["is_grabbed"]] == 1.0 and ba["opp"][0, fcol["is_hard_kd"]] == 0.0
+    # f1: Aurora->DD: Actor MUST NOT leak DD into is_hard_kd, Critic sees true DD! Opp 101 grabbed!
+    assert ba["self"][1, fcol["is_hard_kd"]] == 0.0 and bc["self"][1, fcol["is_hard_kd"]] == 1.0
+    assert ba["opp"][1, fcol["is_grabbed"]] == 1.0
+    # f2: Mountain Vapor actionable -> affordable=1 on occupied 0..2, usable_now=1 ONLY on slot 0, identity/cost/static==0!
+    assert ba["card_idx"][2].tolist() == [0] * 10
+    assert np.all(ba["card_slots"][2, :, :s_off] == 0.0) and np.all(ba["card_slots"][2, :, cost_col] == 0.0)
+    assert ba["card_slots"][2, :5, mv_col].tolist() == [1.0, 1.0, 1.0, 0.0, 0.0]
+    assert ba["card_slots"][2, :5, aff_col].tolist() == [1.0, 1.0, 1.0, 0.0, 0.0]
+    assert ba["card_slots"][2, :5, usable_col].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0]
+    assert ba["card_slots"][2, 5:10, usable_col].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0]
+    # f3: Mountain Vapor in hitstun (act=70, ff=0) -> affordable=1, usable_now=0 on ALL own slots!
+    assert ba["card_slots"][3, :5, aff_col].tolist() == [1.0, 1.0, 1.0, 0.0, 0.0]
+    assert ba["card_slots"][3, :5, usable_col].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0]
+    # Card-aware cancellable_window_mask_batch MV parity
+    cm_mv = cancellable_window_mask_batch([0, 70], [0x20, 0x00], [0, 0], [True, True],
+                                          char=[5, 5], card_id=[205, 205], mv_active=[True, True])
+    assert cm_mv.tolist() == [True, False]
+    # f4: Sprinkle legacy non-V14 fallback + base +0x6C4 upgrade/cap + system traps 1016/1020 -> 890/891!
+    assert ba["self"][4, fcol["skill_lv0"]] == 1.0 and ba["self"][4, fcol["skill_lv1"]] == 1.0
+    assert ba["card_slots"][4, 0, csl_col] == 1.0 and ba["card_slots"][4, 0, up_col] == 1.0 and ba["card_slots"][4, 0, lv4_col] == 0.0
+    assert ba["card_slots"][4, 1, csl_col] == 1.0 and ba["card_slots"][4, 1, up_col] == 0.0 and ba["card_slots"][4, 1, lv4_col] == 1.0
+    assert 890 in ba["obj_e_act"][4][ba["obj_e_mask"][4]].tolist()
+    assert 891 in ba["obj_b_act"][4][ba["obj_b_mask"][4]].tolist()
+    assert ba["rel"][4, rcol["own_setup_count"]] > 0.0  # Catfish 1020 recognized as own setup!
+    # Utsuho (char=18) Nuclear Heat Visor (18|863 im=369) enters PE & sets tail4_v14 s0=s1=1.0 identically in batch & live!
+    assert ba["opp"][4, fcol["tail4_0"]] == 1.0 and ba["opp"][4, fcol["tail4_1"]] == 1.0
+
+    # #3: Wave 2 spell ground/air overrides: Aya (11,203) air-only, Marisa (1,203) both, Reimu (0,219) ground-only
+    for ch_s, cid_s, exp_gnd, exp_air in ((11, 203, 0.0, 1.0), (1, 203, 1.0, 1.0), (0, 219, 1.0, 0.0)):
+        fs = [
+            w.Frame(seq=1, weather=21, match_state=2, players=(
+                w.Fighter(character=ch_s, face=1, x=400.0, y=0.0, action=0, cards=(cid_s, 0, 0, 0, 0)),
+                w.Fighter(character=0, face=-1, x=700.0, y=0.0, action=0),
+            )),
+            w.Frame(seq=2, weather=21, match_state=2, players=(
+                w.Fighter(character=ch_s, face=1, x=400.0, y=80.0, action=0, cards=(cid_s, 0, 0, 0, 0)),
+                w.Fighter(character=0, face=-1, x=700.0, y=0.0, action=0),
+            )),
+        ]
+        ep5 = w.ExtFighter(frame=5, frame_flags=0x20, card_count=5)
+        es = [w.Ext(seq=i + 1, time=i + 1, flags=w.EXT_OBJ_V2, players=(ep5, ep5)) for i in range(2)]
+        b_s = make_synthetic_v14_block(fs, es)
+        xs = A14.assemble_v14(b_s, [0, 1], [0, 0], g_opp=[0, 1], ready=[True, True])
+        assert xs["card_slots"][0, 0, usable_col] == exp_gnd, f"({ch_s},{cid_s}) grounded mismatch"
+        assert xs["card_slots"][1, 0, usable_col] == exp_air, f"({ch_s},{cid_s}) airborne mismatch"
+        lv_s = LiveV14(); lv_s.new_segment()
+        for ii in range(2):
+            lv_s.push(fs[ii], es[ii])
+            ls = lv_s.features(0, lag=0, K=0, pending=())
+            assert ls["card_slots"][0, 0, usable_col] == xs["card_slots"][ii, 0, usable_col]
+
+    # #11: opponent_profile_v14 skips forced 199 under Diamond Dust (w_vis==15) & counts act=11/218/219 + 113 hitsrc!
+    pf = [
+        w.Frame(seq=1, weather=15, displayed_weather=15, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0),
+            w.Fighter(character=19, face=-1, x=700.0, y=0.0, action=98),
+        )),
+        w.Frame(seq=2, weather=15, displayed_weather=15, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0),
+            w.Fighter(character=19, face=-1, x=700.0, y=0.0, action=199),  # forced DD 199 -> MUST NOT count in gkd!
+        )),
+        w.Frame(seq=3, weather=21, displayed_weather=21, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0),
+            w.Fighter(character=19, face=-1, x=700.0, y=0.0, action=155),
+        )),
+        w.Frame(seq=4, weather=21, displayed_weather=21, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=0.0, action=113),   # grabbed 113 -> hitsrc_mid_or_throw (col 41)!
+            w.Fighter(character=19, face=-1, x=700.0, y=0.0, action=218), # Suwako 218 post-BS -> postbs_jump_or_airdash (col 35)!
+        )),
+    ]
+    pblk = make_synthetic_v14_block(pf, [w.Ext(seq=i + 1, time=i + 1) for i in range(4)])
+    p_bat = profile_match_v14(pblk, 0, 4)
+    p_liv = LiveOpponentProfileV14()
+    for i, f in enumerate(pf):
+        p_liv.push(f)
+        np.testing.assert_allclose(p_liv.vector(0), p_bat[i, 0], atol=1e-6)
+    assert p_bat[1, 0, 28] == 0.0  # gkd_conf == 0.0 (DD forced 199 skipped!)
+    assert p_bat[3, 0, 35] == pytest.approx(1.0)  # postbs_jump_or_airdash captured Suwako 218!
+    assert p_bat[3, 0, 41] == pytest.approx(1.0)  # hitsrc_mid_or_throw captured grabbed 113!
+
 

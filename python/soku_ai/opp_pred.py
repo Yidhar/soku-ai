@@ -42,6 +42,44 @@ def action_class(a: int) -> int:
     return 11
 
 
+def action_class_v14(a: int) -> int:
+    """V14 12-way opponent action class (preserves legacy `action_class` bit-for-bit for V9-V13).
+    Fixes: act==11 (Cirno/Reisen extra air-jump -> 1), Suwako 218/219 (dive/burrow -> 4),
+    and 100..114 (all 20 chars' grab-victim animations incl. 101 Remilia & 113 Utsuho/Meiling -> 6)."""
+    if a <= 5 or a == 10:
+        return 0
+    if (6 <= a <= 9) or a == 11:
+        return 1
+    if a == 200:
+        return 2
+    if a == 201:
+        return 3
+    if (202 <= a <= 215) or a in (218, 219):
+        return 4
+    if 150 <= a <= 166:
+        return 5
+    if 50 <= a <= 114:
+        return 6
+    if a in (180, 181, 197, 198, 199):
+        return 7
+    if 300 <= a < 400:
+        return 8
+    if 400 <= a < 500:
+        return 9
+    if 500 <= a < 600:
+        return 10
+    return 11
+
+
+ACTION_CLASS_V14_LUT = np.asarray([action_class_v14(a) for a in range(1024)], dtype=np.int64)
+
+
+def action_class_v14_batch(actions) -> np.ndarray:
+    """Vectorized int64 V14 12-way opponent action class lookup."""
+    a = np.asarray(actions, dtype=np.int64)
+    return ACTION_CLASS_V14_LUT[np.clip(a, 0, len(ACTION_CLASS_V14_LUT) - 1)]
+
+
 def opp_pred_tick(frame, side, episode=0):
     """What label construction keeps of one TRUE (undelayed) frame, for the player `side`:
     `(round key, fought, both players alive, opponent's action class)`. `episode` tells matches apart."""

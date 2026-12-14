@@ -19,7 +19,8 @@ Exports:
   card_index(char, card)   vectorized numpy int64 lookup (exact same row ids as tables_v13)
   act_row(char, action)    O(1) scalar int lookup (0..N_ACT-1)
   act_index(char, action)  vectorized numpy int64 lookup
-  obj_act_index(char, act) vectorized dense object-action lookup (1..889)
+  obj_act_index(char, act) vectorized dense object-action lookup (1..891; 890=1016 Frozen Frog, 891=1020 Catfish)
+  obj_act_row(char, act)   O(1) scalar int lookup matching obj_act_index (0..N_OBJ_ACT-1)
 """
 from __future__ import annotations
 
@@ -65,7 +66,9 @@ CARD_IS_COUNTER_V14 = CARD_META_V14[:, META_IS_COUNTER].astype(np.int64)
 
 N_ACT = len(ACT_KEYS) + 1
 N_CARD = len(CARD_KEYS) + 1
-N_OBJ_ACT = 890
+OBJ_ACT_FROZEN_FROG = 890   # System Card 16 Frozen Frog (action == 1016, any character)
+OBJ_ACT_CATFISH = 891       # System Card 20 Catfish (action == 1020, any character)
+N_OBJ_ACT = 892
 NO_CARD = 65535
 SYS_KEY = 0xFFFF
 
@@ -73,6 +76,15 @@ SYS_KEY = 0xFFFF
 _CARD_KEY_TO_ROW = {int(k): i + 1 for i, k in enumerate(CARD_KEYS.tolist())}
 _ACT_KEY_TO_ROW = {int(k): i + 1 for i, k in enumerate(ACT_KEYS.tolist())}
 _CARD_SEM_PY = [tuple(float(x) for x in row) for row in CARD_SEM_V14.tolist()]
+_OBJ_ACT_KEY_TO_ROW: dict[int, int] | None = None
+
+
+def _obj_act_dict() -> dict[int, int]:
+    global _OBJ_ACT_KEY_TO_ROW
+    if _OBJ_ACT_KEY_TO_ROW is None:
+        from .model_v12 import OBJ_ACT_IDS, OBJ_ACT_KEYS
+        _OBJ_ACT_KEY_TO_ROW = {int(k): int(v) for k, v in zip(OBJ_ACT_KEYS.tolist(), OBJ_ACT_IDS.tolist())}
+    return _OBJ_ACT_KEY_TO_ROW
 
 
 def _lookup(keys, key):
@@ -123,4 +135,19 @@ def card_sem_tuple(row: int) -> tuple[float, ...]:
 
 def obj_act_index(char, action):
     from .model_v12 import obj_action_ids
-    return obj_action_ids(char, action)
+    a = np.asarray(action, dtype=np.int64)
+    base = obj_action_ids(char, a)
+    return np.where(a == 1016, OBJ_ACT_FROZEN_FROG, np.where(a == 1020, OBJ_ACT_CATFISH, base))
+
+
+def obj_act_row(char: int, action: int) -> int:
+    """O(1) scalar int lookup matching `obj_act_index` (0..N_OBJ_ACT-1) for fast live_v14 hot path."""
+    a = int(action)
+    if a == 1016:
+        return OBJ_ACT_FROZEN_FROG
+    if a == 1020:
+        return OBJ_ACT_CATFISH
+    c = int(char)
+    if 0 <= c < 20:
+        return _obj_act_dict().get((c << 16) | (a & 0xFFFF), 0)
+    return 0

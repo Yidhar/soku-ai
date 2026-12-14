@@ -42,6 +42,10 @@ import math
 
 import numpy as np
 
+from .weather_table import AURORA, CLEAR
+
+DIAMOND_DUST = 15
+
 OPP_PROFILE_DIM = 48
 
 HL_FAST = 600.0   # 10s @ 60fps
@@ -98,8 +102,8 @@ _HIT_TAG_LUT = None  # [20, 2049] uint8: bit0=grazable, bit1=low_only, bit2=over
 def _get_class_lut():
     global _CLASS_LUT, _CLASS_LUT_NP
     if _CLASS_LUT is None:
-        from .opp_pred import action_class
-        _CLASS_LUT = tuple(action_class(a) for a in range(1024))
+        from .opp_pred import action_class_v14
+        _CLASS_LUT = tuple(action_class_v14(a) for a in range(1024))
         _CLASS_LUT_NP = np.asarray(_CLASS_LUT, dtype=np.int64)
     return _CLASS_LUT, _CLASS_LUT_NP
 
@@ -145,7 +149,7 @@ def _classify_hit_source(
     Purely causal from observable fighter state + static .pat action tags."""
     if me_act in (143, 145):
         return 5
-    if me_act in (100, 102, 107):
+    if 100 <= me_act <= 114:
         return 2
     if not opp_known:
         return 4
@@ -259,6 +263,7 @@ class _SideTracker:
         opp_known: bool,
         cls_lut,
         hit_lut,
+        w_vis: int = CLEAR,
     ):
         """Advance state by 1 frame. Strictly gated on match_state == 2."""
         if match_state != 2:
@@ -292,7 +297,12 @@ class _SideTracker:
                 asl[cls] += 1.0
 
             # 1. Ground KD wakeup/tech stats (5d, gamma=0.80/event): 197=fwd, 198=back, 199=neutral
-            if opp_act in (ACT_GKD_FWD, ACT_GKD_BACK, ACT_GKD_NEUTRAL) and opp_act != prev_oa:
+            # Skip Diamond Dust (w_vis==15) where ground tech is disabled and 199 is forced!
+            if (
+                w_vis != DIAMOND_DUST
+                and opp_act in (ACT_GKD_FWD, ACT_GKD_BACK, ACT_GKD_NEUTRAL)
+                and opp_act != prev_oa
+            ):
                 g = GAMMA_GKD
                 self.gkd_c0 = self.gkd_c0 * g + (1.0 if opp_act == ACT_GKD_FWD else 0.0)
                 self.gkd_c1 = self.gkd_c1 * g + (1.0 if opp_act == ACT_GKD_BACK else 0.0)
@@ -337,7 +347,7 @@ class _SideTracker:
                 self.opp_air_hs = True
             elif self.opp_air_hs and (
                 opp_act in (97, 98, 99)
-                or (opp_y <= 0.0 and not (50 <= opp_act <= 96) and opp_act not in (100, 102, 107))
+                or (opp_y <= 0.0 and not (50 <= opp_act <= 96) and not (100 <= opp_act <= 114))
             ):
                 g = GAMMA_AIRTECH
                 self.at_c0 *= g
@@ -349,8 +359,8 @@ class _SideTracker:
 
             # 3. Post-blockstring response within 15f after exiting 150..166 (6d, gamma=0.80/event)
             if 150 <= prev_oa <= 166 and not (150 <= opp_act <= 166):
-                # Ignore exits into hitstun/KD or guard crush
-                if not (50 <= opp_act <= 107) and opp_act not in (143, 145):
+                # Ignore exits into hitstun/KD/grab or guard crush
+                if not (50 <= opp_act <= 114) and opp_act not in (143, 145):
                     g = GAMMA_POSTBS
                     self.bs_c0 *= g
                     self.bs_c1 *= g
@@ -369,7 +379,7 @@ class _SideTracker:
                 elif 400 <= opp_act < 600:
                     self.bs_c1 += 1.0
                     self.bs_resolved = True
-                elif (6 <= opp_act <= 9) or (202 <= opp_act <= 215):
+                elif (6 <= opp_act <= 9) or (opp_act == 11) or (202 <= opp_act <= 215) or (opp_act in (218, 219)):
                     self.bs_c2 += 1.0
                     self.bs_resolved = True
                 elif opp_act == 201:
@@ -378,7 +388,7 @@ class _SideTracker:
                 elif (220 <= opp_act <= 226) or (600 <= opp_act < 700):
                     self.bs_c4 += 1.0
                     self.bs_resolved = True
-                elif (150 <= opp_act <= 166) or (50 <= opp_act <= 107) or opp_act in (143, 145):
+                elif (150 <= opp_act <= 166) or (50 <= opp_act <= 114) or opp_act in (143, 145):
                     # Stayed blocking / re-entered blockstun without active escape -> implicit keep_blocking
                     self.bs_resolved = True
                 self.bs_timer -= 1
@@ -393,7 +403,7 @@ class _SideTracker:
         hit_ev = False
         if me_act in (143, 145) and prev_ma not in (143, 145):
             hit_ev = True
-        elif (50 <= me_act <= 107) and not (50 <= prev_ma <= 107):
+        elif (50 <= me_act <= 114) and not (50 <= prev_ma <= 114):
             hit_ev = True
         if hit_ev:
             hcls = _classify_hit_source(
@@ -491,6 +501,9 @@ class LiveOpponentProfileV14:
         self._prev_snapshot = (self._sides[0].clone_state(), self._sides[1].clone_state())
         ms = int(frame.match_state)
         rkey = (int(frame.current_round), int(frame.p1_wins), int(frame.p2_wins))
+        w = int(frame.weather)
+        disp = int(frame.displayed_weather)
+        w_vis = AURORA if (0 <= w < CLEAR and disp == AURORA) else w
         p0, p1 = frame.players[0], frame.players[1]
         self._sides[0].step(
             ms, rkey,
@@ -498,6 +511,7 @@ class LiveOpponentProfileV14:
             int(p1.action), int(p1.character), float(p1.x), float(p1.y),
             int(p1.face) != 0,
             self._cls_lut, self._hit_lut,
+            w_vis=w_vis,
         )
         self._sides[1].step(
             ms, rkey,
@@ -505,6 +519,7 @@ class LiveOpponentProfileV14:
             int(p0.action), int(p0.character), float(p0.x), float(p0.y),
             int(p0.face) != 0,
             self._cls_lut, self._hit_lut,
+            w_vis=w_vis,
         )
         return (self._sides[0].to_tuple(), self._sides[1].to_tuple())
 
@@ -616,6 +631,8 @@ def profile_sequence_v14(
     y,
     char,
     face,
+    weather=None,
+    displayed_weather=None,
 ) -> np.ndarray:
     """Compute causal float32 [F, 2, 48] opponent profile over a match sequence of length F.
 
@@ -662,6 +679,16 @@ def profile_sequence_v14(
     cr_list = cr.tolist()
     w1_list = w1.tolist()
     w2_list = w2.tolist()
+    if weather is not None:
+        wx_a = np.asarray(weather, dtype=np.int64)
+        if displayed_weather is not None:
+            dw_a = np.asarray(displayed_weather, dtype=np.int64)
+            wvis_a = np.where((wx_a >= 0) & (wx_a < CLEAR) & (dw_a == AURORA), AURORA, wx_a)
+        else:
+            wvis_a = wx_a
+        wvis_list = wvis_a.tolist()
+    else:
+        wvis_list = None
 
     for side in (0, 1):
         opp = 1 - side
@@ -730,8 +757,13 @@ def profile_sequence_v14(
             ok = ok_l[t]
 
             if ok:
-                # Ground KD wakeup/tech
-                if oa in (ACT_GKD_FWD, ACT_GKD_BACK, ACT_GKD_NEUTRAL) and oa != prev_oa:
+                # Ground KD wakeup/tech (skip Diamond Dust w_vis==15 where 199 is forced!)
+                w_v = wvis_list[t] if wvis_list is not None else CLEAR
+                if (
+                    w_v != DIAMOND_DUST
+                    and oa in (ACT_GKD_FWD, ACT_GKD_BACK, ACT_GKD_NEUTRAL)
+                    and oa != prev_oa
+                ):
                     g = GAMMA_GKD
                     gkd_c0 = gkd_c0 * g + (1.0 if oa == ACT_GKD_FWD else 0.0)
                     gkd_c1 = gkd_c1 * g + (1.0 if oa == ACT_GKD_BACK else 0.0)
@@ -780,7 +812,7 @@ def profile_sequence_v14(
                     opp_air_hs = True
                 elif opp_air_hs and (
                     oa in (97, 98, 99)
-                    or (oy_l[t] <= 0.0 and not (50 <= oa <= 96) and oa not in (100, 102, 107))
+                    or (oy_l[t] <= 0.0 and not (50 <= oa <= 96) and not (100 <= oa <= 114))
                 ):
                     g = GAMMA_AIRTECH
                     at_c0 *= g
@@ -793,7 +825,7 @@ def profile_sequence_v14(
 
                 # Post-blockstring
                 if 150 <= prev_oa <= 166 and not (150 <= oa <= 166):
-                    if not (50 <= oa <= 107) and oa not in (143, 145):
+                    if not (50 <= oa <= 114) and oa not in (143, 145):
                         g = GAMMA_POSTBS
                         bs_c0 *= g
                         bs_c1 *= g
@@ -815,7 +847,7 @@ def profile_sequence_v14(
                         bs_c1 += 1.0
                         bs_resolved = True
                         dirty = True
-                    elif (6 <= oa <= 9) or (202 <= oa <= 215):
+                    elif (6 <= oa <= 9) or (oa == 11) or (202 <= oa <= 215) or (oa in (218, 219)):
                         bs_c2 += 1.0
                         bs_resolved = True
                         dirty = True
@@ -827,7 +859,7 @@ def profile_sequence_v14(
                         bs_c4 += 1.0
                         bs_resolved = True
                         dirty = True
-                    elif (150 <= oa <= 166) or (50 <= oa <= 107) or oa in (143, 145):
+                    elif (150 <= oa <= 166) or (50 <= oa <= 114) or oa in (143, 145):
                         bs_resolved = True
                     bs_timer -= 1
                 elif bs_timer > 0:
@@ -839,7 +871,7 @@ def profile_sequence_v14(
 
             # Self hit-source attribution
             hit_ev = (ma in (143, 145) and prev_ma not in (143, 145)) or (
-                (50 <= ma <= 107) and not (50 <= prev_ma <= 107)
+                (50 <= ma <= 114) and not (50 <= prev_ma <= 114)
             )
             if hit_ev:
                 hcls = _classify_hit_source(
@@ -904,4 +936,6 @@ def profile_match_v14(block, f0: int, f1: int) -> np.ndarray:
         c.p_f32[f0:f1, :, 1],             # y
         c.p_i8[f0:f1, :, 1],              # character
         c.p_i8[f0:f1, :, 0],              # face
+        weather=meta[:, 0],               # weather
+        displayed_weather=meta[:, 1],     # displayed_weather (for Aurora-fair Diamond Dust gating)
     )

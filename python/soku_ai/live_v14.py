@@ -58,7 +58,6 @@ _PEND_K_COL = tuple(int(A.pend_k_col(k)) for k in range(A.K_MAX + 1))
 _PEND_SLOT_COL = tuple(int(A.pend_slot_col(j)) for j in range(A.K_MAX))
 
 # Precomputed O(1) Python lookup tables for single-pass object hot path
-_OBJ_ACT_MAP = None
 _ACT_MAP = None
 _ACT_GLOBAL_P = 0.0
 _KN_OBJ_MAPS = {}
@@ -80,14 +79,16 @@ _CARD_REV_PY = T.CARD_IS_REVERSAL_V14.tolist()
 _WU_SET = frozenset((97, 98, 99, 197, 198, 199))
 _SOFT_KD_SET = frozenset((97, 98))
 _HARD_KD_SET = frozenset((88, 89))
-_GRABBED_SET = frozenset((100, 102, 107))
+_GRABBED_SET = frozenset(range(100, 115))
+_SPRINKLE = A.SPRINKLE
+_DIAMOND_DUST = A.DIAMOND_DUST
 
 
 def _ensure_obj_tables(kn):
-    global _OBJ_ACT_MAP, _ACT_MAP, _ACT_GLOBAL_P, _TR_V14_CACHE
-    if _OBJ_ACT_MAP is None:
-        from .model_v12 import OBJ_ACT_IDS, OBJ_ACT_KEYS, activation_table
-        _OBJ_ACT_MAP = dict(zip(OBJ_ACT_KEYS.tolist(), OBJ_ACT_IDS.tolist()))
+    global _ACT_MAP, _ACT_GLOBAL_P, _TR_V14_CACHE
+    if _ACT_MAP is None:
+        from .model_v12 import activation_table
+        T._obj_act_dict()
         tab = activation_table()
         _ACT_GLOBAL_P = float(min(max(tab.global_p_hit, 0.0), 1.0))
         _ACT_MAP = {
@@ -112,9 +113,10 @@ def _ensure_obj_tables(kn):
         ginfo = kn._g_info.tolist()
         gcode = kn._g_code.tolist()
         melee_set = getattr(kn, "_obj_melee_ever_set", None)
-        kn_fast = (dict(zip(gkeys, (tuple(row) for row in ginfo))), gcode, melee_set)
+        pat_has_atk = (kn.action_matrix[:, 4] > 0.5).tolist()
+        kn_fast = (dict(zip(gkeys, (tuple(row) for row in ginfo))), gcode, melee_set, pat_has_atk)
         _KN_OBJ_MAPS[kn_id] = kn_fast
-    return _OBJ_ACT_MAP, _ACT_MAP, _ACT_GLOBAL_P, kn_fast, _TR_V14_CACHE
+    return _ACT_MAP, _ACT_GLOBAL_P, kn_fast, _TR_V14_CACHE
 
 
 def _clip(v: float, lo: float, hi: float) -> float:
@@ -156,21 +158,22 @@ def slot_levels_one(sk, char: int) -> list[int]:
     return out
 
 
-def _effective_skills_one(sk, v14_p):
-    """Merge +0x6C4 `skills` with +0x6A4 `skill_levels_raw` (captures Sprinkle/Flower-Cloud Lv4!), keeping 0xFF."""
-    if v14_p is None:
-        return sk
-    raw = getattr(v14_p, "skill_levels_raw", None)
-    if raw is None:
+def _effective_skills_one(sk, v14_p, is_sprinkle: bool = False):
+    """Merge +0x6C4 `skills` with +0x6A4 `skill_levels_raw` and Sprinkle (`w_vis==9`) Lv4 fallback, keeping 0xFF."""
+    raw = getattr(v14_p, "skill_levels_raw", None) if v14_p is not None else None
+    if raw is None and not is_sprinkle:
         return sk
     out = [0xFF] * 16
     for i in range(16):
         v = sk[i]
         if v != 0xFF:
-            b = 4 if v > 4 else v
-            rv = raw[i]
-            r = (4 if rv > 4 else rv) if (0 <= rv < 0x80) else 0
-            out[i] = b if b >= r else r
+            if is_sprinkle:
+                out[i] = 4
+            else:
+                b = 4 if v > 4 else v
+                rv = raw[i]
+                r = (4 if rv > 4 else rv) if (0 <= rv < 0x80) else 0
+                out[i] = b if b >= r else r
     return out
 
 
@@ -240,7 +243,10 @@ class _PublicCardTracker:
 
 # ---- Pure-Python fighter, card, vert, and single-pass object builders -----------------------------------------
 
-def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p, objs=()) -> list[float]:
+def fighter_row_v14(
+    p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p, objs=(),
+    *, is_dd: bool = False, is_sprinkle: bool = False,
+) -> list[float]:
     """Exact pure-Python twin of `assemble_v14._fighter_v14` (116 floats, ZERO CTDE fields)."""
     sp_u = _u16(sp_raw)
     sp = 0.0 if sp_u > 1000 else float(sp_u)
@@ -271,8 +277,8 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
 
     is_soft_kd_b = act in _SOFT_KD_SET
     is_soft_kd = 1.0 if is_soft_kd_b else 0.0
-    is_hard_kd = 1.0 if ((act in _HARD_KD_SET) or (is_soft_kd_b and untech >= 16384.0)) else 0.0
-    is_grabbed = 1.0 if act in _GRABBED_SET else 0.0
+    is_hard_kd = 1.0 if ((act in _HARD_KD_SET) or (is_soft_kd_b and (untech >= 16384.0 or is_dd))) else 0.0
+    is_grabbed = 1.0 if (100 <= act <= 114) else 0.0
 
     if not ok or e is None:
         # 22 ext + 8 corr + 16 lv + 16 av + 5 slots + 12 af + 3 hurt = 82 zeros
@@ -310,7 +316,7 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
     corr = int(e.correction)
     out.extend(float((corr >> i) & 1) for i in range(8))
 
-    sk = _effective_skills_one(e.skills, v14_p)
+    sk = _effective_skills_one(e.skills, v14_p, is_sprinkle=is_sprinkle)
     ch = int(p.character)
     ns = 5 if ch == 4 else 4
     lim3 = 3 * ns
@@ -388,6 +394,7 @@ def _hand_slots_one(
     mv_active: bool,
     known: bool,
     v14_p=None,
+    is_sprinkle: bool = False,
 ):
     """Build (5 rows of length CARD_SLOT_DIM=76, 5 card_idx ints) for one fighter in pure Python."""
     if not known:
@@ -395,23 +402,26 @@ def _hand_slots_one(
 
     raw_valid = [int(c) < T.NO_CARD for c in cards]
     n_cards = sum(raw_valid)
-    sk = _effective_skills_one(e.skills, v14_p) if (ext_ok and e is not None) else None
-    slvs = slot_levels_one(sk, char) if sk is not None else (0, 0, 0, 0, 0)
+    sk_base = e.skills if (ext_ok and e is not None) else None
+    sk_eff = _effective_skills_one(sk_base, v14_p, is_sprinkle=is_sprinkle) if sk_base is not None else None
+    slvs = slot_levels_one(sk_eff, char) if sk_eff is not None else (0, 0, 0, 0, 0)
     ns = 5 if char == 4 else 4
     ch_clip = 0 if char < 0 else (19 if char > 19 else char)
     motion_ch = _MOTION_OH_PY[ch_clip]
 
     in_block = 150 <= act <= 166
+    in_right_gnd_block = 150 <= act <= 157
     in_wu = act in _WU_SET
-    in_shot_cancel = 400 <= act <= 499
+    in_shot_cancel = 400 <= act <= 599
     in_jump_start = 6 <= act <= 8
     if ext_ok and e is not None:
         can_act = (int(e.frame_flags) & 0x20) != 0
         in_hs_atk = (300 <= act <= 599) and (int(e.hitstop) > 0)
     else:
-        can_act = (act < 50) or (200 <= act <= 215)
+        can_act = (act < 50) or (200 <= act <= 215 and act != 201 and act != 205) or (act == 218)
         in_hs_atk = False
     airborne = y > 0.0
+    mv_ctx_ok = can_act or in_hs_atk or in_shot_cancel or in_jump_start or in_block or in_wu
     is_cloudy = (w_vis == CLOUDY)
     card_costs_ext = e.card_cost if (ext_ok and e is not None) else None
     gnd_py = _CARD_GND_PY
@@ -423,10 +433,14 @@ def _hand_slots_one(
             rows.append(_ZERO_CARD_SLOT)
             continue
         if mv_active:
-            # Mountain Vapor: preserve slot_valid=1.0 & set mv_masked=1.0; ZERO card_idx, cost, all static/dyn identity!
+            # Mountain Vapor (M6): preserve slot_valid=1.0, affordable=1.0, mv_masked=1.0; usable_now=1.0 on slot 0 in legal contexts;
+            # ZERO card_idx, cost, all 62 static cols, and all skill-alignment cols!
             row = [0.0] * A.CARD_SLOT_DIM
             row[A.CARD_STATIC_DIM] = 1.0          # slot_valid
+            row[A.CARD_STATIC_DIM + 2] = 1.0      # affordable
             row[A.CARD_STATIC_DIM + 12] = 1.0     # mv_masked
+            if k == 0 and mv_ctx_ok:
+                row[A.CARD_STATIC_DIM + 13] = 1.0 # usable_now (front slot blind cast)
             rows.append(row)
             continue
 
@@ -455,11 +469,11 @@ def _hand_slots_one(
         var_rep = 0.0
         cur_slv = 0.0
         lv4_cap = 0.0
-        if is_skill and sk is not None:
+        if is_skill and sk_base is not None:
             sid = var_i * ns + slot_i
             if sid < 0: sid = 0
             elif sid > 15: sid = 15
-            sk_val = sk[sid]
+            sk_val = sk_base[sid]
             cur_slv = slvs[slot_i if slot_i < 5 else 4] / 4.0
             if sk_val != 0xFF:
                 if sk_val < 4:
@@ -473,14 +487,15 @@ def _hand_slots_one(
 
         guard_ok = bool(_CARD_GUARD_PY[ci])
         invul_or_rev = bool(_CARD_INVUL_PY[ci]) or bool(_CARD_REV_PY[ci])
-        air_ok = (kind_i == 1) or bool(_CARD_AIR_PY[ci])
-        ground_ok = (kind_i == 1) or bool(gnd_py[ci])
+        air_ok = bool(_CARD_AIR_PY[ci])
+        ground_ok = bool(gnd_py[ci])
         guard_only = guard_ok and (not ground_ok) and (not air_ok)
 
         usable = 0.0
         if aff:
             if in_block:
-                if guard_ok or (can_act and (air_ok if airborne else ground_ok)):
+                guard_ctx_ok = guard_ok and (in_right_gnd_block or (act == 158 and (not airborne) and cid == 12))
+                if guard_ctx_ok or (can_act and (air_ok if airborne else ground_ok)):
                     usable = 1.0
             elif in_wu:
                 if invul_or_rev and (not guard_only) and ground_ok:
@@ -584,9 +599,15 @@ def _object_section_one(
     kn,
     *,
     radar_only: bool = False,
+    me_is_sprinkle: bool = False,
+    op_is_sprinkle: bool = False,
 ):
     """Ultra-fast single-pass pure-Python object encoder matching `assemble_v14.object_section_v14` bit-for-bit."""
-    obj_act_map, act_map, act_gp, (kn_gmap, kn_codes, kn_melee_set), (tr, tr_rkeys) = _ensure_obj_tables(kn)
+    act_map, act_gp, (kn_gmap, kn_codes, kn_melee_set, kn_pat_has_atk), (tr, tr_rkeys) = _ensure_obj_tables(kn)
+    obj_act_get = T._obj_act_dict().get
+    frog_id = T.OBJ_ACT_FROZEN_FROG
+    catfish_id = T.OBJ_ACT_CATFISH
+    n_actions = N_ACTIONS
     opp = 1 - side
     py_body = me_y + _BODY_DY
     opp_y_body = opp_y + _BODY_DY
@@ -626,7 +647,6 @@ def _object_section_one(
     isfinite = math.isfinite
     kn_gmap_get = kn_gmap.get
     act_map_get = act_map.get
-    obj_act_get = obj_act_map.get
     ct_idx_get = _CT_INDEX.get
     body_dy = _BODY_DY
     eta_none = _ETA_NONE
@@ -989,11 +1009,21 @@ def _object_section_one(
             idx = len(toks)
             toks_append(tok)
             edge_dist = g_edge if boxed else hypot(ox - me_x, oy - me_y)
-            oact_id = obj_act_get((ochar << 16) | (oact & 0xFFFF), 0)
+            if oact == 1016:
+                oact_id = frog_id
+            elif oact == 1020:
+                oact_id = catfish_id
+            elif 0 <= ochar < 20:
+                oact_id = obj_act_get((ochar << 16) | (oact & 0xFFFF), 0)
+            else:
+                oact_id = 0
+            ch_pat = 0 if ochar < 0 else (19 if ochar > 19 else ochar)
+            pat_atk = kn_pat_has_atk[ch_pat * n_actions + oact] if (0 <= oact < n_actions) else False
+            kn3_setup = 1.0 if (kn3 > 0.5 and pat_atk) else 0.0
             meta_append((
                 idx, is_own, active_i, na, nh, ohp, off, oaf,
                 ochar, oact, oimg, ofr, coll, lim,
-                live, kn2, kn3, a_dorm, edge_dist, oact_id,
+                live, kn2, kn3_setup, a_dorm, edge_dist, oact_id,
                 odist, odist_sort,
             ))
 
@@ -1029,7 +1059,10 @@ def _object_section_one(
     if trig_cands:
         F = np.zeros((2, FC_DIM), dtype=np.int64)
         Fxy = np.zeros((2, 2), dtype=np.float64)
-        for fr, ex, sd, vis in ((f_now, e_now, side, True), (f_old, e_old, opp, opp_known)):
+        for fr, ex, sd, vis, is_spr in (
+            (f_now, e_now, side, True, me_is_sprinkle),
+            (f_old, e_old, opp, opp_known, op_is_sprinkle),
+        ):
             p = fr.players[sd]
             F[sd, FC_VIS] = 1 if (vis and p.face != 0) else 0
             F[sd, FC_ACT] = p.action
@@ -1037,9 +1070,10 @@ def _object_section_one(
             F[sd, FC_ACT + 2] = p.pose
             if ex is not None:
                 pe = ex.players[sd]
+                v14_sd = ex.v14[sd] if ex.v14 is not None else None
                 F[sd, FC_FRAME] = pe.frame
                 F[sd, FC_TS] = min(max(pe.time_stop, 0), TS_MAX)
-                F[sd, FC_LV0:] = slot_levels_one(pe.skills, p.character)
+                F[sd, FC_LV0:] = slot_levels_one(_effective_skills_one(pe.skills, v14_sd, is_sprinkle=is_spr), p.character)
             Fxy[sd, 0] = p.x
             Fxy[sd, 1] = p.y
         raw_sub = np.array([c[2] for c in trig_cands], dtype=np.int64)
@@ -1349,6 +1383,23 @@ class LiveV14:
         face = -1.0 if me_p.face < 0 else 1.0
         ofc = -1.0 if op_p.face < 0 else 1.0
 
+        # Weather (computed BEFORE fighters & triggers so Diamond Dust w==15 & Sprinkle w==9 feed both identically!)
+        if weather_override is None:
+            weather, disp, counter = int(f.weather), int(f.displayed_weather), float(f.weather_counter)
+            fo_weather, fo_disp = int(fo.weather), int(fo.displayed_weather)
+        else:
+            weather, disp, counter = int(weather_override[0]), int(weather_override[1]), float(weather_override[2])
+            fo_weather, fo_disp = weather, disp
+        active = 0 <= weather < CLEAR
+        w_vis = AURORA if (aurora_mask and active and disp == AURORA) else weather
+        fo_active = 0 <= fo_weather < CLEAR
+        op_w_vis = AURORA if (aurora_mask and fo_active and fo_disp == AURORA) else fo_weather
+        wx_tup = weather_features_v14_one(weather, disp, counter, aurora_mask=aurora_mask)
+        me_is_dd = (w_vis == _DIAMOND_DUST)
+        op_is_dd = (op_w_vis == _DIAMOND_DUST)
+        me_is_sprinkle = (w_vis == _SPRINKLE)
+        op_is_sprinkle = (op_w_vis == _SPRINKLE)
+
         v14_me = (e_now.v14[side] if (ext_me and e_now.v14 is not None) else None)
         v14_op = (e_old.v14[opp] if (ext_op and e_old.v14 is not None) else None)
         me_objs = e_now.objects[side] if ext_me else ()
@@ -1357,12 +1408,14 @@ class LiveV14:
         me_row = fighter_row_v14(
             me_p, me_p.hp, me_p.spirit, 1.0,
             e_now.players[side] if ext_me else None, ext_me, v14_me, me_objs,
+            is_dd=me_is_dd, is_sprinkle=me_is_sprinkle,
         )
         if opp_known:
             # P1-7: strict causal opponent HUD (hp/spirit/hits from delayed op_p, matching assemble_v14!)
             op_row = fighter_row_v14(
                 op_p, op_p.hp, op_p.spirit, ofc * face,
                 e_old.players[opp] if ext_op else None, ext_op, v14_op, op_objs,
+                is_dd=op_is_dd, is_sprinkle=op_is_sprinkle,
             )
         else:
             op_row = _ZERO_FIGHTER_V14
@@ -1404,17 +1457,6 @@ class LiveV14:
         opp_prof_arr = np.zeros((1, OPP_PROFILE_DIM), dtype=np.float32)
         if opp_known:
             opp_prof_arr[0] = old[2][side]
-
-        # Weather (V14 split effects + per-weather max counter + aurora_mask)
-        if weather_override is None:
-            weather, disp, counter = int(f.weather), int(f.displayed_weather), float(f.weather_counter)
-            fo_weather = int(fo.weather)
-        else:
-            weather, disp, counter = int(weather_override[0]), int(weather_override[1]), float(weather_override[2])
-            fo_weather = weather
-        active = 0 <= weather < CLEAR
-        w_vis = AURORA if (aurora_mask and active and disp == AURORA) else weather
-        wx_tup = weather_features_v14_one(weather, disp, counter, aurora_mask=aurora_mask)
 
         # Relative geometry + self guard-crush danger + HUD round stakes
         mx, my, mvx, mvy = float(me_p.x), float(me_p.y), float(me_p.vx), float(me_p.vy)
@@ -1509,6 +1551,8 @@ class LiveV14:
             side, mx, my, mvx, mvy, face, ox, oy,
             f, fo, e_now, e_old, opp_known, self._kn,
             radar_only=stems_only,
+            me_is_sprinkle=me_is_sprinkle,
+            op_is_sprinkle=op_is_sprinkle,
         )
 
         # Pure-Python vertical aim
@@ -1525,11 +1569,11 @@ class LiveV14:
 
         me_slots, ci_me = _hand_slots_one(
             me_p.cards, me_char, e_now.players[side] if ext_me else None, ext_me,
-            me_act, my, w_vis, mv_on_me, True, v14_p=v14_me,
+            me_act, my, w_vis, mv_on_me, True, v14_p=v14_me, is_sprinkle=me_is_sprinkle,
         )
         op_slots, ci_op = _hand_slots_one(
             op_p.cards, op_char, e_old.players[opp] if ext_op else None, ext_op,
-            op_act, oy, w_vis, mv_on_op, opp_known, v14_p=v14_op,
+            op_act, oy, w_vis, mv_on_op, opp_known, v14_p=v14_op, is_sprinkle=op_is_sprinkle,
         )
         card_slots_arr = np.array([me_slots + op_slots], dtype=np.float32)
         card_idx_arr = np.array([ci_me + ci_op], dtype=np.int64)

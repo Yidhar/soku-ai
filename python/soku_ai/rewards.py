@@ -7,17 +7,17 @@ from .cards import hand_card_features
 
 # Exact mutually-exclusive SokuLib Action.hpp visual combat-state predicates
 # (locked interface matching model.py v8; defined locally to avoid circular imports with env.py).
-# Actions 100, 102, 107 are command-grab cinematics (not knockdowns).
+# Actions 100..114 are command-grab victim cinematics (not knockdowns; includes 101 Remilia & 113 Utsuho/Meiling).
 def is_grabbed(a: int) -> bool:
-    return a in (100, 102, 107)
+    return 100 <= a <= 114
 
 
 def is_hitstun_chaseable(a: int) -> bool:
-    return (50 <= a < 97) or (a in (100, 102, 107))
+    return (50 <= a < 97) or (100 <= a <= 114)
 
 
 def is_knockdown(a: int) -> bool:
-    return (97 <= a <= 105) and (a not in (100, 102))
+    return 97 <= a <= 99
 
 
 def is_teching(a: int) -> bool:
@@ -25,7 +25,7 @@ def is_teching(a: int) -> bool:
 
 
 def is_in_hit_combo(a: int) -> bool:
-    return (50 <= a <= 99) or (a in (100, 102, 107))
+    return 50 <= a <= 114
 
 
 def is_crushed(a: int) -> bool:

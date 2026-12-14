@@ -157,29 +157,75 @@ BUFF_INSTALL_SPELLS = frozenset((
     (2, 201),   # Sakuya: 時符「プライベートスクウェア」 Private Square (300f time-slow buff)
     (2, 204),   # Sakuya: 「咲夜の世界」 Sakuya's World (300f full time-stop buff)
     (2, 209),   # Sakuya: 時符「咲夜特製ストップウォッチ」 Special Stopwatch (time-stop utility)
+    (2, 211),   # Sakuya: 時符「イマジナリバーチカルタイム」 Imaginary Vertical Time (60f time-stop buff)
     (2, 212),   # Sakuya: 時計「ルナダイアル」 Luna Dial (time-stop utility)
     (4, 205),   # Patchouli: 火水木金土符「賢者の石」 Philosopher's Stone (1200f elemental install)
-    (4, 206),   # Patchouli: 水符「ジェリーフィッシュプリンセス」 Jellyfish Princess (600f/3000HP shield)
+    (4, 206),   # Patchouli: 水符「ジェリーフィッシュプリンセス」 Jellyfish Princess (600f/360f barrier shield)
     (4, 207),   # Patchouli: 月木符「サテライトヒマワリ」 Satellite Sunflower (600f orbiting install)
     (4, 210),   # Patchouli: 日木符「フォトシンセシス」 Photosynthesis (spirit recharge self-buff)
     (5, 202),   # Youmu: 魂符「幽明の苦輪」 (600f clone install)
     (5, 205),   # Youmu: 魂魄「幽明求聞持聡明の法」 (600f upgraded clone install)
     (6, 208),   # Remilia: 「ミレニアムの吸血鬼」 Millennium Vampire (600f speed/aura install)
     (7, 219),   # Yuyuko: 「反魂蝶」 Resurrection Butterfly (stacking 0..4 install/revive buff)
+    (9, 204),   # Suika: 酔夢「施餓鬼縛りの術」 Segaki Binding (600f spirit-drain curse install)
     (9, 205),   # Suika: 鬼神「ミッシングパープルパワー」 Missing Purple Power (480f giant-form install)
     (10, 205),  # Reisen: 「幻朧月睨(ルナティックレッドアイズ)」 Lunatic Red Eyes (stealth/illusion install)
     (10, 209),  # Reisen: 生薬「国士無双の薬」 Elixir of Peerless Strength (stacking permanent powerup)
     (10, 211),  # Reisen: 長視「赤月下(インフレアドムーン)」 Infrared Moon (420f invisibility/blur install)
+    (11, 202),  # Aya: 逆風「人間禁制の道」 Road Untrodden by Humans (300f wind barrier install)
+    (11, 207),  # Aya: 風符「天狗報即日限」 Tengu Newspaper (360/450f 2.0x speed-buff install)
     (13, 207),  # Iku: 羽衣「羽衣は空の如く」 (invul speed/mobility buff)
     (13, 208),  # Iku: 羽衣「羽衣は時の如く」 (600f [esi+0x89e]=0x258 guard-cancel install buff)
     (14, 206),  # Tenshi: 気符「無念無想の境地」 State of Enlightenment (900f superarmor+defense buff)
     (14, 209),  # Tenshi: 天気「緋想天促」 Weather Acceleration (weather-activation utility)
+    (16, 210),  # Cirno: 凍符「フリーズアトモスフェア」 Freeze Atmosphere (180f freeze-aura install)
     (17, 211),  # Meiling: 気符「猛虎内勁」 Fierce Tiger Inner Power (chi attack-power self-buff)
     (18, 211),  # Utsuho: 制御「セルフトカマク」 Self Tokamak (spirit/card-gauge recharge self-buff)
     (18, 213),  # Utsuho: 遮光「核熱バイザー」 Nuclear Heat Visor (protective barrier shield)
     (18, 214),  # Utsuho: 「アビスノヴァ」 Abyss Nova (countdown nuclear aura install)
     (19, 212),  # Suwako: 蛙休「オールウェイズ冬眠できます」 Always Can Hibernate (invul HP-heal buff)
 ))
+assert len(BUFF_INSTALL_SPELLS) == 32
+
+# Authoritative th123.exe (1.10a) air-legal skill card IDs per character (113 air-legal / 130 strictly ground-only).
+# Verified against all 20 air skill-card jump tables in th123.exe AND 24.13M frames (2,249/2,249 air casts inside, 0 outside).
+# Ground casts are legal for all 243/243 skill cards (either immediate skill or 690 bare declare in useSystemCard 0x48a700).
+AIR_LEGAL_SKILL_CARDS: dict[int, frozenset[int]] = {
+    0:  frozenset((100, 101, 102, 104, 105, 106, 108, 111)),                 # Reimu (8/12)
+    1:  frozenset((100, 102, 103, 104, 106, 107, 108, 110, 111)),            # Marisa (9/12)
+    2:  frozenset((100, 102, 103, 106, 107, 110)),                           # Sakuya (6/12)
+    3:  frozenset((101, 102, 104, 106, 107, 108)),                           # Alice (6/12)
+    4:  frozenset((100, 105, 106, 107, 108, 111)),                           # Patchouli (6/15)
+    5:  frozenset((111,)),                                                   # Youmu (1/12)
+    6:  frozenset((103, 105, 107)),                                          # Remilia (3/12)
+    7:  frozenset((100, 101, 102, 104, 108)),                                # Yuyuko (5/12)
+    8:  frozenset((100, 102, 103, 105, 106, 108, 110, 111)),                 # Yukari (8/12)
+    9:  frozenset((101, 102, 104, 106, 108)),                                # Suika (5/12)
+    10: frozenset((104, 105, 107, 109, 111)),                                # Reisen (5/12)
+    11: frozenset((100, 101, 102, 103, 104, 105, 106, 107, 109, 110, 111)),  # Aya (11/12)
+    12: frozenset((102, 104)),                                               # Komachi (2/12)
+    13: frozenset((103, 105, 107, 111)),                                     # Iku (4/12)
+    14: frozenset((100, 101, 102, 105, 106, 111)),                           # Tenshi (6/12)
+    15: frozenset((102, 103, 105, 106, 108, 110)),                           # Sanae (6/12)
+    16: frozenset((100, 103, 105, 106, 108, 109, 111)),                      # Cirno (7/12)
+    17: frozenset((108, 111)),                                               # Meiling (2/12)
+    18: frozenset((101, 102, 103, 104, 107, 110, 111)),                      # Utsuho (7/12)
+    19: frozenset((100, 102, 105, 106, 109, 110)),                           # Suwako (6/12)
+}
+assert sum(len(s) for s in AIR_LEGAL_SKILL_CARDS.values()) == 113
+
+# Authoritative th123.exe (1.10a) spell ground/air overrides where .pat action presence (400+cid / 450+cid)
+# differs from the actual character card-dispatch tables: (has_ground_act, has_air_act).
+SPELL_GROUND_AIR_OVERRIDES: dict[tuple[int, int], tuple[bool, bool]] = {
+    (11, 203): (False, True),   # Aya Macroburst: 0x680060[3] rejects ground; 0x67eb0e air pushes 603
+    (1, 203):  (True, True),    # Marisa Dragon Meteor: 0x4d3cea air pushes 603
+    (1, 205):  (True, True),    # Marisa Stardust Reverie: 0x4d3d02 air pushes 605
+    (1, 207):  (True, True),    # Marisa Blazing Star: 0x4d3d1a air pushes 607
+    (1, 211):  (True, True),    # Marisa Luminesce Strike: 0x4d3d4a air pushes 611
+    (6, 206):  (True, True),    # Remilia Bad Lady Scramble: 0x59d2c8 air pushes 606
+    (0, 219):  (True, False),   # Reimu Fantasy Heaven: .pat 669 unreachable in air handler
+    (19, 208): (True, False),   # Suwako Mishaguji: 0x785119 requires standing ground pose 0
+}
 
 # Verified true hit-triggered counter/parry spells in Touhou 12.3 (th123.exe 1.10a + game_knowledge_v2.npz):
 #   - (5, 208) Youmu 空観剣「六根清浄斬」: SOLE spell among all 218 with parry frameFlags bits 15/16/17
@@ -207,13 +253,14 @@ def _extract_spell_pat(kn, ch: int, cid: int) -> dict:
     po = kn[f"c{ch}_pose"]
     g_idx = np.nonzero(ak == (400 + cid))[0]
     a_idx = np.nonzero(ak == (450 + cid))[0]
-    has_ground = len(g_idx) > 0
-    has_air = len(a_idx) > 0
-    if not (has_ground or has_air):
+    has_ground_pat = len(g_idx) > 0
+    has_air_pat = len(a_idx) > 0
+    if not (has_ground_pat or has_air_pat):
         raise ValueError(f"Spell ({ch}, {cid}) not found in game_knowledge_v2.npz (neither {400+cid} nor {450+cid})")
 
-    act = (400 + cid) if has_ground else (450 + cid)
-    desc_row = ad[g_idx[0] if has_ground else a_idx[0]]
+    act = (400 + cid) if has_ground_pat else (450 + cid)
+    desc_row = ad[g_idx[0] if has_ground_pat else a_idx[0]]
+    has_ground, has_air = SPELL_GROUND_AIR_OVERRIDES.get((ch, cid), (has_ground_pat, has_air_pat))
     d = lambda name: float(desc_row[_DESC_COL[name]])
 
     pm = (pk >> 32) == act
@@ -314,9 +361,10 @@ def _extract_spell_pat(kn, ch: int, cid: int) -> dict:
         "is_melee_spell": is_melee,
         "is_counter_spell": is_counter,
         # Diagnostic metadata for tables_v14_cards.json
-        "_pat_ground_act": (400 + cid) if has_ground else None,
-        "_pat_air_act": (450 + cid) if has_air else None,
+        "_pat_ground_act": (400 + cid) if has_ground_pat else None,
+        "_pat_air_act": (450 + cid) if has_air_pat else None,
         "_pat_has_ground_act": bool(has_ground),
+        "_pat_has_air_act": bool(has_air),
         "_pat_total_frames": total_f,
         "_pat_n_seqs": n_seqs,
         "_pat_pre_flash_frames": pre_flash_f,
@@ -391,9 +439,10 @@ def build(
             variant = int(r["variant"])
             sem[row_idx, col[f"slot{slot}"]] = 1.0
             sem[row_idx, col[f"variant{variant}"]] = 1.0
-            # Skill cards (100..199) are usable both grounded and airborne (verified th123.exe air card handler).
+            # Verified via th123.exe 20 air skill-card jump tables + 24.13M frames:
+            # All 243 skill cards are ground-legal (via skill or 690 declare); ONLY 113/243 are air-legal (130 ground-only).
             has_ground_act = 1
-            has_air_act = 1
+            has_air_act = int(cid in AIR_LEGAL_SKILL_CARDS[ch])
         elif ctype == 2:
             spell_count += 1
             sp = _extract_spell_pat(kn, ch, cid)

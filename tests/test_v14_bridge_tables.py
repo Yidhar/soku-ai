@@ -373,7 +373,7 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
     assert t14.CARD_SEM_V14[t14.card_row(0, 13), col["sys_usable_in_guard"]] == 1.0
     assert t14.CARD_SEM_V14[t14.card_row(0, 13), col["sys_invincible"]] == 1.0
 
-    # Addendum A: verified ground/air/guard legality for ALL 21 system cards (th123.exe:0x48a700) & 243 skills
+    # Addendum A + Wave 2 (#2): verified ground/air/guard legality for ALL 21 system cards & 243 skills (th123.exe)
     for cid in range(21):
         r = t14.card_row(0, cid)
         if cid in (12, 13):
@@ -385,7 +385,15 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
             assert t14.CARD_HAS_AIR_ACT_V14[r] == 0
             assert t14.CARD_USABLE_IN_GUARD_V14[r] == 0
     assert np.all(t14.CARD_HAS_GROUND_ACT_V14[skill_rows] == 1)
-    assert np.all(t14.CARD_HAS_AIR_ACT_V14[skill_rows] == 1)
+    assert int(t14.CARD_HAS_AIR_ACT_V14[skill_rows].sum()) == 113
+    # Spot-check key air-legal vs strictly ground-only skills from th123.exe
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(5, 111)] == 1    # Youmu sole air-legal skill
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(5, 100)] == 0    # Youmu 11/12 ground-only
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(12, 102)] == 1   # Komachi air-legal
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(12, 100)] == 0   # Komachi ground-only
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(11, 108)] == 0   # Aya sole ground-only skill
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(11, 100)] == 1   # Aya air-legal
+    assert t14.CARD_HAS_AIR_ACT_V14[t14.card_row(4, 114)] == 0    # Patchouli 5th-slot skill ground-only
 
     # All 218/218 spells auto-populated and non-zero from game_knowledge_v2.npz!
     spell_pat_start = col["spell_has_air_act"]
@@ -393,7 +401,8 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
     assert spell_pat_end - spell_pat_start == 15
     assert np.all(t14.CARD_SEM_V14[spell_rows, spell_pat_start:spell_pat_end].any(axis=1))
     assert np.all(t14.CARD_SEM_V14[spell_rows, col["spell_recovery"]] > 0.0)
-    assert int(t14.CARD_SEM_V14[spell_rows, col["spell_has_air_act"]].sum()) == 57
+    assert int(t14.CARD_SEM_V14[spell_rows, col["spell_has_air_act"]].sum()) == 61
+    assert int(t14.CARD_HAS_AIR_ACT_V14[spell_rows].sum()) == 61
     # Every spell gets exactly one mutually-exclusive primary type among melee / projectile / buff
     cat3 = t14.CARD_SEM_V14[spell_rows][:, [col["is_melee_spell"], col["is_projectile_spell"], col["is_buff_spell"]]]
     assert np.all(cat3.sum(axis=1) == 1.0)
@@ -434,16 +443,17 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
         assert t14.CARD_SEM_V14[r, col["is_reversal_spell"]] == 0.0, f"({ch},{cid}) falsely marked reversal"
         assert t14.CARD_IS_REVERSAL_V14[r] == 0
 
-    # P0-7: Buff / install / time-stop / utility spells MUST be is_buff_spell == 1 and is_projectile_spell == 0!
+    # P0-7 + Wave 2 (#6): Buff / install / time-stop / utility spells MUST be is_buff_spell == 1 and is_projectile_spell == 0!
     for ch, cid in (
-        (0, 219), (1, 215), (2, 201), (2, 204), (2, 209), (2, 212),
-        (4, 205), (5, 202), (5, 205), (6, 208), (7, 219), (9, 205),
-        (10, 209), (10, 211), (13, 207), (14, 206), (18, 211), (18, 214),
+        (0, 219), (1, 215), (2, 201), (2, 204), (2, 209), (2, 211), (2, 212),
+        (4, 205), (5, 202), (5, 205), (6, 208), (7, 219), (9, 204), (9, 205),
+        (10, 209), (10, 211), (11, 202), (11, 207), (13, 207), (13, 208),
+        (14, 206), (16, 210), (18, 211), (18, 214),
     ):
         r = t14.card_row(ch, cid)
         assert t14.CARD_SEM_V14[r, col["is_buff_spell"]] == 1.0, f"({ch},{cid}) must be is_buff_spell=1"
         assert t14.CARD_SEM_V14[r, col["is_projectile_spell"]] == 0.0, f"({ch},{cid}) must NOT be projectile"
-    assert int(t14.CARD_SEM_V14[spell_rows, col["is_buff_spell"]].sum()) >= 20
+    assert int(t14.CARD_SEM_V14[spell_rows, col["is_buff_spell"]].sum()) == 32
 
     # P0-7: Unified pre-flash spell_startup scale across has_attack==1 (Mirai 10f, Rokkon 5f) & has_attack==0 (Marisa 200 8f, Royal Flare 33f)
     mirai = t14.card_row(5, 203)   # Youmu Mirai Eigouzan melee spell
@@ -454,16 +464,34 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
     assert t14.CARD_SEM_V14[t14.card_row(1, 200), col["spell_startup"]] == pytest.approx(8.0 / 60.0)
     assert t14.CARD_SEM_V14[t14.card_row(4, 203), col["spell_startup"]] == pytest.approx(33.0 / 60.0)
 
-    # P0-7 + Addendum A: Air-only spell Suwako 207 has CARD_HAS_GROUND_ACT_V14 == 0, CARD_HAS_AIR_ACT_V14 == 1;
-    # 19 neutral sys cards ground-only (1,0), 2 guard-only sys cards 12/13 (0,0), 243 skills (1,1).
-    suwako_207 = t14.card_row(19, 207)
-    assert t14.CARD_HAS_GROUND_ACT_V14[suwako_207] == 0
-    assert t14.CARD_HAS_AIR_ACT_V14[suwako_207] == 1
-    assert int(t14.CARD_HAS_GROUND_ACT_V14[spell_rows].sum()) == 217
+    # P0-7 + Addendum A + Wave 2 (#2/#3): Air-only spells Suwako 207 & Aya 203 have (g=0,a=1);
+    # 8 verified th123.exe spell ground/air overrides; 19 neutral sys (1,0), 2 guard-only sys 12/13 (0,0), 243 skills (243g/113a).
+    for (ch, cid), (eg, ea) in (
+        ((19, 207), (0, 1)),
+        ((11, 203), (0, 1)),
+        ((1, 203), (1, 1)), ((1, 205), (1, 1)), ((1, 207), (1, 1)), ((1, 211), (1, 1)),
+        ((6, 206), (1, 1)),
+        ((0, 219), (1, 0)), ((19, 208), (1, 0)),
+    ):
+        r = t14.card_row(ch, cid)
+        assert t14.CARD_HAS_GROUND_ACT_V14[r] == eg, f"({ch},{cid}) ground mismatch"
+        assert t14.CARD_HAS_AIR_ACT_V14[r] == ea, f"({ch},{cid}) air mismatch"
+        assert t14.CARD_SEM_V14[r, col["spell_has_air_act"]] == float(ea)
+    assert int(t14.CARD_HAS_GROUND_ACT_V14[spell_rows].sum()) == 216
     assert int(t14.CARD_HAS_GROUND_ACT_V14[sys_rows].sum()) == 19
     assert int(t14.CARD_HAS_AIR_ACT_V14[sys_rows].sum()) == 0
     assert np.all(t14.CARD_HAS_GROUND_ACT_V14[skill_rows] == 1)
-    assert np.all(t14.CARD_HAS_AIR_ACT_V14[skill_rows] == 1)
+    assert int(t14.CARD_HAS_AIR_ACT_V14[skill_rows].sum()) == 113
+
+    # Wave 2 (#8): V14 N_OBJ_ACT == 892 mapping 1016->890 & 1020->891 while V13 tables_v13 stays 890!
+    assert t13.N_OBJ_ACT == 890 and t14.N_OBJ_ACT == 892
+    assert t14.OBJ_ACT_FROZEN_FROG == 890 and t14.OBJ_ACT_CATFISH == 891
+    for ch in (0, 5, 16, 19):
+        assert t14.obj_act_row(ch, 1016) == 890 and int(t14.obj_act_index(ch, 1016)) == 890
+        assert t14.obj_act_row(ch, 1020) == 891 and int(t14.obj_act_index(ch, 1020)) == 891
+        assert t14.obj_act_row(ch, 1110) == 0 and int(t14.obj_act_index(ch, 1110)) == 0
+    for ch, oact in ((0, 800), (3, 849), (5, 899), (14, 817), (19, 816), (-1, 800), (20, 800)):
+        assert t14.obj_act_row(ch, oact) == int(t14.obj_act_index(ch, oact))
 
     # Scalar card_row / act_row == vectorized card_index / act_index
     for ch in (0, 4, 5, 18, 19):
@@ -644,9 +672,10 @@ def test_game_knowledge_v14_fflags_and_wakeup_helpers():
 # ---------------------------------------------------------------------------------------------------
 
 def test_tail4_v2_and_v14_remilia_yuyuko_parity():
-    assert len(tail4.FIELDS) == 14 and len(tail4.FIELDS_V14) == 16
-    assert 6 not in tail4.FIELDS and 7 not in tail4.FIELDS
-    assert 6 in tail4.FIELDS_V14 and 7 in tail4.FIELDS_V14
+    assert len(tail4.FIELDS) == 14 and len(tail4.FIELDS_V14) == 19
+    assert {6, 7, 16, 17, 18}.isdisjoint(tail4.FIELDS)
+    assert {6, 7, 16, 17, 18}.issubset(tail4.FIELDS_V14)
+    assert 12 not in tail4.FIELDS_V14
 
     # Remilia (char=6): 0x890 milleniumVampireTime (cap 600), tail_len=4
     rem_buf = bytearray(160)
@@ -665,30 +694,98 @@ def test_tail4_v2_and_v14_remilia_yuyuko_parity():
     assert tail4.live(7, yuyu_ep) == [0.0, 0.0, 0.0, 0.0]                 # v2 ignores char 7
     assert tail4.live_v14(7, yuyu_ep) == pytest.approx([1.0, 0.0, 0.0, 0.75])
 
-    # Exact parity between live_v14 and decode_v14 across all 16 chars
+    # Wave 2 (#7): Spot checks for all 11 binary-verified tail4_v14 additions + v2 backward compat!
+    # Utsuho (18): s1 = visor_live(18|863 im 368..376), s2 = +0x8A4/255 (i32), s0 = any(s1:)
+    u_buf = bytearray(160)
+    struct.pack_into("<i", u_buf, 0x8A0 - tail4.BASE, 600)                # Story Boss +0x8A0 MUST be ignored!
+    struct.pack_into("<i", u_buf, 0x8A4 - tail4.BASE, 51)                 # Abyss Nova 51/255 = 0.2
+    u_ep = w.ExtFighter(tail_len=24, tail=bytes(u_buf))
+    assert tail4.live(18, u_ep) == [0.0, 0.0, 0.0, 0.0]                   # v2 untouched
+    assert tail4.live_v14(18, u_ep, objects=()) == pytest.approx([1.0, 0.0, 0.2, 0.0])
+    v_obj = (w.ExtObject(active=1, action=863, image=372, n_attack=3),)
+    assert tail4.live_v14(18, w.ExtFighter(tail_len=24, tail=bytes(160)), objects=v_obj) == pytest.approx([1.0, 1.0, 0.0, 0.0])
+    # Alice (3): +0x890/3 (h), +0x8BC/1 (B), +0x892/4 (h)
+    a_buf = bytearray(160)
+    struct.pack_into("<h", a_buf, 0x890 - tail4.BASE, 3)
+    struct.pack_into("<B", a_buf, 0x8BC - tail4.BASE, 1)
+    struct.pack_into("<h", a_buf, 0x892 - tail4.BASE, 2)
+    a_ep = w.ExtFighter(tail_len=52, tail=bytes(a_buf))
+    assert tail4.live(3, a_ep) == pytest.approx([1.0, 0.0, 0.0, 0.5])     # v2 untouched
+    assert tail4.live_v14(3, a_ep) == pytest.approx([1.0, 1.0, 1.0, 0.5])
+    # Youmu (5): s0 = +0x8D1 (B, half-phantom busy), s3 gated on s1 > 0 (not s0!)
+    ym_buf = bytearray(160)
+    struct.pack_into("<B", ym_buf, 0x8D1 - tail4.BASE, 1)
+    struct.pack_into("<B", ym_buf, 0x8D8 - tail4.BASE, 1)                 # clone variant=1 while s1==0 -> s3 MUST be 0!
+    ym_ep = w.ExtFighter(tail_len=92, tail=bytes(ym_buf))
+    assert tail4.live(5, ym_ep) == [0.0, 0.0, 0.0, 0.0]                   # v2 untouched
+    assert tail4.live_v14(5, ym_ep) == pytest.approx([1.0, 0.0, 0.0, 0.0])
+    # Suwako (19): v2 bit-unpacks +0x894 into s2/s3; v14 packs +0x898/4, +0x8A0/540, +0x8A4/120, +0x894/3
+    sw_buf = bytearray(160)
+    struct.pack_into("<i", sw_buf, 0x898 - tail4.BASE, 2)
+    struct.pack_into("<i", sw_buf, 0x8A0 - tail4.BASE, 270)
+    struct.pack_into("<i", sw_buf, 0x8A4 - tail4.BASE, 60)
+    struct.pack_into("<i", sw_buf, 0x894 - tail4.BASE, 3)
+    sw_ep = w.ExtFighter(tail_len=24, tail=bytes(sw_buf))
+    assert tail4.live(19, sw_ep) == pytest.approx([1.0, 0.5, 1.0, 1.0])   # v2 untouched
+    assert tail4.live_v14(19, sw_ep) == pytest.approx([0.5, 0.5, 0.5, 1.0])
+    # Cirno (16), Meiling (17), Aya (11 +0x892, uninit +0x897 ignored), Iku (13 +0x89E), Suika (9 +0x890), Sakuya (2 +0x894), Patchy (4 +0x8A2)
+    c16_buf = bytearray(160); struct.pack_into("<i", c16_buf, 0, 90)
+    assert tail4.live_v14(16, w.ExtFighter(tail_len=4, tail=bytes(c16_buf))) == pytest.approx([1.0, 0.5, 0.0, 0.0])
+    m17_buf = bytearray(160); struct.pack_into("<i", m17_buf, 0, 360)
+    assert tail4.live_v14(17, w.ExtFighter(tail_len=4, tail=bytes(m17_buf))) == pytest.approx([1.0, 0.5, 0.0, 0.0])
+    ay_buf = bytearray(160); struct.pack_into("<h", ay_buf, 0x892 - tail4.BASE, 225); ay_buf[0x897 - tail4.BASE] = 0xFF
+    assert tail4.live_v14(11, w.ExtFighter(tail_len=8, tail=bytes(ay_buf))) == pytest.approx([1.0, 0.0, 0.5, 0.0])
+    ik_buf = bytearray(160); struct.pack_into("<h", ik_buf, 0x89E - tail4.BASE, 300)
+    assert tail4.live_v14(13, w.ExtFighter(tail_len=24, tail=bytes(ik_buf))) == pytest.approx([1.0, 0.0, 0.5, 0.0])
+    su_buf = bytearray(160); struct.pack_into("<h", su_buf, 0x890 - tail4.BASE, 300)
+    assert tail4.live_v14(9, w.ExtFighter(tail_len=8, tail=bytes(su_buf))) == pytest.approx([1.0, 0.0, 0.5, 0.0])
+    sk_buf = bytearray(160); struct.pack_into("<h", sk_buf, 0x894 - tail4.BASE, 150)
+    assert tail4.live_v14(2, w.ExtFighter(tail_len=16, tail=bytes(sk_buf))) == pytest.approx([1.0, 0.0, 0.0, 0.5])
+    pa_buf = bytearray(160); struct.pack_into("<h", pa_buf, 0x8A2 - tail4.BASE, 180)
+    assert tail4.live_v14(4, w.ExtFighter(tail_len=24, tail=bytes(pa_buf))) == pytest.approx([1.0, 0.0, 0.0, 0.5])
+
+    # Exact parity between live_v14 and decode_v14 across ALL 19 chars (including Reimu mine & Utsuho visor!)
     rng = np.random.default_rng(7)
-    chars, raws, lens, oks, mines = [], [], [], [], []
+    chars, raws, lens, oks, mines, visors = [], [], [], [], [], []
     ref = []
     for ch in sorted(tail4.FIELDS_V14):
         buf = bytearray(rng.integers(0, 256, 160, dtype=np.uint8).tobytes())
         tlen = 160
-        if ch == 6:
+        if ch in (6, 16, 17):
             tlen = 4
-            struct.pack_into("<h", buf, 0, 450)
+            if ch == 6:
+                struct.pack_into("<h", buf, 0, 450)
+            else:
+                struct.pack_into("<i", buf, 0, 120)
         elif ch == 7:
             tlen = 28
             struct.pack_into("<h", buf, 0x10, 2)
         elif ch == 10:
             struct.pack_into("<f", buf, 0x8A0 - tail4.BASE, 2.0)         # float union fallback
+        elif ch == 18:
+            tlen = 24
+            struct.pack_into("<i", buf, 0x8A4 - tail4.BASE, 100)
+        elif ch == 19:
+            tlen = 24
+            struct.pack_into("<i", buf, 0x898 - tail4.BASE, 3)
+            struct.pack_into("<i", buf, 0x8A0 - tail4.BASE, 270)
+            struct.pack_into("<i", buf, 0x8A4 - tail4.BASE, 60)
+            struct.pack_into("<i", buf, 0x894 - tail4.BASE, 2)
         ep = w.ExtFighter(tail_len=tlen, tail=bytes(buf))
-        objs = (w.ExtObject(active=1, action=817, image=196, n_attack=0),) if ch == 0 else ()
+        if ch == 0:
+            objs = (w.ExtObject(active=1, action=817, image=196, n_attack=0),)
+        elif ch == 18:
+            objs = (w.ExtObject(active=1, action=863, image=369, n_attack=0),)
+        else:
+            objs = ()
         ref.append(tail4.live_v14(ch, ep, objects=objs))
         chars.append(ch)
         raws.append(np.frombuffer(buf, dtype=np.uint8))
         lens.append(tlen)
         oks.append(True)
         mines.append(ch == 0)
-    dec = tail4.decode_v14(np.array(chars), np.stack(raws), np.array(lens), np.array(oks), np.array(mines))
+        visors.append(ch == 18)
+    dec = tail4.decode_v14(np.array(chars), np.stack(raws), np.array(lens), np.array(oks), np.array(mines), np.array(visors))
     assert np.allclose(dec, np.asarray(ref, dtype=np.float32), atol=1e-7)
 
 
@@ -701,7 +798,9 @@ def test_persistent_pe_carrier9_and_v14_all_numpy_torch_scalar_parity():
     assert len(pe.VERIFIED) == 22
     assert len(pe.COLLISION_ONLY) == 7
     assert len(pe.STARTUP_CARRIERS_V14) == 6
-    assert len(pe.V14_PAIRS) == 36
+    assert len(pe.WAVE2_CARRIERS_V14) == 16
+    assert len(pe.SYS_CARRIERS_V14) == 2
+    assert len(pe.V14_PAIRS) == 52
 
     # Construct synthetic object rows covering: base 9, 13 verified additions, 7 COLLISION_ONLY, Reisen 10|847,
     # P0-5/P2-4 expanded Alice 3|849 + 5 new verified startup carriers, and negative controls.
@@ -755,6 +854,40 @@ def test_persistent_pe_carrier9_and_v14_all_numpy_torch_scalar_parity():
         (False, 1, 0, 0, 10, 10, 815, 214, False, 6, 1,         0,        0, False, False),  # Reisen 10|815 fr>5 excluded
         (False, 1, 0, 0, 0, 18, 803, 187, False, 20, 0x1000000, 0x43000F, 0, False, True),   # Utsuho 18|803 sunball orb
         (False, 1, 0, 0, 0, 18, 803, 188, False, 10, 0,         0,        0, False, False),  # Utsuho 18|803 sparkles excluded!
+        # Wave 2 (#8): 16 verified char pairs + 2 sys traps (*|1016, *|1020) + widened 9|815 & 3|858 (v14_all ONLY!)
+        (False, 1, 0, 0, 1, 16, 1016,  31, False, 10, 0,        0xD20010, 0, False, True),   # *|1016 Frozen Frog unblockable trap
+        (False, 1, 0, 0, 0,  0, 1016,  32, False, 10, 0,        0xD20004, 0, False, True),   # *|1016 Frozen Frog dormant (any char)
+        (False, 1, 0, 0, 0,  5, 1020,  32, False, 10, 0,        0xC0040C, 0, False, True),   # *|1020 Catfish falling
+        (False, 1, 0, 0, 0,  5, 1020,  57, False, 10, 0,        0,        0, False, False),  # *|1020 dust VFX excluded
+        (False, 1, 0, 0, 0, 19,  816, 176, False,  5, 1,        0x400C0E, 0, False, True),   # Suwako 19|816 code-box ct=0
+        (False, 1, 0, 1,-2, 19,  816, 175, False, 10, 1,        0x400C0E, 0, False, True),   # Suwako 19|816 code-box ct!=0 persists!
+        (False, 1, 0, 2,-1, 19,  816, 172, False,  2, 1,        0x400C0E, 0, False, True),   # Suwako 19|816 code-box ct=2 persists!
+        (False, 1, 0, 0, 1,  8,  801, 167, False, 10, 0,        0,        0, False, True),   # Yukari 8|801 90°-turn C-shot
+        (False, 1, 0, 0, 0, 14,  817, 217, False, 10, 0,        0xC20C04, 0, False, True),   # Tenshi 14|817 keystone
+        (False, 1, 0, 0, 0, 14,  817, 213, False, 10, 0,        0,        0, False, True),   # Tenshi 14|817 keystone alt
+        (False, 1, 0, 0, 0, 14,  815, 216, False, 10, 0,        0,        0, False, True),   # Tenshi 14|815 keystone
+        (False, 1, 0, 0, 0, 14,  811, 216, False, 10, 0,        0,        0, False, True),   # Tenshi 14|811 pillar marker
+        (False, 1, 0, 0, 0,  4,  857, 753, False, 20, 0,        0,        0, False, True),   # Patchouli 4|857 Satellite Sunflower
+        (False, 1, 0, 0, 0, 18,  863, 369, False, 20, 0,        0x43140E, 0, False, True),   # Utsuho 18|863 Visor dormant ring
+        (False, 1, 0, 0, 0, 18,  863, 377, False, 20, 0,        0x43140E, 0, False, False),  # Utsuho 18|863 fadeout excluded
+        (False, 1, 0, 0, 1,  2,  850, 196, False, 30, 0,        0,        0, False, True),   # Sakuya 2|850 stopped knife
+        (False, 1, 0, 0, 0,  2,  860, 203, False, 30, 0,        0,        0, False, True),   # Sakuya 2|860 clock
+        (False, 1, 0, 0, 0,  2,  860, 196, False, 30, 0x1C00000,0x41100E, 0, False, True),   # Sakuya 2|860 knife
+        (False, 1, 0, 0, 1,  6,  816, 241, False, 10, 0x800000, 0x41040E, 0, False, True),   # Remilia 6|816 bat/ride
+        (False, 1, 0, 0, 0,  6,  816, 241, False, 10, 0x800000, 0x430C0E, 0, False, True),   # Remilia 6|816 bat/ride alt
+        (False, 1, 0, 0, 0,  5,  800, 382, False, 15, 0,        0,        0, False, True),   # Youmu 5|800 spawner
+        (False, 1, 0, 0, 0,  5,  801, 382, False, 15, 0,        0,        0, False, True),   # Youmu 5|801 spawner
+        (False, 1, 0, 0, 1,  5,  801, 204, False,  5, 0,        0,        0, False, True),   # Youmu 5|801 startup
+        (False, 1, 0, 0, 1, 17,  802, 320, False,  5, 0x1C00000,0x43000F, 0, False, True),   # Meiling 17|802 2B chi shot
+        (False, 1, 0, 0, 1, 16,  808, 168, False,  5, 0x1000040,0x41040F, 0, False, True),   # Cirno 16|808 2C ice
+        (False, 1, 0, 0, 0, 16,  806, 161, False, 10, 1,        0,        0, False, True),   # Cirno 16|806 delayed mine
+        (False, 1, 0, 0, 0, 16,  806, 165, False, 10, 0x1C00000,0x41000F, 0, False, True),   # Cirno 16|806 delayed mine alt
+        (False, 1, 0, 0, 3,  7,  820, 180, False, 10, 0,        0,        0, False, True),   # Yuyuko 7|820 orbiting spirits
+        (False, 1, 0, 0, 1,  9,  815, 218, False, 10, 0,        0,        0, False, True),   # Suika 9|815 widened im=218
+        (False, 1, 0, 0, 1,  9,  815, 187, False, 10, 0,        0,        0, False, True),   # Suika 9|815 widened im=187
+        (False, 1, 0, 0, 0,  3,  858, 196, False, 10, 0,        0x42000E, 0, False, True),   # Alice 3|858 widened im=196 (NOT carrier9!)
+        (False, 1, 0, 0, 0,  3,  858, 360, False, 10, 0,        0x42000E, 0, False, True),   # Alice 3|858 widened im=360
+        (False, 1, 0, 0, 0,  3,  858, 156, False, 10, 0,        0,        0, False, True),   # Alice 3|858 widened im=156
     ]
     N = len(cases)
     own = np.array([c[0] for c in cases], dtype=bool)
@@ -832,6 +965,17 @@ def test_persistent_pe_own_setup_mask_and_scalar_parity():
         (True,  1, 0, 0, 0, 19, 805, 642, 10, 0,         0x41000F, 0, False, True),   # Suwako 19|805 frog
         (True,  1, 0, 0, 0, 19, 811, 155, 10, 1,         0,        0, False, True),   # Suwako 19|811 iron ring
         (True,  1, 0, 2, 0, 10, 847, 777, 40, 0x20,      0,        1, False, True),   # Reisen 10|847 clone ct!=0
+        # Wave 2 own setups (Tenshi keystones, Patchy Sunflower, Utsuho Visor, Remilia 6|816, Suwako 19|816, *|1016, *|1020, Sakuya 2|860)
+        (True,  1, 0, 0, 0, 14, 817, 217, 10, 0,         0xC20C04, 0, False, True),   # Tenshi 14|817 own keystone
+        (True,  1, 0, 0, 0,  4, 857, 751, 10, 0,         0,        0, False, True),   # Patchouli 4|857 own Sunflower
+        (True,  1, 0, 0, 0, 18, 863, 372, 10, 0,         0x43140E, 0, False, True),   # Utsuho 18|863 own Visor
+        (True,  1, 0, 0, 1,  6, 816, 239, 10, 0x800000,  0x41040E, 0, False, True),   # Remilia 6|816 own bat/ride
+        (True,  1, 0, 1,-2, 19, 816, 176, 10, 1,         0x400C0E, 0, False, True),   # Suwako 19|816 own code-box ct!=0
+        (True,  1, 0, 0, 1, 16,1016,  31, 10, 0,         0xD20010, 0, False, True),   # *|1016 own Frozen Frog trap
+        (True,  1, 0, 0, 0,  5,1020,  32, 10, 0,         0xC0040C, 0, False, True),   # *|1020 own Catfish
+        (True,  1, 0, 0, 0,  2, 860, 202, 10, 0,         0,        0, False, True),   # Sakuya 2|860 own clock
+        (True,  1, 0, 0, 0,  3, 858, 196, 10, 0,         0x42000E, 0, False, True),   # Alice 3|858 widened Hourai
+        (True,  1, 0, 0, 1,  9, 815, 218, 10, 0,         0,        0, False, True),   # Suika 9|815 widened mini-Suika
         # Negative controls: enemy, inactive, n_attack>0, spent ct!=0, decorative sparkles
         (False, 1, 0, 0, 0,  3, 805, 308, 10, 0,         0x42000E, 1, False, False),  # enemy never own_setup
         (False, 1, 0, 0, 0, 10, 847, 350, 15, 0,         0,        0, False, False),  # enemy clone never own_setup

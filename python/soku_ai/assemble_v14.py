@@ -68,7 +68,7 @@ from .features_v13 import flags as FL
 from .features_v13 import geometry as GEO
 from .features_v13 import threat as TH
 from .features_v13 import triggers as TRG
-from .game_knowledge import KB_PER_FIGHTER_V14, NA, knowledge
+from .game_knowledge import KB_PER_FIGHTER_V14, N_ACTIONS, NA, knowledge
 from .opponent_profile_v14 import OPP_PROFILE_DIM, profile_match_v14
 from .protocol import EXT_OBJ_V2, EXT_V14
 from .skill_table import SKILL_SLOT_MOTION
@@ -81,6 +81,9 @@ from .weather_table import (
     WEATHER_DIM_V14,
     weather_features_v14,
 )
+
+SPRINKLE = 9
+DIAMOND_DUST = 15
 
 # ---- Canonical V14 dimensions & exports -----------------------------------------------------------------------
 
@@ -486,7 +489,7 @@ def public_card_usage_match(block, f0: int, f1: int) -> np.ndarray:
 
 # ---- Event gate `slow_evt` (fair actor-visible sparse event flag driving h_slow) ------------------------------
 
-_KD_TECH_TUPLE = (97, 98, 99, 100, 102, 107, 180, 181, 197, 198, 199)
+_KD_TECH_TUPLE = (97, 98, 99) + tuple(range(100, 115)) + (180, 181, 197, 198, 199)
 _KD_TECH_SET = frozenset(_KD_TECH_TUPLE)
 
 
@@ -611,20 +614,25 @@ def _x_opt(x, name, g, s, default=0.0):
     return np.asarray(arr[g, s], dtype=np.float64)
 
 
-def _effective_skills_batch(x, gw, s, has_v14: np.ndarray) -> np.ndarray:
-    """int64 [N, 16]: effective skill levels merging +0x6C4 `p_skills` with +0x6A4 `skill_levels_raw` (captures
-    Sprinkle / Flower-Cloud Lv4!), keeping unequipped slots strictly 0xFF."""
+def _effective_skills_batch(x, gw, s, has_v14: np.ndarray, is_sprinkle=None) -> np.ndarray:
+    """int64 [N, 16]: effective skill levels merging +0x6C4 `p_skills` with +0x6A4 `skill_levels_raw`
+    and Sprinkle (`w_vis == 9`) Lv4 fallback on legacy non-V14 blocks, keeping unequipped slots strictly 0xFF."""
     sk = np.asarray(x.p_skills[gw, s], np.int64)
+    eff = np.where(sk != 0xFF, np.minimum(sk, 4), 0xFF)
     raw_arr = _x_v14_arr(x, "skill_levels_raw")
-    if raw_arr is None or not has_v14.any():
-        return sk
-    sk_raw = np.asarray(raw_arr[gw, s], np.int64)
-    raw_clean = np.where((sk_raw >= 0) & (sk_raw < 0x80), np.minimum(sk_raw, 4), 0)
-    raw_eff = np.where(has_v14[:, None], raw_clean, 0)
-    return np.where(sk != 0xFF, np.maximum(np.minimum(sk, 4), raw_eff), 0xFF)
+    if raw_arr is not None and has_v14.any():
+        sk_raw = np.asarray(raw_arr[gw, s], np.int64)
+        raw_clean = np.where((sk_raw >= 0) & (sk_raw < 0x80), np.minimum(sk_raw, 4), 0)
+        raw_eff = np.where(has_v14[:, None], raw_clean, 0)
+        eff = np.where(eff != 0xFF, np.maximum(eff, raw_eff), 0xFF)
+    if is_sprinkle is not None:
+        spr = np.asarray(is_sprinkle, dtype=bool)
+        if spr.any():
+            eff = np.where((eff != 0xFF) & spr[:, None], 4, eff)
+    return eff
 
 
-def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
+def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask, is_dd=None, is_sprinkle=None):
     c, x = block.cache, block.x
     N = len(gw)
     f32 = np.asarray(c.p_f32[gw, s], np.float64)
@@ -692,7 +700,7 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
 
     corr = _bits(x.p_correction[gw, s], 8) * ok[:, None]
     has_v14 = _has_v14(x, gw, ext_ok)
-    sk = _effective_skills_batch(x, gw, s, has_v14)
+    sk = _effective_skills_batch(x, gw, s, has_v14, is_sprinkle=is_sprinkle)
     char = np.asarray(c.p_i8[gw, s, 1], np.int64)
     ns = np.where(char == 4, 5, 4)[:, None]
     ids = np.arange(16)[None, :]
@@ -723,11 +731,14 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
         np.where(has, (-ht - f32[:, 1]) / 256.0, 0.0),
     ), 1) * ok[:, None]
 
-    # P0-10: true KD-type + grabbed separation (88/89 or untech>=16384 soft KD = hard KD; 100/102/107 = grabbed!)
+    # P0-10 + Wave 2 M2/M5: true KD-type + grabbed separation
+    #   - Hard KD: 88/89 OR soft KD (97/98) with untech>=16384 OR Diamond Dust (w_vis==15)
+    #   - Grabbed: 100..114 (all 20 chars' grab-victim animations incl. 101 Remilia & 113 Utsuho/Meiling)
     is_soft_kd_b = np.isin(act_i, (97, 98))
     is_soft_kd = is_soft_kd_b.astype(np.float64)
-    is_hard_kd = (np.isin(act_i, (88, 89)) | (is_soft_kd_b & (untech >= 16384.0))).astype(np.float64)
-    is_grabbed = np.isin(act_i, (100, 102, 107)).astype(np.float64)
+    dd_b = np.zeros(N, dtype=bool) if is_dd is None else np.asarray(is_dd, dtype=bool)
+    is_hard_kd = (np.isin(act_i, (88, 89)) | (is_soft_kd_b & ((untech >= 16384.0) | dd_b))).astype(np.float64)
+    is_grabbed = ((act_i >= 100) & (act_i <= 114)).astype(np.float64)
 
     # Actor-fair ExtPlayerV14 fields (ZERO CTDE-only fields!)
     v14f = has_v14.astype(np.float64)
@@ -792,14 +803,14 @@ def _hand_slots_v14(
     hitstop,
     mv_active,
     known_mask,
+    base_skills=None,
 ):
-    """Build (slots [N, 5, CARD_SLOT_DIM=54], card_idx [N, 5], card_count [N]).
+    """Build (slots [N, 5, CARD_SLOT_DIM=76], card_idx [N, 5], card_count [N]).
 
-    Under Mountain Vapor (`mv_active == True`):
-      - `slot_valid = 1.0` preserved on occupied slots (cards < NO_CARD)
-      - `card_idx` zeroed to 0 (padding)
-      - `cost`, ALL 40 static cols, and ALL card-identity dynamic cols zeroed to 0.0
-      - `mv_masked = 1.0` on occupied slots
+    Under Mountain Vapor (`mv_active == True`, Actor-fair M6):
+      - `slot_valid = 1.0`, `mv_masked = 1.0`, `affordable = 1.0` preserved on occupied slots (engine allows any cast with >=1 card)
+      - `usable_now = 1.0` on front slot 0 in actionable/cancel/guard/wakeup contexts (0.0 on slots 1..4)
+      - `card_idx` zeroed to 0 (padding); `cost`, ALL 62 static cols, and ALL skill-alignment cols strictly 0.0.
     """
     N = len(cards)
     raw_valid = (cards < T.NO_CARD) & known_mask[:, None]
@@ -812,15 +823,18 @@ def _hand_slots_v14(
 
     n_cards = raw_valid.sum(1).astype(np.int64)  # preserved under MV!
 
-    # Static semantics [N, 5, 40]: zero when cidx == 0 (empty or MV masked!)
+    # Static semantics [N, 5, 62]: zero when cidx == 0 (empty or MV masked!)
     sem = T.CARD_SEM_V14[cidx].astype(np.float64)  # row 0 is all zeros!
 
     # Dynamic features [N, 5, 14]
     cs = np.where(vis_valid, np.minimum(np.maximum(costs, 0), 5), 0).astype(np.float64)
-    affordable = vis_valid & (cs <= n_cards[:, None])
+    affordable = (vis_valid & (cs <= n_cards[:, None])) | mv_mask
 
-    # Dynamic skill-slot alignment against own/opp skills[16]
-    sk = np.asarray(skills, dtype=np.int64)  # [N, 16]
+    # Dynamic skill-slot alignment:
+    #   - `cur_slot_lv` uses effective skills (`+0x6A4` + Sprinkle Lv4 fallback)
+    #   - `is_same_var_upgrade`, `is_var_replace`, `at_lv4_cap` use base `+0x6C4 p_skills` (M8!)
+    sk_eff = np.asarray(skills, dtype=np.int64)  # [N, 16]
+    sk_base = sk_eff if base_skills is None else np.asarray(base_skills, dtype=np.int64)
     ns = np.where(chars == 4, 5, 4)[:, None]  # [N, 1]
     slot_i = T.CARD_SLOT_V14[cidx]           # [N, 5], -1 for non-skill
     var_i = T.CARD_VARIANT_V14[cidx]         # [N, 5], -1 for non-skill
@@ -828,18 +842,18 @@ def _hand_slots_v14(
     is_skill = vis_valid & (kind_i == 1) & (slot_i >= 0) & (var_i >= 0)
 
     sid = np.clip(var_i * ns + np.maximum(slot_i, 0), 0, 15)
-    sk_at_sid = np.take_along_axis(sk, sid, axis=1)  # [N, 5], 0xFF = not equipped
+    sk_base_at_sid = np.take_along_axis(sk_base, sid, axis=1)  # [N, 5], 0xFF = not equipped
     eok2 = ext_ok[:, None]
 
-    # Current equipped level in that slot (best across the 3 variants of that slot)
-    slot_lvs = _slot_levels(sk, chars)  # [N, 5]
+    # Current equipped effective level in that slot (best across the 3 variants of that slot)
+    slot_lvs = _slot_levels(sk_eff, chars)  # [N, 5]
     cur_slot_lv = np.take_along_axis(slot_lvs, np.clip(slot_i, 0, 4), axis=1).astype(np.float64)
     cur_slot_lv = np.where(is_skill & eok2, cur_slot_lv / 4.0, 0.0)
 
-    same_var_eq = is_skill & eok2 & (sk_at_sid != 0xFF)
-    is_same_var_upgrade = (same_var_eq & (sk_at_sid < 4)).astype(np.float64)
-    is_var_replace = (is_skill & eok2 & (sk_at_sid == 0xFF)).astype(np.float64)
-    at_lv4_cap = (same_var_eq & (sk_at_sid >= 4)).astype(np.float64)
+    same_var_eq = is_skill & eok2 & (sk_base_at_sid != 0xFF)
+    is_same_var_upgrade = (same_var_eq & (sk_base_at_sid < 4)).astype(np.float64)
+    is_var_replace = (is_skill & eok2 & (sk_base_at_sid == 0xFF)).astype(np.float64)
+    at_lv4_cap = (same_var_eq & (sk_base_at_sid >= 4)).astype(np.float64)
 
     # Skill slot motion one-hot (5d)
     ch_clip = np.clip(chars, 0, 19)[:, None]
@@ -847,32 +861,36 @@ def _hand_slots_v14(
     motion_oh = np.where(is_skill[..., None], SKILL_SLOT_MOTION_OH[ch_clip, sl_clip].astype(np.float64), 0.0)
 
     # Immediate context-aware legality `usable_now`:
-    #   - Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., 12 Yoi-goshi & 13 Feather Robe) are
-    #     usable ONLY in `in_block` (150..166) — strictly 0 in `in_wu` (even though 13 has invincible=1!),
-    #     `can_act`, `in_hs_atk`, `in_shot_cancel`, `in_jump_start`.
-    #   - Final actionable guard-recovery frames (`in_block & can_act`) allow both `guard_ok` and `normal_ok`.
-    #   - `CARD_HAS_GROUND_ACT_V14` & `CARD_HAS_AIR_ACT_V14` gate BOTH system cards (`kind==0`) AND spells (`kind==2`);
-    #     skills (`kind==1`) remain ground+air usable.
+    #   - M2: `CARD_HAS_GROUND_ACT_V14` & `CARD_HAS_AIR_ACT_V14` gate ALL 3 card kinds (system, skill, spell).
+    #   - M7: Guard-only `13` strictly 150..157; `12` strictly 150..157 or (act==158 & ~airborne); 159..166 wrong-block -> 0!
+    #   - #148: Final actionable guard-recovery (`in_block & can_act`) allows both `guard_ctx_ok` and `normal_ok`.
+    #   - M1/M9: Projectile/shot/skill cancel window covers `400..599` (even at hitstop == 0).
+    #   - M6: Mountain Vapor blind cast legal on slot 0 when `mv_mask[:, 0]` in actionable/cancel/guard/wu contexts.
     in_block = (act >= 150) & (act <= 166)
+    in_right_gnd_block = (act >= 150) & (act <= 157)
     in_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
     in_hs_atk = ext_ok & (act >= 300) & (act <= 599) & (hitstop > 0)
-    in_shot_cancel = (act >= 400) & (act <= 499)
+    in_shot_cancel = (act >= 400) & (act <= 599)
     in_jump_start = (act >= 6) & (act <= 8)
-    fallback_can = (act < 50) | ((act >= 200) & (act <= 215))
+    fallback_can = (act < 50) | ((act >= 200) & (act <= 215) & (act != 201) & (act != 205)) | (act == 218)
     can_act = np.where(ext_ok, (ff & 0x20) != 0, fallback_can)
     airborne = y > 0.0
 
     guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
     invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
-    air_ok = (kind_i == 1) | (T.CARD_HAS_AIR_ACT_V14[cidx] != 0)
-    ground_ok = (kind_i == 1) | (T.CARD_HAS_GROUND_ACT_V14[cidx] != 0)
+    air_ok = T.CARD_HAS_AIR_ACT_V14[cidx] != 0
+    ground_ok = T.CARD_HAS_GROUND_ACT_V14[cidx] != 0
     guard_only = guard_ok & (~ground_ok) & (~air_ok)
     wu_ok = invul_or_rev & (~guard_only) & ground_ok
 
     normal_ok = np.where(airborne[:, None], air_ok, ground_ok)
+    guard_ctx_ok = guard_ok & (
+        in_right_gnd_block[:, None]
+        | ((act == 158)[:, None] & (~airborne[:, None]) & (cards == 12))
+    )
     ctx_ok = np.where(
         in_block[:, None],
-        guard_ok | (can_act[:, None] & normal_ok),
+        guard_ctx_ok | (can_act[:, None] & normal_ok),
         np.where(
             in_wu[:, None],
             wu_ok,
@@ -883,7 +901,10 @@ def _hand_slots_v14(
             ),
         ),
     )
-    usable_now = (affordable & ctx_ok).astype(np.float64)
+    mv_ctx_ok = can_act | in_hs_atk | in_shot_cancel | in_jump_start | in_block | in_wu
+    slot0_mv_ok = np.zeros_like(raw_valid)
+    slot0_mv_ok[:, 0] = mv_mask[:, 0] & mv_ctx_ok
+    usable_now = ((vis_valid & affordable & ctx_ok) | slot0_mv_ok).astype(np.float64)
 
     dyn = np.concatenate((
         np.stack((
@@ -1204,13 +1225,22 @@ def object_section_v14(
     threat, pe_rank = PPE.admit(samp, edge, old_threat, extra, N, E_ENEMY, xp=np)
     pe = _pad_v14(samp[threat], pe_rank[threat], tok[threat], oact[threat], N, E_ENEMY)
 
-    # Addendum B: own-setup identification (standard setups OR persistent_pe own-carriers like Alice/Komachi/Suwako)
+    # Addendum B + Wave 2 M1: own-setup identification (gate kn4[:,3] `waiting` on pat_has_atk==1 so permanent
+    # zero-attack cosmetics like 15|996, 18|990, 19|990, *|998, 16|815 im=164 NEVER pollute PB Tier-0 or rel[73..77]!)
+    oact_raw = o("action")
+    ch_pat = np.clip(ochar, 0, 19)
+    valid_pat = (oact_raw >= 0) & (oact_raw < N_ACTIONS)
+    pat_has_atk = np.where(
+        valid_pat,
+        kn_obj.action_matrix[ch_pat * N_ACTIONS + np.clip(oact_raw, 0, N_ACTIONS - 1), 4] > 0.5,
+        False,
+    )
     is_setup = (
         (raw[:, 7] > 0)
         | (o("n_hurt") > 0)
         | (o("hp") > 0)
         | (kn4[:, 2] > 0.5)
-        | (kn4[:, 3] > 0.5)
+        | ((kn4[:, 3] > 0.5) & pat_has_atk)
         | (act3[:, 1] > 0.5)
         | trig_hot
     )
@@ -1264,19 +1294,23 @@ def object_section_v14(
     return radar_s, pe + pb, own_sum
 
 
-def _fctx_batch_v14(block, g_me, g_opp, sides, opp_known):
+def _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=None, op_eff_sk=None):
     from .object_triggers import FC_ACT, FC_DIM, FC_FRAME, FC_LV0, FC_TS, FC_VIS, TS_MAX
     c, x = block.cache, block.x
     N = len(g_me)
     rows = np.arange(N)
     F = np.zeros((N, 2, FC_DIM), dtype=np.int64)
     Fxy = np.zeros((N, 2, 2), dtype=np.float64)
-    for gsel, sd, vis in ((g_me, sides, np.ones(N, bool)), (g_opp, 1 - sides, opp_known)):
+    for gsel, sd, vis, eff_sk in (
+        (g_me, sides, np.ones(N, bool), me_eff_sk),
+        (g_opp, 1 - sides, opp_known, op_eff_sk),
+    ):
         F[rows, sd, FC_VIS] = vis & (np.asarray(c.p_i8[gsel, sd, 0]) != 0)
         F[rows, sd, FC_ACT : FC_ACT + 3] = np.asarray(c.p_u16[gsel, sd, :3])
         F[rows, sd, FC_FRAME] = x.p_frame[gsel, sd]
         F[rows, sd, FC_TS] = np.clip(np.asarray(x.p_time_stop[gsel, sd], np.int64), 0, TS_MAX)
-        F[rows, sd, FC_LV0:] = _slot_levels(x.p_skills[gsel, sd], c.p_i8[gsel, sd, 1])
+        sk_use = x.p_skills[gsel, sd] if eff_sk is None else eff_sk
+        F[rows, sd, FC_LV0:] = _slot_levels(sk_use, c.p_i8[gsel, sd, 1])
         Fxy[rows, sd] = c.p_f32[gsel, sd, :2]
     return F, Fxy
 
@@ -1345,9 +1379,49 @@ def _assemble_core(
     ofc_ = np.where(np.asarray(c.p_i8[g_opp, opp, 0]) < 0, -1.0, 1.0)
     allslots = np.ones((N, 5), dtype=bool)
 
-    me = _fighter_v14(block, g_me, g_me, sides, np.ones(N), ext_me, allslots)
+    # Weather (computed BEFORE fighters & triggers so Diamond Dust w==15 & Sprinkle w==9 feed both identically!)
+    meta = np.asarray(c.frame_meta[g_me], dtype=np.int64)
+    weather = meta[:, 0].copy()
+    disp = meta[:, 1].copy()
+    counter = meta[:, 2].astype(np.float64)
+    if weather_override is not None:
+        weather, disp, counter = (
+            np.broadcast_to(np.asarray(v), (N,)).astype(dt)
+            for v, dt in zip(weather_override, (np.int64, np.int64, np.float64))
+        )
+        op_weather_delayed = weather
+        op_disp_delayed = disp
+    else:
+        meta_op = np.asarray(c.frame_meta[g_opp], dtype=np.int64)
+        op_weather_delayed = meta_op[:, 0]
+        op_disp_delayed = meta_op[:, 1]
+    active = (weather >= 0) & (weather < CLEAR)
+    aurora = active & (disp == AURORA) & bool(aurora_mask)
+    w_vis = np.where(aurora, AURORA, weather)
+    op_active = (op_weather_delayed >= 0) & (op_weather_delayed < CLEAR)
+    op_aurora = op_active & (op_disp_delayed == AURORA) & bool(aurora_mask)
+    op_w_vis = np.where(op_aurora, AURORA, op_weather_delayed)
+    wx = weather_features_v14(weather, disp, counter, aurora_mask=aurora_mask)
+
+    me_is_dd = (w_vis == DIAMOND_DUST)
+    op_is_dd = (op_w_vis == DIAMOND_DUST)
+    me_is_sprinkle = (w_vis == SPRINKLE)
+    op_is_sprinkle = (op_w_vis == SPRINKLE)
+
+    has_v14_me = _has_v14(x, g_me, ext_me)
+    has_v14_op = _has_v14(x, g_opp, ext_op)
+    me_eff_sk = _effective_skills_batch(x, g_me, sides, has_v14_me, is_sprinkle=me_is_sprinkle)
+    op_eff_sk = _effective_skills_batch(x, g_opp, opp, has_v14_op, is_sprinkle=op_is_sprinkle)
+
+    me = _fighter_v14(
+        block, g_me, g_me, sides, np.ones(N), ext_me, allslots,
+        is_dd=me_is_dd, is_sprinkle=me_is_sprinkle,
+    )
     # P1-7: strict causal opponent HUD (hp/spirit/hits from delayed g_opp, zero speculative/future leak!)
-    op = _fighter_v14(block, g_opp, g_opp, opp, ofc_ * face, ext_op, allslots & opp_known[:, None]) * opp_known[:, None]
+    op = _fighter_v14(
+        block, g_opp, g_opp, opp, ofc_ * face, ext_op, allslots & opp_known[:, None],
+        is_dd=op_is_dd, is_sprinkle=op_is_sprinkle,
+    ) * opp_known[:, None]
 
     pframe = np.zeros((N, 2), dtype=np.int64)
     pframe[rows, sides] = x.p_frame[g_me, sides]
@@ -1359,21 +1433,6 @@ def _assemble_core(
 
     # 48-dim causal opponent profile at delayed g_opp
     opp_prof = _lookup_per_match_profile(block, g_opp, sides) * opp_known[:, None]
-
-    # Weather (V14 split effects + per-weather max counter + aurora_mask control)
-    meta = np.asarray(c.frame_meta[g_me], dtype=np.int64)
-    weather = meta[:, 0].copy()
-    disp = meta[:, 1].copy()
-    counter = meta[:, 2].astype(np.float64)
-    if weather_override is not None:
-        weather, disp, counter = (
-            np.broadcast_to(np.asarray(v), (N,)).astype(dt)
-            for v, dt in zip(weather_override, (np.int64, np.int64, np.float64))
-        )
-    active = (weather >= 0) & (weather < CLEAR)
-    aurora = active & (disp == AURORA) & bool(aurora_mask)
-    w_vis = np.where(aurora, AURORA, weather)
-    wx = weather_features_v14(weather, disp, counter, aurora_mask=aurora_mask)
 
     # Relative + Self Guard-Crush Danger + HUD Round Stakes
     mx, my, mvx, mvy = (np.asarray(c.p_f32[g_me, sides, k], np.float64) for k in range(4))
@@ -1460,7 +1519,7 @@ def _assemble_core(
     ochar = np.asarray(c.p_i8[gsrc, oside, 1], dtype=np.int64)
     oxyv = np.stack([np.asarray(getattr(x, "o_" + n)[orow], np.float64) for n in ("x", "y", "vx", "vy")], 1)
     of = {n: np.asarray(getattr(x, "o_" + n)[orow], np.int64) for n in OBJ_FIELDS}
-    F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known)
+    F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=me_eff_sk, op_eff_sk=op_eff_sk)
     me4 = np.stack((mx, my, mvx, mvy), 1)
     opp_xy = np.stack((ox, oy), 1)
     radar_s, pools, own_sum = object_section_v14(
@@ -1492,7 +1551,6 @@ def _assemble_core(
     op_cards = np.asarray(c.p_cards[g_opp, opp], np.int64)
     mv_on_me = (weather == MOUNTAIN_VAPOR) if mv_mask else np.zeros(N, dtype=bool)
     # For opponent cards at g_opp: MV applies if MV is active on g_me OR on g_opp!
-    op_weather_delayed = np.asarray(c.frame_meta[g_opp, 0], np.int64) if weather_override is None else weather
     mv_on_op = ((weather == MOUNTAIN_VAPOR) | (op_weather_delayed == MOUNTAIN_VAPOR)) if mv_mask else np.zeros(N, dtype=bool)
 
     def _dyn_cost(cards, chars, gsel, sd, eok, w_for_cloudy):
@@ -1508,22 +1566,19 @@ def _assemble_core(
     me_costs = _dyn_cost(me_cards, me_char, g_me, sides, ext_me, w_vis)
     op_costs = _dyn_cost(op_cards, op_char, g_opp, opp, ext_op, w_vis)
 
-    has_v14_me = _has_v14(x, g_me, ext_me)
-    has_v14_op = _has_v14(x, g_opp, ext_op)
-    me_eff_sk = _effective_skills_batch(x, g_me, sides, has_v14_me)
-    op_eff_sk = _effective_skills_batch(x, g_opp, opp, has_v14_op)
-
     me_slots, ci_me, _ = _hand_slots_v14(
         me_cards, me_char, me_costs, me_eff_sk, ext_me,
         me_act, my, np.asarray(x.p_frame_flags[g_me, sides], np.int64),
         np.asarray(x.p_hitstop[g_me, sides], np.int64), mv_on_me, np.ones(N, dtype=bool),
+        base_skills=x.p_skills[g_me, sides],
     )
     op_slots, ci_op, _ = _hand_slots_v14(
         op_cards, op_char, op_costs, op_eff_sk, ext_op,
         opp_act, oy, np.asarray(x.p_frame_flags[g_opp, opp], np.int64),
         np.asarray(x.p_hitstop[g_opp, opp], np.int64), mv_on_op, opp_known,
+        base_skills=x.p_skills[g_opp, opp],
     )
-    card_slots = np.concatenate((me_slots, op_slots), 1)   # [N, 10, 54]
+    card_slots = np.concatenate((me_slots, op_slots), 1)   # [N, 10, 76]
     card_idx = np.concatenate((ci_me, ci_op), 1)           # [N, 10]
 
     # Card global [N, 16]: my/op gauge+count (clipped [0,1] per P0-10; op from g_opp!), HUD deck_rem/20, pub cards

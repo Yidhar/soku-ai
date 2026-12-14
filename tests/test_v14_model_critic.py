@@ -78,9 +78,17 @@ def test_config_c_actor_param_count_alignment_and_skip():
     assert not hasattr(net, "critic")
     assert M.unaligned_layers(net) == []
     assert not any(isinstance(m, M.AlignedLinear) for m in live_step.modules())
+    # Wave 2 (#159): dynamic N_OBJ_ACT == 892 sync (890=Frozen Frog 1016, 891=Catfish 1020)
+    from soku_ai import tables_v14 as T14
+    assert T14.N_OBJ_ACT == 892
+    assert net.cfg["n_obj_act"] == 892
+    assert net.obj_emb.num_embeddings == 892
+    assert live_step.actor.obj_emb.num_embeddings == 892
 
-    # Verify bounded skip RMS & gradient flow from ALL action heads (including h_hold!) into skip_in
+    # Verify bounded skip RMS, 890/891 system trap object embedding grads, & gradient flow from ALL heads into skip_in
     x = _rand_actor_inputs(net, batch=4, seed=11, n_enemy=24, n_back=32, slow_evt=True)
+    x["obj_e_act"][:, 0] = 890  # Frozen Frog (1016)
+    x["obj_e_act"][:, 1] = 891  # Catfish (1020)
     x["obj_e"] = x["obj_e"] * 20.0  # stress extreme threat inputs
     h_f = torch.zeros(4, net.d)
     h_s = torch.zeros(4, net.d_slow)
@@ -89,6 +97,8 @@ def test_config_c_actor_param_count_alignment_and_skip():
     assert skip.shape == (4, M.D_SKIP)
     rms = float(skip.pow(2).mean().sqrt().item())
     assert 0.5 <= rms <= 1.5, f"skip RMS should stay bounded ~1.0 via LN, got {rms}"
+    g_obj = torch.autograd.grad(feat.pow(2).sum(), net.obj_emb.weight, retain_graph=True)[0]
+    assert float(g_obj[890].abs().sum().item()) > 0.0 and float(g_obj[891].abs().sum().item()) > 0.0
 
     # Verify EVERY head (intent, dir, chord, use_d, skill_bc, AND hold!) depends on the skip slice
     core = feat[:, :net.d_fuse].detach()
@@ -118,6 +128,8 @@ def test_critic_v14_param_count_zero_mha_and_sensitivity():
     critic = adapter.critic
     n_c = M.count_parameters(critic)
     assert 800_000 <= n_c <= 1_300_000, f"CriticV14 params {n_c} out of [0.8M, 1.3M]"
+    assert critic.cfg["n_obj_act"] == 892
+    assert critic.obj_emb.num_embeddings == 892
 
     # ZERO MHA and ZERO SwiGLU inside CriticV14
     assert not any(isinstance(m, M.MHA) for m in critic.modules())

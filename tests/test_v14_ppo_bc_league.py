@@ -465,6 +465,144 @@ class TestSMDPDualHorizonPPO:
         assert rec_ctx["neutral_card"].tolist() == [True, False]
         assert rec_ctx["guard_cancel_card"].tolist() == [False, False]
 
+    def test_wave2_kl_context_masks_skills_guard_neutral_and_mv(self):
+        """Wave 2 (#159 + #163): 500..599 skill cancels, 130 ground-only skills & 8 spell overrides,
+        tightened 12/13 guard windows, M3 neutral_base + act==204/can_act, and Mountain Vapor mv_active parity."""
+        from soku_ai import tables_v14 as T14
+        from soku_ai import v14_action as A14
+
+        # 1. Projectile-skill 500..599 -> card cancels at hitstop == 0 (#157 M1 + #158 M9)
+        idx_c0 = int(T14.card_index(0, 0))  # Grimoire (ground=1, air=0)
+        sk_can = SMDP.build_v14_kl_context_masks(
+            torch.tensor([320, 320, 410, 500, 541, 560, 581, 605]),
+            torch.tensor([0, 3, 0, 0, 0, 0, 0, 0]),
+            torch.ones(8, dtype=torch.bool),
+            is_airborne=torch.zeros(8, dtype=torch.bool),
+            front_card_idx=torch.full((8,), idx_c0, dtype=torch.long),
+        )
+        assert sk_can["hitstop_cancel_card"].tolist() == [False, True, True, True, True, True, True, False]
+        assert sk_can["neutral_card"].tolist() == [False] * 8
+
+        # 2. All 3 card kinds obey CARD_HAS_GROUND_ACT_V14 & CARD_HAS_AIR_ACT_V14 (#158 M2 + M3)
+        idx_sk_gnd = int(T14.card_index(5, 100))   # Youmu ground-only skill (11/12 Youmu skills ground-only!)
+        idx_sk_air = int(T14.card_index(5, 111))   # Youmu air-legal skill
+        idx_aya203 = int(T14.card_index(11, 203))  # Aya Macroburst: (ground=0, air=1) override
+        idx_mar203 = int(T14.card_index(1, 203))   # Marisa Dragon Meteor: (ground=1, air=1) override
+        idx_rei219 = int(T14.card_index(0, 219))   # Reimu Fantasy Heaven: (ground=1, air=0) override
+
+        # Ground-only skill: [gnd neutral, air neutral, jump startup 6, gnd skill 560, air skill 560]
+        g_sk = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 0, 6, 560, 560]),
+            torch.zeros(5, dtype=torch.long),
+            torch.ones(5, dtype=torch.bool),
+            is_airborne=torch.tensor([False, True, False, False, True]),
+            front_card_idx=torch.full((5,), idx_sk_gnd, dtype=torch.long),
+        )
+        assert g_sk["neutral_card"].tolist() == [True, False, False, False, False]
+        assert g_sk["hitstop_cancel_card"].tolist() == [False, False, False, True, False]
+
+        # Air-legal skill: legal grounded, airborne, jump-startup, and both gnd/air skill cancel!
+        a_sk = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 0, 6, 560, 560]),
+            torch.zeros(5, dtype=torch.long),
+            torch.ones(5, dtype=torch.bool),
+            is_airborne=torch.tensor([False, True, False, False, True]),
+            front_card_idx=torch.full((5,), idx_sk_air, dtype=torch.long),
+        )
+        assert a_sk["neutral_card"].tolist() == [True, True, True, False, False]
+        assert a_sk["hitstop_cancel_card"].tolist() == [False, False, False, True, True]
+
+        # Spell overrides: [gnd neutral, air neutral, jump startup 6]
+        for cidx, exp in ((idx_aya203, [False, True, True]), (idx_mar203, [True, True, True]), (idx_rei219, [True, False, False])):
+            sp = SMDP.build_v14_kl_context_masks(
+                torch.tensor([0, 0, 6]),
+                torch.zeros(3, dtype=torch.long),
+                torch.ones(3, dtype=torch.bool),
+                is_airborne=torch.tensor([False, True, False]),
+                front_card_idx=torch.full((3,), cidx, dtype=torch.long),
+            )
+            assert sp["neutral_card"].tolist() == exp
+
+        # 3. Guard-only 12/13 tightened to right-block 150..157 (+ 158 grounded for 12 only; 0 on wrong-block 159..166)
+        idx_c12 = int(T14.card_index(0, 12))
+        idx_c13 = int(T14.card_index(0, 13))
+        acts_blk = torch.tensor([150, 157, 158, 158, 159, 166])
+        air_blk = torch.tensor([False, False, False, True, False, False])
+        c12_b = SMDP.build_v14_kl_context_masks(
+            acts_blk, torch.zeros(6, dtype=torch.long), torch.ones(6, dtype=torch.bool),
+            is_airborne=air_blk, front_card_idx=torch.full((6,), idx_c12, dtype=torch.long),
+        )
+        c13_b = SMDP.build_v14_kl_context_masks(
+            acts_blk, torch.zeros(6, dtype=torch.long), torch.ones(6, dtype=torch.bool),
+            is_airborne=air_blk, front_card_idx=torch.full((6,), idx_c13, dtype=torch.long),
+        )
+        assert c12_b["guard_cancel_card"].tolist() == [True, True, True, False, False, False]
+        assert c13_b["guard_cancel_card"].tolist() == [True, True, False, False, False, False]
+        # Normal card still legal on final actionable guard-recovery across ALL 150..166 (incl. wrong-block 160)!
+        rec_wb = SMDP.build_v14_kl_context_masks(
+            torch.tensor([152, 160, 160]),
+            torch.zeros(3, dtype=torch.long),
+            torch.ones(3, dtype=torch.bool),
+            me_frame_flags=torch.tensor([0x20, 0x20, 0]),
+            front_card_idx=torch.full((3,), idx_c0, dtype=torch.long),
+        )
+        assert rec_wb["neutral_card"].tolist() == [True, True, False]
+        assert rec_wb["guard_cancel_card"].tolist() == [False, False, False]
+
+        # 4. #157 M3 + #163 neutral_base: strictly excludes non-neutral states while letting can_act decide 200..219 (incl. 204!)
+        non_neut = torch.tensor([100, 101, 113, 114, 143, 145, 180, 181, 220, 223, 226, 600, 605, 695])
+        n_ext = SMDP.build_v14_kl_context_masks(
+            non_neut, torch.zeros_like(non_neut), torch.ones(len(non_neut), dtype=torch.bool),
+            me_frame_flags=torch.full_like(non_neut, 0x20),
+        )
+        n_noext = SMDP.build_v14_kl_context_masks(
+            non_neut, torch.zeros_like(non_neut), torch.ones(len(non_neut), dtype=torch.bool),
+        )
+        assert n_ext["neutral_card"].tolist() == [False] * len(non_neut)
+        assert n_noext["neutral_card"].tolist() == [False] * len(non_neut)
+
+        # With me_frame_flags: can_act decides 0, 204 (96.1% actionable!), 201 (Suika/Suwako partial can_act), 218; jump 6 needs air_ok
+        dash_acts = torch.tensor([0, 0, 6, 204, 204, 201, 201, 218, 219])
+        dash_ff = torch.tensor([0x20, 0, 0, 0x20, 0, 0x20, 0, 0x20, 0])
+        d_ext = SMDP.build_v14_kl_context_masks(
+            dash_acts, torch.zeros_like(dash_acts), torch.ones(len(dash_acts), dtype=torch.bool),
+            me_frame_flags=dash_ff, has_air_card=torch.ones(len(dash_acts), dtype=torch.bool),
+        )
+        assert d_ext["neutral_card"].tolist() == [True, False, True, True, False, True, False, True, False]
+
+        # Without me_frame_flags (no-ext fallback): 0, 11, 200, 204, 214, 218 True; 201, 205, 215, 219 False
+        fb_acts = torch.tensor([0, 11, 200, 204, 214, 218, 201, 205, 215, 219])
+        d_fb = SMDP.build_v14_kl_context_masks(
+            fb_acts, torch.zeros_like(fb_acts), torch.ones(len(fb_acts), dtype=torch.bool),
+        )
+        assert d_fb["neutral_card"].tolist() == [True, True, True, True, True, True, False, False, False, False]
+
+        # 5. Mountain Vapor (mv_active=True, #158 M6 + #163): card_idx==0 masked, blind casts stay active in all 4 contexts!
+        mv_acts = torch.tensor([0, 6, 320, 541, 152, 160, 198, 60, 113, 143, 605, 0])
+        mv_hs = torch.tensor([0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        mv_ff = torch.tensor([0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20])
+        mv_ready = torch.tensor([True, True, True, True, True, True, True, True, True, True, True, False])
+        mv_ctx = SMDP.build_v14_kl_context_masks(
+            mv_acts, mv_hs, mv_ready,
+            me_frame_flags=mv_ff,
+            front_card_idx=torch.zeros(len(mv_acts), dtype=torch.long),  # MV identity-masked!
+            mv_active=torch.ones(len(mv_acts), dtype=torch.bool),
+        )
+        assert mv_ctx["neutral_card"].tolist() == [True, True, False, False, False, False, False, False, False, False, False, False]
+        assert mv_ctx["hitstop_cancel_card"].tolist() == [False, False, True, True, False, False, False, False, False, False, False, False]
+        assert mv_ctx["guard_cancel_card"].tolist() == [False, False, False, False, True, True, False, False, False, False, False, False]
+        assert mv_ctx["wakeup_reversal_card"].tolist() == [False, False, False, False, False, False, True, False, False, False, False, False]
+        assert mv_ctx["card_ready"].tolist() == [True, True, True, True, True, True, True, False, False, False, False, False]
+
+        # Exact parity vs v14_action.cancellable_window_mask_batch under MV!
+        cids_mv = np.where(mv_ready.numpy(), 16, T14.NO_CARD)
+        v14_mv = A14.cancellable_window_mask_batch(
+            mv_acts.numpy(), mv_ff.numpy(), mv_hs.numpy(), np.ones(len(mv_acts), dtype=bool),
+            char=np.zeros(len(mv_acts), dtype=np.int64), card_id=cids_mv,
+            mv_active=np.ones(len(mv_acts), dtype=bool),
+        )
+        assert mv_ctx["card_ready"].numpy().tolist() == v14_mv.tolist()
+
     def test_p1_1_popart_old_v_norm_coordinate_frame_1000x_shift(self):
         """P1-1: Recomputing old_v_norm after popart.update_stats preserves exact coordinate frame on 1000x shifts."""
         torch.manual_seed(111)
@@ -914,6 +1052,49 @@ class TestBCV14:
         live = M14.LiveStepV14(net.eval())
         assert torch.allclose(live.actor.char_bias_all[6, :M14.N_INTENT], net.char_bias_intent[6])
         assert torch.allclose(live.actor.char_bias_all[19, :M14.N_INTENT], net.char_bias_intent[19])
+
+    def test_wave2_bc_opp_pred_v14_and_mv_card_ready(self):
+        """Wave 2 (#161 Option B + #158 M6): bc_v14 uses opp_pred.action_class_v14 (while legacy stays untouched)
+        and Mountain Vapor card_ready activates cleanly while masking identity-hidden MV card_legality slots."""
+        from types import SimpleNamespace
+        from soku_ai import assemble_v14 as AS14
+        from soku_ai import opp_pred as OP
+
+        # 1. V14 action_class_v14 vs preserved V9-V13 legacy action_class
+        assert OP.action_class_v14(11) == 1 and OP.action_class(11) == 11
+        assert OP.action_class_v14(218) == 4 and OP.action_class_v14(219) == 4
+        assert OP.action_class_v14(101) == 6 and OP.action_class_v14(113) == 6 and OP.action_class(113) == 11
+
+        # 2. _compute_segment_aux_targets picks up action_class_v14 for opp8 & opp15
+        L_raw = 30
+        p_u16 = np.zeros((L_raw, 2, 1), dtype=np.uint16)
+        p_u16[8, 1, 0] = 113    # Utsuho/Meiling grab victim -> class 6
+        p_u16[15, 1, 0] = 218   # Suwako dive -> class 4
+        p_u16[9, 1, 0] = 11     # Cirno/Reisen extra air jump -> class 1
+        p_u16[16, 1, 0] = 101   # Remilia grab victim -> class 6
+        p_i16 = np.full((L_raw, 2, 1), 10000, dtype=np.int16)
+        fake_block = SimpleNamespace(
+            cache=SimpleNamespace(p_u16=p_u16, p_i16=p_i16),
+            x=SimpleNamespace(ok=np.ones(L_raw, dtype=bool)),
+        )
+        fake_as = SimpleNamespace(enemy_object_contact=lambda blk, g, s: np.zeros(len(g), dtype=bool))
+        aux = BC14._compute_segment_aux_targets(fake_block, 0, L_raw, side=0, L_obs=5, AS14=fake_as)
+        assert int(aux["opp8"][0]) == 6 and int(aux["opp15"][0]) == 4
+        assert int(aux["opp8"][1]) == 1 and int(aux["opp15"][1]) == 6
+
+        # 3. Mountain Vapor (w==11): usable_now[:,0]=1.0 sets card_ready=True while slot_vis_valid stays False!
+        s_off = int(AS14.CARD_STATIC_DIM)
+        cs_mv = np.zeros((4, 10, int(AS14.CARD_SLOT_DIM)), dtype=np.float32)
+        cs_mv[:, 0, s_off + 0] = 1.0   # occupied front slot
+        cs_mv[:, 0, s_off + 2] = 1.0   # affordable under MV
+        cs_mv[:, 0, s_off + 12] = 1.0  # mv_masked = True
+        cs_mv[:2, 0, s_off + 13] = 1.0 # usable_now = True on actionable MV frames 0,1
+        slot_raw_valid = cs_mv[:, :, s_off + 0] > 0.5
+        slot_mv_masked = cs_mv[:, :, s_off + 12] > 0.5
+        slot_vis_valid = slot_raw_valid & (~slot_mv_masked)
+        card_ready = cs_mv[:, 0, s_off + 13] > 0.5
+        assert card_ready.tolist() == [True, True, False, False]
+        assert not bool(slot_vis_valid.any())
 
 
 # =============================================================================
