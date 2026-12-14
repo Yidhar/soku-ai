@@ -497,11 +497,29 @@ def build_v14_kl_context_masks(
     sys_usable_in_guard: torch.Tensor | None = None,
     has_invul_card: torch.Tensor | None = None,
     in_combo_cancel: torch.Tensor | None = None,
+    me_frame_flags: torch.Tensor | None = None,
+    has_air_card: torch.Tensor | None = None,
+    has_ground_card: torch.Tensor | None = None,
+    is_airborne: torch.Tensor | None = None,
+    front_card_idx: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build mutually clear context masks for V14 context-gated reverse KL.
 
-    Every `*_card` mask is strictly intersected with `card_ready` so unready card frames
+    Every `*_card` mask is strictly intersected with `card_ready` so unready / illegal card frames
     NEVER receive any card reverse-KL gradient.
+
+    Aligned 100% with `assemble_v14.usable_now`, `live_v14`, and `v14_action.cancellable_window_mask_batch`:
+      - **P0-8**: Shot / bullet attacks (`400..499`) incur hitstop on the projectile (`me.hitstop == 0`),
+        yet are legally cancellable into skill/spell/system cards (`hitstop_cancel_card`).
+      - **Addendum A/B (Guard-only & system-card ground/air legality)**:
+        * `has_air_card` / `has_ground_card` (or `front_card_idx` table lookup) apply to BOTH system
+          cards (`kind == 0`) AND spells (`kind == 2`); skills (`kind == 1`) remain ground+air legal.
+        * Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., `12` Yoi-goshi & `13` Feather Robe)
+          are strictly legal ONLY in `in_blockstun` (`guard_cancel_card`) — NEVER in wakeup (even though
+          `13` has `invincible=1`!), neutral, jump-startup, or hitstop/shot cancel windows!
+        * Jump startup (`6..8`) requires `air_ok`.
+        * Final actionable guard-recovery (`in_blockstun & (me_frame_flags & 0x20 != 0)`) admits normal
+          ground/air-legal cards into `neutral_card` (strictly excluding guard-only cards `12`/`13`).
     """
     act = torch.as_tensor(me_action, dtype=torch.long)
     dev = act.device
@@ -514,32 +532,61 @@ def build_v14_kl_context_masks(
         (act == 97) | (act == 98) | (act == 99)
         | (act == 197) | (act == 198) | (act == 199)
     )
+    in_jump_startup = (act >= A14.JUMP_START_LO) & (act <= A14.JUMP_START_HI)
     in_attack = (act >= A14.ATTACK_LO) & (act <= A14.ATTACK_HI)
+    in_shot_atk = (act >= A14.SHOT_LO) & (act <= A14.SHOT_HI)
     if in_combo_cancel is not None:
         hitstop_win = in_attack & torch.as_tensor(in_combo_cancel, dtype=torch.bool, device=dev)
     else:
-        hitstop_win = in_attack & (hs > 0)
+        hitstop_win = (in_attack & (hs > 0)) | in_shot_atk
 
-    guard_ok = (
-        torch.ones_like(ready)
-        if sys_usable_in_guard is None
-        else torch.as_tensor(sys_usable_in_guard, dtype=torch.bool, device=dev)
-    )
-    invul_ok = (
-        torch.ones_like(ready)
-        if has_invul_card is None
-        else torch.as_tensor(has_invul_card, dtype=torch.bool, device=dev)
-    )
+    if front_card_idx is not None:
+        from . import tables_v14 as T14
+        cidx = torch.as_tensor(front_card_idx, dtype=torch.long, device=dev).clamp(0, T14.N_CARD - 1)
+        cidx_np = cidx.detach().cpu().numpy()
+        has_c = cidx > 0
+        kind_t = torch.as_tensor(T14.CARD_KIND_V14[cidx_np], dtype=torch.long, device=dev)
+        t_guard = has_c & torch.as_tensor(T14.CARD_USABLE_IN_GUARD_V14[cidx_np] != 0, dtype=torch.bool, device=dev)
+        t_invul = has_c & torch.as_tensor(
+            (T14.CARD_INVINCIBLE_V14[cidx_np] != 0) | (T14.CARD_IS_REVERSAL_V14[cidx_np] != 0),
+            dtype=torch.bool, device=dev,
+        )
+        t_air = has_c & ((kind_t == 1) | torch.as_tensor(T14.CARD_HAS_AIR_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev))
+        t_ground = has_c & ((kind_t == 1) | torch.as_tensor(T14.CARD_HAS_GROUND_ACT_V14[cidx_np] != 0, dtype=torch.bool, device=dev))
+    else:
+        t_guard = t_invul = t_air = t_ground = torch.ones_like(ready)
+
+    guard_ok = t_guard if sys_usable_in_guard is None else torch.as_tensor(sys_usable_in_guard, dtype=torch.bool, device=dev)
+    invul_ok = t_invul if has_invul_card is None else torch.as_tensor(has_invul_card, dtype=torch.bool, device=dev)
+    air_ok = t_air if has_air_card is None else torch.as_tensor(has_air_card, dtype=torch.bool, device=dev)
+    ground_ok = t_ground if has_ground_card is None else torch.as_tensor(has_ground_card, dtype=torch.bool, device=dev)
+
+    guard_only = guard_ok & (~ground_ok) & (~air_ok)
+    if is_airborne is not None:
+        airborne = torch.as_tensor(is_airborne, dtype=torch.bool, device=dev)
+        normal_ok = torch.where(airborne, air_ok, ground_ok)
+    else:
+        normal_ok = ground_ok
 
     guard_cancel_card = ready & in_blockstun & guard_ok
-    wakeup_reversal_card = ready & in_wakeup & invul_ok
-    hitstop_cancel_card = ready & hitstop_win
-    # Neutral card window strictly excludes blockstun, wakeup, hitstun, and attack animations so
-    # illegal card contexts (e.g., blockstun without a guard-cancel card) NEVER leak into neutral_card.
-    neutral_card = ready & (~in_blockstun) & (~in_wakeup) & (~in_attack) & (~in_hitstun)
+    wakeup_reversal_card = ready & in_wakeup & invul_ok & (~guard_only) & ground_ok
+    hitstop_cancel_card = ready & hitstop_win & (~guard_only) & normal_ok
+
+    # Neutral card window excludes blockstun, wakeup, hitstun, and attack animations; jump startup (6..8)
+    # requires air_ok; final actionable guard-recovery (in_blockstun & ff & 0x20) allows normal non-guard-only cards.
+    neutral_base = ready & (~in_blockstun) & (~in_wakeup) & (~in_attack) & (~in_hitstun)
+    neutral_main = neutral_base & (~guard_only) & torch.where(in_jump_startup, air_ok, normal_ok)
+    if me_frame_flags is not None:
+        can_act = (torch.as_tensor(me_frame_flags, dtype=torch.long, device=dev) & 0x20) != 0
+        block_rec_normal = ready & in_blockstun & can_act & (~guard_ok) & (~guard_only) & normal_ok
+        neutral_card = neutral_main | block_rec_normal
+    else:
+        neutral_card = neutral_main
+
+    eff_ready = ready & (neutral_card | guard_cancel_card | wakeup_reversal_card | hitstop_cancel_card)
 
     return dict(
-        card_ready=ready,
+        card_ready=eff_ready,
         neutral_card=neutral_card,
         guard_cancel_card=guard_cancel_card,
         wakeup_reversal_card=wakeup_reversal_card,
@@ -1193,12 +1240,19 @@ def ppo_v14_adapter_step(
     rd = torch.zeros(B, Tn, dtype=torch.bool, device=dev) if round_done is None else round_done.bool()
     md = torch.zeros(B, Tn, dtype=torch.bool, device=dev) if match_done is None else match_done.bool()
 
-    # 1. Compute dual-horizon GAE if not pre-supplied
+    # 1. Compute dual-horizon GAE if not pre-supplied (save v_denorm0 for P1-1 PopArt frame alignment!)
+    v_denorm0 = None
     if "adv" in rollout_batch and "ret_tac" in rollout_batch and "ret_mat" in rollout_batch:
         adv = rollout_batch["adv"]
         ret_tac = rollout_batch["ret_tac"]
         ret_mat = rollout_batch["ret_mat"]
         old_v_norm = rollout_batch.get("old_v_norm")
+        old_v_denorm = rollout_batch.get("old_v_denorm")
+        if old_v_denorm is not None:
+            v_denorm0 = old_v_denorm.detach()
+        elif old_v_norm is not None:
+            with torch.no_grad():
+                v_denorm0 = adapter.critic.popart.denormalize(old_v_norm)
     else:
         with torch.no_grad():
             v_denorm0, old_v_norm, _, _ = adapter.forward_critic_chunk(
@@ -1225,29 +1279,38 @@ def ppo_v14_adapter_step(
             )
             adv, ret_tac, ret_mat = gae.adv, gae.ret_tac, gae.ret_mat
 
-    # 2. Output-preserving PopArt stat update BEFORE gradient step (on alive frames)
+    # 2. Output-preserving PopArt stat update BEFORE gradient step (on alive frames), then
+    #    re-project v_denorm0 into the NEW (mu, sigma) coordinate frame so clipped VF loss is exact (P1-1)!
     alive_m = rollout_batch.get("alive")
     if update_popart:
         ret_pair = torch.stack((ret_tac.reshape(-1), ret_mat.reshape(-1)), dim=-1)
         adapter.critic.popart.update_stats(ret_pair, mask=alive_m)
+        if v_denorm0 is not None:
+            with torch.no_grad():
+                old_v_norm = adapter.critic.popart.normalize(v_denorm0)
+    elif old_v_norm is None and v_denorm0 is not None:
+        with torch.no_grad():
+            old_v_norm = adapter.critic.popart.normalize(v_denorm0)
 
     # 3. Differentiable Actor chunk forward + Anchor prior forward (no_grad)
+    actor_in = (
+        rollout_batch["actor_seq"]
+        if isinstance(rollout_batch["actor_seq"], dict)
+        else adapter.unpack_actor(torch.as_tensor(rollout_batch["actor_seq"]))
+    )
+    char_idx_bt = actor_in["ids"][..., 2]
+
     feat, _, _, _, _ = adapter.forward_actor_chunk(
-        rollout_batch["actor_seq"],
+        actor_in,
         h_fast0=rollout_batch.get("h_fast0"),
         h_slow0=rollout_batch.get("h_slow0"),
         round_done=rd,
         match_done=md,
         batch_first=True,
     )
-    pol_heads = adapter.ar_heads(feat, acts[..., 0], acts[..., 1], acts[..., 2])
+    pol_heads = adapter.ar_heads(feat, acts[..., 0], acts[..., 1], acts[..., 2], char_idx=char_idx_bt)
 
     with torch.no_grad():
-        actor_in = (
-            rollout_batch["actor_seq"]
-            if isinstance(rollout_batch["actor_seq"], dict)
-            else adapter.unpack_actor(torch.as_tensor(rollout_batch["actor_seq"]))
-        )
         x_tb = {k: v.transpose(0, 1).contiguous() for k, v in actor_in.items()}
         r_res = torch.zeros(Tn, B, dtype=torch.bool, device=dev)
         m_res = torch.zeros(Tn, B, dtype=torch.bool, device=dev)
@@ -1262,7 +1325,7 @@ def ppo_v14_adapter_step(
             match_resets=m_res,
         )
         a_feat = a_feat_tb.transpose(0, 1)
-        anc_heads = anchor_actor.ar_heads(a_feat, acts[..., 0], acts[..., 1], acts[..., 2])
+        anc_heads = anchor_actor.ar_heads(a_feat, acts[..., 0], acts[..., 1], acts[..., 2], char_idx=char_idx_bt)
 
     # 4. Differentiable Independent Lag=0 CTDE Critic chunk forward
     _, v_norm, _, _ = adapter.forward_critic_chunk(

@@ -21,7 +21,7 @@ struct Frame {u16 weather,count,displayedWeather,weatherCounter,sceneId,subMode;
 //      followed by min(nHurt,5) hurt boxes, min(nAttack,5) attack boxes and one more box per set bit of attackRot
 //   4. Optional ExtNet (8B) when flags & extNet
 //   5. Optional ExtConfirmed (5B) when flags & extConfirmed (only together with extNet)
-//   6. Optional ExtPlayerV14[2] (2 * 51B) when flags & extV14
+//   6. Optional ExtPlayerV14[2] (2 * 62B) when flags & extV14
 struct ExtBox {int32_t left,top,right,bottom;};
 struct ExtHead {u32 time; u8 stage,stage2,bgm,flags; u16 total[2],sent[2];};
 struct ExtPlayer {
@@ -62,9 +62,13 @@ struct ExtPlayerV14 {
  u8  handCardUsed;           // +0x60C: hand.handCardUsed (used/discarded card count, clamped 0..255)
  u8  hasSpotlight;           // +0x4CD: Calm weather spotlight visual indicator (0/1)
  i16 confusionTimer;         // +0x524: confusionDebuffTimer (visual confusion state)
- u32 magicPotionTimer;       // +0x848: float magicPotionTimeLeft (raw IEEE-754 bits, f32)
- i16 stopwatchTimer;         // +0x84C: short stopwatchTimeLeft
+ u32 magicPotionTimer;       // +0x848: float magicPotionTimeLeft (raw IEEE-754 bits, f32; frames, starts 360.0f, -1.0f/frame)
+ i16 stopwatchTimer;         // +0x84C: short stopwatchTimeLeft (frames, starts 50)
  u8  skillLevelsRaw[16];     // +0x6A4: effectiveSkillLevel[16] (distinct from +0x6C4 skilledSkillLevel)
+ u8  chargedAttack;          // +0x7F4: bool chargedAttack (guard-crush 6A/3A telegraph; 0/1)
+ i16 redHp;                  // +0x498: short redHP (HUD recoverable red HP, 0..10000)
+ u32 flightSpeed;            // +0x7DC: float flightSpeed (raw IEEE-754 bits, f32, px/frame; true +0x7DC)
+ u32 flightAngle;            // +0x7E0: float flightAngle (raw IEEE-754 bits, f32, degrees -180..+180; true +0x7E0)
  // --- CTDE Critic-only fields (ZERO Actor access; training/SMDP-only) ---
  i16 meleeInvulTimer;        // +0x51C: CTDE-only
  i16 grabInvulTimer;         // +0x51E: CTDE-only
@@ -79,7 +83,7 @@ struct ExtPlayerV14 {
 constexpr u8 extV14=0x10;
 constexpr unsigned extObjCap=256; // per player (the frame packet above stops at 128 for both players together)
 #pragma pack(pop)
-static_assert(sizeof(ExtBox)==16 && sizeof(ExtHead)==16 && sizeof(ExtPlayer)==528 && sizeof(ExtObj)==56 && sizeof(ExtNet)==8 && sizeof(ExtConfirmed)==5 && sizeof(ExtPlayerV14)==51);
+static_assert(sizeof(ExtBox)==16 && sizeof(ExtHead)==16 && sizeof(ExtPlayer)==528 && sizeof(ExtObj)==56 && sizeof(ExtNet)==8 && sizeof(ExtConfirmed)==5 && sizeof(ExtPlayerV14)==62);
 static_assert(std::endian::native==std::endian::little);
 static_assert(sizeof(Header)==16 && sizeof(Hello)==4 && sizeof(Input)==3 && sizeof(Control)==1);
 static_assert(sizeof(DualInput)==6 && sizeof(Player)==65 && sizeof(Obj)==30 && sizeof(Frame)==149);

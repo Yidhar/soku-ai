@@ -36,6 +36,10 @@ def _sample_v14_players():
         magic_potion_timer=240.5,
         stopwatch_timer=95,
         skill_levels_raw=bytes(i % 5 for i in range(16)),
+        charged_attack=1,
+        red_hp=8250,
+        flight_speed=11.5,
+        flight_angle=-45.0,
         melee_invul_timer=12,
         grab_invul_timer=8,
         projectile_invul_timer=-1,
@@ -54,6 +58,10 @@ def _sample_v14_players():
         magic_potion_timer=0.0,
         stopwatch_timer=0,
         skill_levels_raw=bytes([4] + [0] * 14 + [2]),
+        charged_attack=0,
+        red_hp=10000,
+        flight_speed=0.0,
+        flight_angle=135.0,
         melee_invul_timer=0,
         grab_invul_timer=15,
         projectile_invul_timer=30,
@@ -68,15 +76,17 @@ def _sample_v14_players():
 
 
 # ---------------------------------------------------------------------------------------------------
-# 1. C++ Bridge & Wire EXT_V14
+# 1. C++ Bridge, Wire EXT_V14 & build_cache_blocks / blocks_v13 Round-Trip
 # ---------------------------------------------------------------------------------------------------
 
 def test_wire_v14_struct_sizes_fairness_partition_and_round_trip():
     assert w.EXT_V14 == 0x10
-    assert w.EXT_PLAYER_V14.size == 51
+    assert w.EXT_PLAYER_V14.size == 62
     all_fields = {f.name for f in dataclasses.fields(w.ExtPlayerV14)}
     fair = set(w.EXT_V14_ACTOR_FAIR_FIELDS)
     ctde = set(w.EXT_V14_CTDE_ONLY_FIELDS)
+    assert len(fair) == 11 and len(ctde) == 9
+    assert {"charged_attack", "red_hp", "flight_speed", "flight_angle"}.issubset(fair)
     assert fair.isdisjoint(ctde)
     assert fair | ctde == all_fields
 
@@ -89,7 +99,7 @@ def test_wire_v14_struct_sizes_fairness_partition_and_round_trip():
     # EXT_OBJ_V2 | EXT_V14 (no net)
     e_v14 = replace(base_v1, flags=w.EXT_OBJ_V2 | w.EXT_V14, v14=v14_pair)
     raw_v14 = w.encode_ext(e_v14)
-    assert len(raw_v14) == len(raw_v1) + 2 * 51
+    assert len(raw_v14) == len(raw_v1) + 2 * 62
     assert w.decode_ext(9, raw_v14[16:]) == e_v14
 
     # EXT_OBJ_V2 | EXT_NET | EXT_CONFIRMED | EXT_V14
@@ -97,7 +107,7 @@ def test_wire_v14_struct_sizes_fairness_partition_and_round_trip():
                    giuroll=3, is_host=1, confirmed_frame=495, confirmed_count=0)
     e_full = replace(base_v1, flags=w.EXT_OBJ_V2 | w.EXT_NET | w.EXT_CONFIRMED | w.EXT_V14, net=net, v14=v14_pair)
     raw_full = w.encode_ext(e_full)
-    assert len(raw_full) == len(raw_v1) + 8 + 5 + 2 * 51
+    assert len(raw_full) == len(raw_v1) + 8 + 5 + 2 * 62
     assert w.decode_ext(9, raw_full[16:]) == e_full
 
     # Kind-7 ConfirmedFrame with EXT_V14
@@ -150,12 +160,147 @@ def test_bridge_cpp_offsets_and_flight_timer_fix():
         "reinterpret_cast<S::v2::Player&>(c).flightTimer" not in src
     assert "rd<i16>(raw,0x7D6)" in src
     assert "rd<i16>(raw,0x522)" in src
-    # Verify all required V14 memory offsets and compile-time static_assert proofs
+    # Verify all required V14 + P2-4 memory offsets and compile-time static_assert proofs
     for off in ("0x5C0", "0x60C", "0x4CD", "0x524", "0x848", "0x84C", "0x6A4",
+                "0x7F4", "0x498", "0x7DC", "0x7E0",
                 "0x51C", "0x51E", "0x520", "0x188", "0x4C8", "0x800", "0x4D4", "0x74C", "0x4A6"):
         assert off in src, f"missing offset {off} in bridge.cpp"
+    for proof in (
+        "offsetof(S::CharacterManager,chargedAttack)==0x7F4",
+        "offsetof(S::v2::Player,redHP)==0x498",
+        "offsetof(S::v2::Player,flightSpeed)-0x10==0x7DC",
+        "offsetof(S::v2::Player,flightAngle)-0x10==0x7E0",
+        "offsetof(S::v2::Player,chargedAttack)-0x10==0x7F4",
+        "sizeof(S::KeyInput)==0x28",
+    ):
+        assert proof in src, f"missing static_assert proof {proof} in bridge.cpp"
     # Fairness check: bridge never reads undrawn deck card IDs (only scalar deck.size at +0x5C0)
     assert "deckInfo.deck[" not in src and "deckInfo.deck.at" not in src
+
+
+def test_build_cache_blocks_ext_v14_and_legacy_round_trip(tmp_path):
+    """P0-1 + P2-4 end-to-end round-trip: scripts/build_cache_blocks.py -> blocks_v13.Block
+    covers EXT_V14, EXT_NET|EXT_CONFIRMED|EXT_V14, mixed v14/v2 blocks, AND legacy extcols_v1 blocks."""
+    import sys
+    sys.path.insert(0, str(REPO / "scripts"))
+    import build_cache_blocks as bcb  # noqa: E402
+    from soku_ai import blocks_v13 as b13  # noqa: E402
+
+    shards_dir = tmp_path / "shards"
+    ext_dir = tmp_path / "ext"
+    out_v14 = tmp_path / "out_v14"
+    out_v1 = tmp_path / "out_v1"
+    shards_dir.mkdir()
+    ext_dir.mkdir()
+
+    def _write_match(stem, frames, exts, p1_char=0, p2_char=5, pids=(101, 202)):
+        wbuf = bytearray()
+        woff = [0]
+        for fr in frames:
+            wbuf.extend(w.encode(fr))
+            woff.append(len(wbuf))
+        np.savez(
+            shards_dir / f"{stem}.npz",
+            wire=np.frombuffer(wbuf, dtype=np.uint8),
+            offsets=np.asarray(woff, dtype=np.int64),
+            match_id=stem,
+            p1_char=p1_char,
+            p2_char=p2_char,
+            p1_elo=1800.0,
+            p2_elo=1750.0,
+            elo=1800,
+            side=0,
+            p1_pid=pids[0],
+            p2_pid=pids[1],
+            wire_version=w.VERSION,
+            winner="p1",
+            source_rep=f"{stem}.rep",
+        )
+        ebuf = bytearray()
+        eoff = [0]
+        for ex in exts:
+            ebuf.extend(w.encode_ext(ex))
+            eoff.append(len(ebuf))
+        np.savez(
+            ext_dir / f"{stem}.npz",
+            ext=np.frombuffer(ebuf, dtype=np.uint8),
+            offsets=np.asarray(eoff, dtype=np.int64),
+        )
+
+    v14_pair = _sample_v14_players()
+    obj0 = w.ExtObject(
+        id=0x11223344, x=500.0, y=40.0, vx=4.5, vy=-1.5, frame=12, image=314,
+        frame_flags=0, attack_flags=0x42000E, action=849, hp=100, hitstop=0, direction=1,
+        n_attack=1, n_hurt=1, hurt_rot=0, attack_rot=1, active=1,
+        hurt=((490, -80, 510, 0),), attack=((500, -70, 540, -10),), attack_rot_box=((-5, -5, 5, 5),),
+        collision_type=0, collision_limit=1, prev_collision_type=0, prev_collision_limit=1,
+        graze_counter=0, projectile_hits=0,
+    )
+    ep0 = w.ExtFighter(frame=7, image=100, frame_flags=0x21, attack_flags=0, hitstop=2,
+                       card_count=3, card_gauge=250, skills=bytes([0, 2, 4] + [255] * 13),
+                       card_cost=(1, 2, 3, 65535, 65535), key_valid=1, tail_len=4)
+    ep1 = w.ExtFighter(frame=15, image=200, frame_flags=0x01, attack_flags=0x400000, hitstop=0,
+                       card_count=2, card_gauge=120, skills=bytes([1] + [255] * 15),
+                       card_cost=(2, 4, 65535, 65535, 65535), key_valid=1, tail_len=4)
+
+    # Match 1: EXT_OBJ_V2 | EXT_V14 (4 frames)
+    f1 = [w.Frame(seq=i + 1, weather=0, players=(w.Fighter(x=400 + i, character=0, flight=15),
+                                                 w.Fighter(x=800 - i, face=-1, character=5, flight=0))) for i in range(4)]
+    e1 = [w.Ext(seq=i + 1, time=100 + i, stage=1, stage2=1, bgm=2, flags=w.EXT_OBJ_V2 | w.EXT_V14,
+                players=(ep0, ep1), objects=((obj0,) if i == 1 else (), ()),
+                object_totals=(1 if i == 1 else 0, 0), v14=v14_pair) for i in range(4)]
+    _write_match("m01_v14", f1, e1, p1_char=0, p2_char=5)
+
+    # Match 2: EXT_OBJ_V2 | EXT_NET | EXT_CONFIRMED | EXT_V14 (3 frames)
+    net = w.ExtNet(local_delay=2, spec_frames=3, rollback_depth=1, rollbacks=1, stall_ticks=0,
+                   giuroll=3, is_host=1, confirmed_frame=198, confirmed_count=0)
+    f2 = [w.Frame(seq=i + 1, weather=13, players=(w.Fighter(x=500, character=3), w.Fighter(x=700, face=-1, character=18)))
+          for i in range(3)]
+    e2 = [w.Ext(seq=i + 1, time=200 + i, flags=w.EXT_OBJ_V2 | w.EXT_NET | w.EXT_CONFIRMED | w.EXT_V14,
+                players=(ep0, ep1), objects=((), ()), object_totals=(0, 0), net=net, v14=v14_pair) for i in range(3)]
+    _write_match("m02_net_v14", f2, e2, p1_char=3, p2_char=18)
+
+    # Match 3: Legacy EXT_OBJ_V2 only (no EXT_V14, 3 frames)
+    f3 = [w.Frame(seq=i + 1, weather=0, players=(w.Fighter(x=450, character=1), w.Fighter(x=750, face=-1, character=4)))
+          for i in range(3)]
+    e3 = [w.Ext(seq=i + 1, time=300 + i, flags=w.EXT_OBJ_V2, players=(ep0, ep1), objects=((), ()),
+                object_totals=(0, 0), v14=None) for i in range(3)]
+    _write_match("m03_legacy", f3, e3, p1_char=1, p2_char=4)
+
+    # 1) Mixed block with EXT_V14 + EXT_NET|EXT_CONFIRMED|EXT_V14 + legacy -> format "extcols_v2"
+    rep = bcb.build_block(REPO, "blk_v14", ["m01_v14", "m02_net_v14", "m03_legacy"],
+                          shards_dir, ext_dir, out_v14, workers=1, nondet=set(), check=50)
+    assert rep["format"] == b13.FORMAT_V2 and rep["has_v14"] is True
+    assert rep["with_ext"] == 3 and rep["with_v14"] == 2 and rep["roundtrip_frames"] == 10
+
+    blk = b13.Block(out_v14 / "blk_v14", mmap=False)
+    assert blk.format == b13.FORMAT_V2 and blk.has_v14 is True and blk.x.has_v14 is True
+    assert blk.x.v14_ok.tolist() == [True] * 7 + [False] * 3
+    # Verify ALL 20 ExtPlayerV14 fields (including 4 new P2-4 fields) + zero-copy p_v14_* aliases
+    for fname in b13.V14_PLAYER_FIELDS:
+        arr = getattr(blk.x, "p_" + fname)
+        alias = getattr(blk.x, "p_v14_" + fname)
+        assert arr is alias
+        for s in (0, 1):
+            want = getattr(v14_pair[s], fname)
+            if fname == "skill_levels_raw":
+                want = np.frombuffer(want, dtype=np.uint8)
+            assert np.array_equal(arr[0, s], np.asarray(want, dtype=arr.dtype)), f"mismatch on p_{fname}[0,{s}]"
+            assert np.array_equal(arr[4, s], np.asarray(want, dtype=arr.dtype)), f"mismatch on net+v14 p_{fname}[4,{s}]"
+            assert np.all(arr[7:, s] == 0), f"legacy match frames must be zero for p_{fname}"
+    assert int(blk.x.p_charged_attack[0, 0]) == 1 and int(blk.x.p_charged_attack[0, 1]) == 0
+    assert int(blk.x.p_red_hp[0, 0]) == 8250 and int(blk.x.p_red_hp[0, 1]) == 10000
+    assert float(blk.x.p_flight_speed[0, 0]) == pytest.approx(11.5)
+    assert float(blk.x.p_flight_angle[0, 0]) == pytest.approx(-45.0)
+    assert float(blk.x.p_flight_angle[0, 1]) == pytest.approx(135.0)
+
+    # 2) Pure legacy block -> format "extcols_v1" still loads cleanly in blocks_v13.Block!
+    rep_v1 = bcb.build_block(REPO, "blk_v1", ["m03_legacy"],
+                             shards_dir, ext_dir, out_v1, workers=1, nondet=set(), check=10)
+    assert rep_v1["format"] == b13.FORMAT and rep_v1["has_v14"] is False
+    blk_v1 = b13.Block(out_v1 / "blk_v1", mmap=False)
+    assert blk_v1.format == b13.FORMAT and blk_v1.has_v14 is False and blk_v1.x.has_v14 is False
+    assert blk_v1.x.v14_ok.shape == (3,) and not blk_v1.x.v14_ok.any()
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -176,10 +321,15 @@ def test_cards_yoi_goshi_cost_zero():
 
 def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_path):
     assert t14.N_CARD == 483 == t13.N_CARD
-    assert t14.CARD_STATIC_DIM == 40
-    assert t14.CARD_SEM_V14.shape == (483, 40)
+    assert t14.CARD_STATIC_DIM == 62
+    assert t14.CARD_SEM_V14.shape == (483, 62)
     assert t14.CARD_SEM_V14.dtype == np.float32
-    assert t14.CARD_META_V14.shape == (483, 9)
+    assert t14.CARD_META_V14.shape == (483, 11)
+    assert t14.META_IS_COUNTER == 10
+    assert t14.CARD_HAS_GROUND_ACT_V14.shape == (483,)
+    assert t14.CARD_IS_COUNTER_V14.shape == (483,)
+    assert t14.CARD_HAS_GROUND_ACT_V14[0] == 0                           # row 0 = padding
+    assert t14.CARD_IS_COUNTER_V14[0] == 0                               # row 0 = padding
     assert not t14.CARD_SEM_V14[0].any()                                 # row 0 = padding
     assert np.array_equal(t14.CARD_KEYS, t13.CARD_KEYS)                  # identical row ids to V13
 
@@ -203,11 +353,18 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
         assert v14_c.sum() > 0, f"restored column {name} is all-zero"
         assert np.array_equal(v14_c, v13_c), f"restored column {name} diverged from V13"
 
-    # All 21/21 system cards hit exactly one split system bucket
+    # All 21/21 system cards hit exactly one split system bucket + 21 orthogonal sys_id_0..sys_id_20 one-hots
     bucket_cols = [col[f"sys_{b}"] for b in (
         "escape_wu", "guard_cancel", "shield_armor", "mobility_cancel", "buff_heal", "weather_toggle", "offense_trap"
     )]
     assert np.all(t14.CARD_SEM_V14[sys_rows][:, bucket_cols].sum(axis=1) == 1.0)
+    sys_id_cols = [col[f"sys_id_{i}"] for i in range(21)]
+    assert sys_id_cols == list(range(40, 61))
+    sys_ordered = [t14.card_row(0, i) for i in range(21)]
+    assert np.array_equal(t14.CARD_SEM_V14[sys_ordered][:, sys_id_cols], np.eye(21, dtype=np.float32))
+    assert not t14.CARD_SEM_V14[skill_rows][:, sys_id_cols].any()
+    assert not t14.CARD_SEM_V14[spell_rows][:, sys_id_cols].any()
+    assert len({tuple(t14.CARD_SEM_V14[r].tolist()) for r in sys_ordered}) == 21  # every system card distinct!
     assert t14.CARD_SEM_V14[t14.card_row(0, 0), col["sys_escape_wu"]] == 1.0
     assert t14.CARD_SEM_V14[t14.card_row(0, 0), col["sys_invincible"]] == 1.0
     assert t14.CARD_SEM_V14[t14.card_row(0, 12), col["sys_guard_cancel"]] == 1.0
@@ -215,6 +372,20 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
     assert t14.CARD_SEM_V14[t14.card_row(0, 13), col["sys_guard_cancel"]] == 1.0
     assert t14.CARD_SEM_V14[t14.card_row(0, 13), col["sys_usable_in_guard"]] == 1.0
     assert t14.CARD_SEM_V14[t14.card_row(0, 13), col["sys_invincible"]] == 1.0
+
+    # Addendum A: verified ground/air/guard legality for ALL 21 system cards (th123.exe:0x48a700) & 243 skills
+    for cid in range(21):
+        r = t14.card_row(0, cid)
+        if cid in (12, 13):
+            assert t14.CARD_HAS_GROUND_ACT_V14[r] == 0
+            assert t14.CARD_HAS_AIR_ACT_V14[r] == 0
+            assert t14.CARD_USABLE_IN_GUARD_V14[r] == 1
+        else:
+            assert t14.CARD_HAS_GROUND_ACT_V14[r] == 1
+            assert t14.CARD_HAS_AIR_ACT_V14[r] == 0
+            assert t14.CARD_USABLE_IN_GUARD_V14[r] == 0
+    assert np.all(t14.CARD_HAS_GROUND_ACT_V14[skill_rows] == 1)
+    assert np.all(t14.CARD_HAS_AIR_ACT_V14[skill_rows] == 1)
 
     # All 218/218 spells auto-populated and non-zero from game_knowledge_v2.npz!
     spell_pat_start = col["spell_has_air_act"]
@@ -226,15 +397,73 @@ def test_tables_v14_completeness_218_spells_11_restored_cols_and_rebuild(tmp_pat
     # Every spell gets exactly one mutually-exclusive primary type among melee / projectile / buff
     cat3 = t14.CARD_SEM_V14[spell_rows][:, [col["is_melee_spell"], col["is_projectile_spell"], col["is_buff_spell"]]]
     assert np.all(cat3.sum(axis=1) == 1.0)
-    # Iconic spell spot checks
+    # Iconic spell spot checks + P0-7 full semantic repair verification
     happou = t14.card_row(0, 206)  # Reimu Happou reversal
     assert t14.CARD_SEM_V14[happou, col["spell_ff_invul_startup"]] == 1.0
     assert t14.CARD_SEM_V14[happou, col["is_reversal_spell"]] == 1.0
     assert t14.CARD_INVINCIBLE_V14[happou] == 1 and t14.CARD_IS_REVERSAL_V14[happou] == 1
+    assert t14.CARD_SEM_V14[happou, col["spell_startup"]] == pytest.approx(0.0)
+
+    # P0-7 + Addendum A: Youmu 208 Rokkon (seq=0 pose=6 parry 0x38001) MUST be reversal == 1 AND is_counter_spell == 1!
+    rokkon = t14.card_row(5, 208)
+    assert col["is_counter_spell"] == 61
+    assert t14.CARD_SEM_V14[rokkon, col["is_reversal_spell"]] == 1.0
+    assert t14.CARD_IS_REVERSAL_V14[rokkon] == 1
+    assert t14.CARD_SEM_V14[rokkon, col["is_counter_spell"]] == 1.0
+    assert t14.CARD_IS_COUNTER_V14[rokkon] == 1
+    assert int(t14.CARD_IS_COUNTER_V14.sum()) == 1
+    assert int(t14.CARD_SEM_V14[:, col["is_counter_spell"]].sum()) == 1
+    for neg_ch, neg_cid in ((13, 208), (3, 209), (8, 205), (12, 204), (17, 208), (0, 206)):
+        nr = t14.card_row(neg_ch, neg_cid)
+        assert t14.CARD_IS_COUNTER_V14[nr] == 0
+        assert t14.CARD_SEM_V14[nr, col["is_counter_spell"]] == 0.0
+    assert t14.CARD_SEM_V14[t14.card_row(13, 208), col["is_buff_spell"]] == 1.0  # Iku 600f guard-cancel install buff
+    assert t14.CARD_SEM_V14[rokkon, col["spell_ff_postflash_invul"]] == pytest.approx(20.0 / 30.0)
+    assert t14.CARD_SEM_V14[rokkon, col["spell_startup"]] == pytest.approx(5.0 / 60.0)
+
+    # P0-7: Non-reversal spells & non-invul grabs MUST have is_reversal_spell == 0!
+    for ch, cid in (
+        (18, 200), (18, 201), (18, 214),  # Utsuho Mega/Giga Flare / Abyss Nova
+        (4, 203),                         # Patchouli Royal Flare
+        (1, 200), (1, 202), (1, 215),     # Marisa Master/Final Spark / Orreries
+        (2, 201), (2, 204),               # Sakuya Private Square / Sakuya's World
+        (9, 201), (9, 204), (9, 208),     # Suika non-invul grabs
+        (12, 201), (14, 201), (17, 209),  # Komachi / Tenshi / Meiling non-invul grabs
+    ):
+        r = t14.card_row(ch, cid)
+        assert t14.CARD_SEM_V14[r, col["is_reversal_spell"]] == 0.0, f"({ch},{cid}) falsely marked reversal"
+        assert t14.CARD_IS_REVERSAL_V14[r] == 0
+
+    # P0-7: Buff / install / time-stop / utility spells MUST be is_buff_spell == 1 and is_projectile_spell == 0!
+    for ch, cid in (
+        (0, 219), (1, 215), (2, 201), (2, 204), (2, 209), (2, 212),
+        (4, 205), (5, 202), (5, 205), (6, 208), (7, 219), (9, 205),
+        (10, 209), (10, 211), (13, 207), (14, 206), (18, 211), (18, 214),
+    ):
+        r = t14.card_row(ch, cid)
+        assert t14.CARD_SEM_V14[r, col["is_buff_spell"]] == 1.0, f"({ch},{cid}) must be is_buff_spell=1"
+        assert t14.CARD_SEM_V14[r, col["is_projectile_spell"]] == 0.0, f"({ch},{cid}) must NOT be projectile"
+    assert int(t14.CARD_SEM_V14[spell_rows, col["is_buff_spell"]].sum()) >= 20
+
+    # P0-7: Unified pre-flash spell_startup scale across has_attack==1 (Mirai 10f, Rokkon 5f) & has_attack==0 (Marisa 200 8f, Royal Flare 33f)
     mirai = t14.card_row(5, 203)   # Youmu Mirai Eigouzan melee spell
     assert t14.CARD_SEM_V14[mirai, col["spell_has_attack"]] == 1.0
     assert t14.CARD_SEM_V14[mirai, col["is_melee_spell"]] == 1.0
     assert t14.CARD_SEM_V14[mirai, col["spell_damage"]] == pytest.approx(2.0)
+    assert t14.CARD_SEM_V14[mirai, col["spell_startup"]] == pytest.approx(10.0 / 60.0)
+    assert t14.CARD_SEM_V14[t14.card_row(1, 200), col["spell_startup"]] == pytest.approx(8.0 / 60.0)
+    assert t14.CARD_SEM_V14[t14.card_row(4, 203), col["spell_startup"]] == pytest.approx(33.0 / 60.0)
+
+    # P0-7 + Addendum A: Air-only spell Suwako 207 has CARD_HAS_GROUND_ACT_V14 == 0, CARD_HAS_AIR_ACT_V14 == 1;
+    # 19 neutral sys cards ground-only (1,0), 2 guard-only sys cards 12/13 (0,0), 243 skills (1,1).
+    suwako_207 = t14.card_row(19, 207)
+    assert t14.CARD_HAS_GROUND_ACT_V14[suwako_207] == 0
+    assert t14.CARD_HAS_AIR_ACT_V14[suwako_207] == 1
+    assert int(t14.CARD_HAS_GROUND_ACT_V14[spell_rows].sum()) == 217
+    assert int(t14.CARD_HAS_GROUND_ACT_V14[sys_rows].sum()) == 19
+    assert int(t14.CARD_HAS_AIR_ACT_V14[sys_rows].sum()) == 0
+    assert np.all(t14.CARD_HAS_GROUND_ACT_V14[skill_rows] == 1)
+    assert np.all(t14.CARD_HAS_AIR_ACT_V14[skill_rows] == 1)
 
     # Scalar card_row / act_row == vectorized card_index / act_index
     for ch in (0, 4, 5, 18, 19):
@@ -312,10 +541,23 @@ def test_weather_table_v14_split_effects_max_counter_and_aurora_fairness():
 
 def test_game_knowledge_v14_fflags_and_wakeup_helpers():
     kn = gk.knowledge()
-    assert gk.KB_PER_FIGHTER == 28 and gk.KB_PER_FIGHTER_V14 == 35
-    for b in (8, 9, 15, 16, 17, 18, 19):
-        assert b in gk.FIGHTER_FFLAG_BITS_V14
-        assert b not in gk.FIGHTER_FFLAG_BITS
+    # V13 KB_PER_FIGHTER untouched; V14 KB_PER_FIGHTER_V14 = 34 (14 V13 + 6 clean non-redundant V14 extra fflags)
+    assert gk.KB_PER_FIGHTER == 28 and gk.KB_PER_FIGHTER_V14 == 34
+    assert len(gk.FIGHTER_FFLAG_EXTRA_V14_SPECS) == 6
+    assert 8 not in gk.FIGHTER_FFLAG_BITS_V14 and 19 not in gk.FIGHTER_FFLAG_BITS_V14
+    assert 16 not in gk.FIGHTER_FFLAG_BITS_V14 and 17 not in gk.FIGHTER_FFLAG_BITS_V14
+
+    # P0-10: EVERY SINGLE V14 fighter fflag column must be active (>0 fighter poses) and pairwise distinct!
+    fmask = ((kn.keys >> 32) & 0xFFFF) < 800
+    ff_f = kn.rows[fmask, gk.P_FFLAGS].astype(np.int64) & 0xFFFFFFFF
+    col_vecs = []
+    for m in gk.FIGHTER_FFLAG_MASKS_V14:
+        vec = (ff_f & m) != 0
+        assert int(vec.sum()) > 0, f"dead V14 fighter fflag mask 0x{m:x}"
+        col_vecs.append(vec)
+    for i in range(len(col_vecs)):
+        for j in range(i + 1, len(col_vecs)):
+            assert not np.array_equal(col_vecs[i], col_vecs[j]), f"duplicate V14 fighter fflag columns {i} & {j}"
 
     # Batch == Python parity over 2000 random poses
     rng = np.random.default_rng(14)
@@ -330,39 +572,58 @@ def test_game_knowledge_v14_fflags_and_wakeup_helpers():
         valid.tolist(), ch.tolist(), ac.tolist(), sq.tolist(), po.tolist(),
         sub.tolist(), exact.tolist(), ef.tolist(), use.tolist()
     )))
-    assert v14_np.shape == (2000, 35) and np.array_equal(v14_np, v14_py)
-    # Check restored bits are actually populated in real .pat data (e.g. guardPoint / invul / armor bits)
-    all_ff = kn.rows[:, gk.P_FFLAGS].astype(np.int64) & 0xFFFFFFFF
-    restored_mask = sum(1 << b for b in gk.FIGHTER_FFLAG_EXTRA_V14)
-    hit_idx = np.nonzero(all_ff & restored_mask)[0][:16]
-    assert len(hit_idx) > 0
-    hch = kn.keys[hit_idx] >> 48
-    hac = (kn.keys[hit_idx] >> 32) & 0xFFFF
-    hsq = (kn.keys[hit_idx] >> 16) & 0xFFFF
-    hpo = kn.keys[hit_idx] & 0xFFFF
-    h_out = kn.fighter_v14(np.ones(len(hit_idx), bool), hch, hac, hsq, hpo,
-                           np.zeros(len(hit_idx), np.int64), np.ones(len(hit_idx), bool),
-                           np.zeros(len(hit_idx), np.int64), np.zeros(len(hit_idx), bool))
-    extra_cols = [8 + gk.FIGHTER_FFLAG_BITS_V14.index(b) for b in gk.FIGHTER_FFLAG_EXTRA_V14]
-    assert h_out[:, extra_cols].sum() > 0
+    assert v14_np.shape == (2000, 34) and np.array_equal(v14_np, v14_py)
 
-    # Wakeup & pose remaining helpers
-    # Non-wakeup action returns -1 from wakeup_remaining_frames, valid int from pose_seq_remaining
+    # Youmu 208 Rokkon parry pose (char=5, act=608, seq=0, pose=6, ff=0x38001) activates ff_parry_any!
+    parry_col = 8 + len(gk.FIGHTER_FFLAG_BITS) + gk.FIGHTER_FFLAG_EXTRA_V14.index("ff_parry_any")
+    y_np = kn.fighter_v14([True], [5], [608], [0], [6], [0], [True], [0], [False])
+    y_py = kn.fighter_rows_v14([(True, 5, 608, 0, 6, 0, True, 0, False)])
+    assert y_np[0, parry_col] == 1.0 and np.array_equal(y_np, y_py)
+
+    # P0-5: obj_is_melee_ever (+ batch)
+    for pair in ((3, 849), (3, 821), (15, 820), (4, 815), (16, 815), (10, 847)):
+        assert kn.obj_is_melee_ever(*pair) == 1 and gk.obj_is_melee_ever(*pair) == 1
+    for pair in ((0, 800), (1, 800), (1, 853), (7, 815), (10, 815), (18, 803), (3, 300), (-1, 849), (20, 849)):
+        assert kn.obj_is_melee_ever(*pair) == 0 and gk.obj_is_melee_ever(*pair) == 0
+    test_pairs = [(c, a) for c in (0, 1, 3, 4, 7, 10, 15, 16, 18, 19) for a in (300, 800, 803, 815, 820, 821, 847, 849, 853)]
+    tc, ta = (np.array(x, dtype=np.int64) for x in zip(*test_pairs))
+    got_b = kn.obj_is_melee_ever_batch(tc, ta)
+    got_s = np.array([kn.obj_is_melee_ever(c, a) for c, a in test_pairs], dtype=np.uint8)
+    assert np.array_equal(got_b, got_s) and np.array_equal(gk.obj_is_melee_ever_batch(tc, ta), got_s)
+
+    # P0-9: wakeup_final_seq_remaining (+ batch) — ONLY final non-looping seq of 197/198/199!
+    for c in range(20):
+        # Strictly -1 on KD actions 97, 98, 99
+        for kd_act in (97, 98, 99, 100, 300):
+            for s in (0, 1, 2, 3):
+                assert kn.wakeup_final_seq_remaining(c, kd_act, s, 0, 0) == -1
+        # Strictly positive on final seq of 197/198/199 and -1 on ALL earlier seqs!
+        for tech_act in (197, 198, 199):
+            s_last = kn._wakeup_final_seq[(c, tech_act)]
+            assert kn.wakeup_final_seq_remaining(c, tech_act, s_last, 0, 0) > 0
+            for s in range(s_last):
+                assert kn.wakeup_final_seq_remaining(c, tech_act, s, 0, 0) == -1
+    # Explicit spot checks: Utsuho 18|197 (s0=10, s1=40, s2=6) & Reimu 0|197 (s0=13, s1=loop, s2=19)
+    assert kn.wakeup_final_seq_remaining(18, 197, 0, 0, 0) == -1
+    assert kn.wakeup_final_seq_remaining(18, 197, 1, 0, 0) == -1
+    assert kn.wakeup_final_seq_remaining(18, 197, 2, 0, 0) == 6
+    assert kn.wakeup_final_seq_remaining(0, 197, 0, 0, 0) == -1
+    assert kn.wakeup_final_seq_remaining(0, 197, 1, 0, 0) == -1
+    assert kn.wakeup_final_seq_remaining(0, 197, 2, 0, 0) == 19
+
+    # Legacy wakeup_remaining_frames & pose_seq_remaining kept intact
     assert kn.pose_seq_remaining(18, 300, 0, 0, 0) == 32
     assert kn.pose_seq_remaining(18, 300, 0, 0, 4) == 28
     assert kn.wakeup_remaining_frames(18, 300, 0, 0, 0) == -1
-    # Multi-sequence deterministic tech roll (Utsuho 18|197: s0=10f, s1=40f, s2=6f -> total 56f)
     assert kn.wakeup_remaining_frames(18, 197, 0, 0, 0) == 56
     assert kn.wakeup_remaining_frames(18, 197, 1, 0, 0) == 46
     assert kn.wakeup_remaining_frames(18, 197, 2, 0, 0) == 6
-    # Looping tech roll (Reimu 0|197: s0->s1(loop)->s2(19f)): s0/s1 return -1, s2 returns 19..1
     assert kn.wakeup_remaining_frames(0, 197, 0, 0, 0) == -1
     assert kn.wakeup_remaining_frames(0, 197, 1, 0, 0) == -1
     assert kn.wakeup_remaining_frames(0, 197, 2, 0, 0) == 19
-    # Infinite KO lie-down (act 99 seq 2/3, act 100 seq 0) returns -1
     assert kn.wakeup_remaining_frames(0, 99, 2, 0, 0) == -1
     assert kn.wakeup_remaining_frames(0, 100, 0, 0, 0) == -1
-    # Batch == scalar parity on wakeup_remaining_frames
+    # Batch == scalar parity on pose_seq_remaining, wakeup_remaining_frames, AND wakeup_final_seq_remaining
     samples = [(c, a, s, 0, sb) for c in range(20) for a in (97, 98, 99, 197, 198, 199, 300)
                for s in (0, 1, 2, 3) for sb in (0, 1)]
     c_a, a_a, s_a, p_a, sb_a = (np.array(col, dtype=np.int64) for col in zip(*samples))
@@ -372,6 +633,10 @@ def test_game_knowledge_v14_fflags_and_wakeup_helpers():
     b_wu = kn.wakeup_remaining_frames_batch(c_a, a_a, s_a, p_a, sb_a)
     s_wu = np.array([kn.wakeup_remaining_frames(*x) for x in samples], dtype=np.int32)
     assert np.array_equal(b_wu, s_wu)
+    b_wuf = kn.wakeup_final_seq_remaining_batch(c_a, a_a, s_a, p_a, sb_a)
+    s_wuf = np.array([kn.wakeup_final_seq_remaining(*x) for x in samples], dtype=np.int32)
+    assert np.array_equal(b_wuf, s_wuf)
+    assert np.array_equal(gk.wakeup_final_seq_remaining_batch(c_a, a_a, s_a, p_a, sb_a), s_wuf)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -435,10 +700,11 @@ def test_persistent_pe_carrier9_and_v14_all_numpy_torch_scalar_parity():
     assert len(pe.CARRIER9_PAIRS) == 9
     assert len(pe.VERIFIED) == 22
     assert len(pe.COLLISION_ONLY) == 7
-    assert len(pe.V14_PAIRS) == 31
+    assert len(pe.STARTUP_CARRIERS_V14) == 6
+    assert len(pe.V14_PAIRS) == 36
 
     # Construct synthetic object rows covering: base 9, 13 verified additions, 7 COLLISION_ONLY, Reisen 10|847,
-    # and negative controls (own, already old, active=0, n_attack>0, ct!=0 for non-10|847).
+    # P0-5/P2-4 expanded Alice 3|849 + 5 new verified startup carriers, and negative controls.
     cases = [
         # (own, active, na, ct, lim, char, act, im, old, frame, ff, af, hurt, exp_c9, exp_v14)
         (False, 1, 0, 0, 0,  0, 817, 196, False, 10, 0x1080000, 0x42080F, 0, True,  True),   # Reimu base
@@ -458,18 +724,37 @@ def test_persistent_pe_carrier9_and_v14_all_numpy_torch_scalar_parity():
         (False, 1, 1, 0, 0, 10, 847, 350, False, 15, 0,         0,        0, False, False),  # n_attack>0 already live
         (False, 1, 0, 0, 0, 10, 847, 350, True,  15, 0,         0,        0, False, False),  # already in old
         (False, 0, 0, 0, 0, 10, 847, 350, False, 15, 0,         0,        0, False, False),  # inactive
-        # Alice 3|849 (f5A/66A Shanghai melee doll) rushing startup body: v14_all ONLY (never carrier9_v1)
-        (False, 1, 0, 0, 0,  3, 849, 314, False,  1, 0,         0x42000E, 0, False, True),   # im=314 fr=1 -> PE!
-        (False, 1, 0, 0, 0,  3, 849, 315, False,  2, 0,         0x42000E, 0, False, True),   # im=315 fr=2 -> PE!
-        (False, 1, 0, 0, 0,  3, 849, 316, False,  8, 0,         0x42000E, 0, False, True),   # im=316 fr=8 -> PE!
+        # Alice 3|849 expanded Shanghai startup covering 100% of 301/302/304/307/408/418 (v14_all ONLY)
+        (False, 1, 0, 0, 0,  3, 849, 314, False,  1, 0,         0x42000E, 0, False, True),   # 301/408 im=314 lim=0
+        (False, 1, 0, 0, 1,  3, 849, 294, False,  3, 0,         0x42000E, 0, False, True),   # 302/307 im=294 lim=1
+        (False, 1, 0, 0, 1,  3, 849, 316, False,  4, 0,         0x42000E, 0, False, True),   # 304 im=316 lim=1
+        (False, 1, 0, 0, 0,  3, 849, 315, False,  2, 0,         0x42000E, 0, False, True),   # im=315 lim=0
+        (False, 1, 0, 0, 0,  3, 849, 323, False, 15, 0x42,      0x404,    0, False, True),   # 418 (66C) real ff=0x42
+        (False, 1, 0, 0, 0,  3, 849, 323, False, 20, 0,         0x404,    0, False, True),   # 418 (66C) ff=0 fr=20
+        (False, 1, 0, 0, 0,  3, 849, 322, False,  5, 0x42,      0x404,    0, False, True),   # 418 im=322
+        (False, 1, 0, 0, 0,  3, 849, 323, False, 21, 0x42,      0x404,    0, False, False),  # 418 frame > 20 excluded
+        (False, 1, 0, 0, 0,  3, 849, 195, False,  5, 0x42,      0x404,    0, False, False),  # 418 spark im=195 excluded
         (False, 1, 0, 0, 0,  3, 849, 196, False,  1, 0,         0x42000E, 0, False, False),  # sparks im=196 excluded
         (False, 1, 0, 0, 0,  3, 849, 360, False,  1, 0,         0x42000E, 0, False, False),  # anchor im=360 excluded
         (False, 1, 0, 0, 0,  3, 849, 314, False,  9, 0,         0x42000E, 0, False, False),  # frame > 8 excluded
         (False, 1, 0, 1, 0,  3, 849, 314, False,  1, 0,         0x42000E, 0, False, False),  # ct != 0 excluded
-        (False, 1, 0, 0, 1,  3, 849, 314, False,  1, 0,         0x42000E, 0, False, False),  # limit != 0 excluded
+        (False, 1, 0, 0, 2,  3, 849, 314, False,  1, 0,         0x42000E, 0, False, False),  # limit not in {0,1} excluded
         (False, 1, 0, 0, 0,  3, 849, 314, False,  1, 0,         0x42000E, 1, False, False),  # hurt != 0 excluded
         (False, 1, 0, 0, 0,  3, 849, 314, False,  1, 0x40,      0x42000E, 0, False, False),  # ff != 0 excluded
         (False, 1, 0, 0, 0,  3, 849, 314, False,  1, 0,         0,        0, False, False),  # af != 0x42000e excluded
+        # New verified V14 startup carriers (never carrier9_v1, zero harmless sparkles!)
+        (False, 1, 0, 0, 1,  3, 821, 316, False,  3, 0,         0x42000E, 0, False, True),   # Alice 3|821 startup
+        (False, 1, 0, 0, 1,  3, 821, 196, False,  3, 0,         0x42000E, 0, False, False),  # Alice 3|821 spark excluded
+        (False, 1, 0, 0, 0,  4, 815, 387, False,  5, 0,         0,        0, False, True),   # Patchouli 4|815 pre-eruption
+        (False, 1, 0, 0, 0,  4, 815, 387, False,  5, 0,         0x830C0E, 0, False, False),  # Patchouli 4|815 debris excluded
+        (False, 1, 0, 0, 5,  7, 815, 182, False, 10, 0x1C00000, 0x1410C0E, 0, False, True),  # Yuyuko 7|815 beam startup
+        (False, 1, 0, 0, 5,  7, 815, 184, False, 12, 0,         0,        0, False, True),   # Yuyuko 7|815 warning line
+        (False, 1, 0, 0, 5,  7, 815, 184, False, 25, 0,         0,        0, False, False),  # Yuyuko 7|815 post-fire excluded
+        (False, 1, 0, 0, 10, 10, 815, 214, False, 1, 1,         0,        0, False, True),   # Reisen 10|815 beam startup
+        (False, 1, 0, 0, 10, 10, 815, 261, False, 15, 1,        0,        0, False, True),   # Reisen 10|815 telegraph
+        (False, 1, 0, 0, 10, 10, 815, 214, False, 6, 1,         0,        0, False, False),  # Reisen 10|815 fr>5 excluded
+        (False, 1, 0, 0, 0, 18, 803, 187, False, 20, 0x1000000, 0x43000F, 0, False, True),   # Utsuho 18|803 sunball orb
+        (False, 1, 0, 0, 0, 18, 803, 188, False, 10, 0,         0,        0, False, False),  # Utsuho 18|803 sparkles excluded!
     ]
     N = len(cases)
     own = np.array([c[0] for c in cases], dtype=bool)
@@ -514,6 +799,84 @@ def test_persistent_pe_carrier9_and_v14_all_numpy_torch_scalar_parity():
     # Legacy items (0, 1) ALWAYS win even though extra item 2 is closer; cap=3 admits {0, 1, 2}
     assert sel_np.tolist() == [True, True, True, False, False]
     assert np.array_equal(sel_np, sel_pt.numpy()) and np.array_equal(rnk_np, rnk_pt.numpy())
+
+
+def test_persistent_pe_own_setup_mask_and_scalar_parity():
+    """Addendum A: own_setup_mask (numpy + torch) == own_setup_one across own verified setups & negative controls."""
+    cases = [
+        # (own, active, na, ct, lim, char, act, im, frame, ff, af, hurt, exp_c9, exp_v14)
+        # Base 9 (carrier9_v1 + v14_all)
+        (True,  1, 0, 0, 0,  0, 817, 196, 10, 0x1080000, 0x42080F, 0, True,  True),   # Reimu 0|817
+        (True,  1, 0, 0, 0,  3, 805, 308, 10, 0,         0x42000E, 1, True,  True),   # Alice 3|805 placed doll
+        (True,  1, 0, 0, 0,  3, 858, 315, 10, 0,         0,        0, True,  True),   # Alice 3|858 doll
+        (True,  1, 0, 0, 1,  4, 827, 402, 10, 0,         0,        0, True,  True),   # Patchouli 4|827
+        (True,  1, 0, 0, 0,  8, 822, 303, 10, 0,         0,        0, True,  True),   # Yukari 8|822
+        (True,  1, 0, 0, 0,  8, 858, 303, 10, 0,         0,        0, True,  True),   # Yukari 8|858
+        (True,  1, 0, 0, 0, 12, 827, 223, 10, 1,         0,        0, True,  True),   # Komachi 12|827 blue spirit
+        (True,  1, 0, 0, 0, 12, 855, 223, 10, 1,         0,        0, True,  True),   # Komachi 12|855 spirit
+        (True,  1, 0, 0, 0, 13, 817, 272, 10, 0,         0,        0, True,  True),   # Iku 13|817
+        # v14_all additions
+        (True,  1, 0, 0, 1,  3, 817, 337, 10, 0,         0,        0, False, True),   # Alice 3|817 blast doll
+        (True,  1, 0, 0, 0,  3, 849, 314,  2, 0,         0x42000E, 0, False, True),   # Alice 3|849 Shanghai startup
+        (True,  1, 0, 0, 1,  3, 821, 316,  3, 0,         0x42000E, 0, False, True),   # Alice 3|821 Hourai startup
+        (True,  1, 0, 0, 0,  3, 815, 100,  5, 0,         0,        0, False, True),   # Alice 3|815 COLLISION_ONLY
+        (True,  1, 0, 0, 0,  3, 853, 100,  5, 0,         0,        0, False, True),   # Alice 3|853 COLLISION_ONLY
+        (True,  1, 0, 0, 0,  4, 815, 387,  5, 0,         0,        0, False, True),   # Patchouli 4|815
+        (True,  1, 0, 0, 0,  8, 851, 412, 10, 0,         0,        0, False, True),   # Yukari 8|851 mark
+        (True,  1, 0, 0, 0,  8, 820, 100,  5, 0,         0,        0, False, True),   # Yukari 8|820 COLLISION_ONLY
+        (True,  1, 0, 0, 0, 12, 821, 311, 10, 1,         0,        0, False, True),   # Komachi 12|821 mist
+        (True,  1, 0, 0, 0, 12, 861, 311, 10, 1,         0,        0, False, True),   # Komachi 12|861 mist
+        (True,  1, 0, 0, 0, 15, 817, 414, 10, 1,         0,        0, False, True),   # Sanae 15|817
+        (True,  1, 0, 0, 0, 15, 827, 467, 10, 0x40,      0,        2, False, True),   # Sanae 15|827 device
+        (True,  1, 0, 0, 0, 15, 825, 205, 10, 0x40,      0,        0, False, True),   # Sanae 15|825 wind
+        (True,  1, 0, 0, 0, 19, 805, 642, 10, 0,         0x41000F, 0, False, True),   # Suwako 19|805 frog
+        (True,  1, 0, 0, 0, 19, 811, 155, 10, 1,         0,        0, False, True),   # Suwako 19|811 iron ring
+        (True,  1, 0, 2, 0, 10, 847, 777, 40, 0x20,      0,        1, False, True),   # Reisen 10|847 clone ct!=0
+        # Negative controls: enemy, inactive, n_attack>0, spent ct!=0, decorative sparkles
+        (False, 1, 0, 0, 0,  3, 805, 308, 10, 0,         0x42000E, 1, False, False),  # enemy never own_setup
+        (False, 1, 0, 0, 0, 10, 847, 350, 15, 0,         0,        0, False, False),  # enemy clone never own_setup
+        (True,  0, 0, 0, 0,  3, 805, 308, 10, 0,         0x42000E, 1, False, False),  # inactive
+        (True,  1, 1, 0, 0,  3, 805, 308, 10, 0,         0x42000E, 1, False, False),  # n_attack>0 (already live in is_setup)
+        (True,  1, 0, 1, 0, 12, 827, 223, 10, 1,         0,        0, False, False),  # spent ct!=0
+        (True,  1, 0, 0, 0,  3, 849, 196,  1, 0,         0x42000E, 0, False, False),  # spark im=196 excluded
+        (True,  1, 0, 0, 0,  3, 849, 360,  1, 0,         0x42000E, 0, False, False),  # anchor im=360 excluded
+        (True,  1, 0, 0, 0, 18, 803, 188, 10, 0,         0,        0, False, False),  # Utsuho sparkle excluded
+    ]
+    N = len(cases)
+    own = np.array([c[0] for c in cases], dtype=bool)
+    raw = np.zeros((N, 10), dtype=np.int64)
+    raw[:, 6] = [c[1] for c in cases]
+    raw[:, 7] = [c[2] for c in cases]
+    raw[:, 8] = [c[3] for c in cases]
+    raw[:, 9] = [c[4] for c in cases]
+    char = np.array([c[5] for c in cases], dtype=np.int64)
+    act = np.array([c[6] for c in cases], dtype=np.int64)
+    img = np.array([c[7] for c in cases], dtype=np.int64)
+    frame = np.array([c[8] for c in cases], dtype=np.int64)
+    ff = np.array([c[9] for c in cases], dtype=np.int64)
+    af = np.array([c[10] for c in cases], dtype=np.int64)
+    hurt = np.array([c[11] for c in cases], dtype=np.int64)
+
+    for setting, exp_idx in (("off", None), ("carrier9_v1", 12), ("v14_all", 13)):
+        exp = np.zeros(N, dtype=bool) if exp_idx is None else np.array([c[exp_idx] for c in cases], dtype=bool)
+        got_np = pe.own_setup_mask(own, raw, char, act, img, setting, frame=frame, ff=ff, af=af, hurt=hurt)
+        got_pt = pe.own_setup_mask(
+            torch.from_numpy(own), torch.from_numpy(raw), torch.from_numpy(char), torch.from_numpy(act),
+            torch.from_numpy(img), setting,
+            frame=torch.from_numpy(frame), ff=torch.from_numpy(ff), af=torch.from_numpy(af), hurt=torch.from_numpy(hurt),
+        ).numpy()
+        got_py = np.array([
+            pe.own_setup_one(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], setting, c[8], c[9], c[10], c[11])
+            for c in cases
+        ], dtype=bool)
+        assert np.array_equal(got_np, exp), f"own_setup {setting} numpy mismatch"
+        assert np.array_equal(got_pt, exp), f"own_setup {setting} torch mismatch"
+        assert np.array_equal(got_py, exp), f"own_setup {setting} scalar mismatch"
+
+    with pytest.raises(ValueError):
+        pe.own_setup_mask(own, raw, char, act, img, "bogus", frame=frame, ff=ff, af=af, hurt=hurt)
+    with pytest.raises(ValueError):
+        pe.own_setup_one(True, 1, 0, 0, 0, 3, 805, 308, "bogus")
 
 
 def test_object_triggers_v14_reisen_847_window():

@@ -14,10 +14,12 @@ Strict Actor vs CTDE Critic separation:
         `slot_valid=1` & `card_count`, zeroing `card_idx`, cost, static/dynamic semantics, setting `mv_masked=1`),
         reads `op_cards` from delayed `g_opp`, uses split V14 weather effects & per-weather max counter,
         and preserves Aurora masking on Actor.
-      * Structured `card_slots [N, 10, CARD_SLOT_DIM=54]` (`CARD_STATIC_DIM=40` + 14 dynamic cols) and
+      * Structured `card_slots [N, 10, CARD_SLOT_DIM=76]` (`CARD_STATIC_DIM=62` + 14 dynamic cols) and
         `card_global [N, 16]` (my/op gauge, count, HUD `deck_remaining/20`, publicly observed uses/discards).
-      * Objects (`E_ENEMY=24`, `E_BACK=32`, `OBJ_DIM=64`): includes `o("frame")` age + `raw7` natively,
-        `persistent_pe` `v14_all` admission, `trigger_rules_v14()`, and PB decorative-particle downweighting.
+      * Objects (`E_ENEMY=24`, `E_BACK=32`, `OBJ_DIM=69`): includes `o("frame")` age + `raw7` + `obj_is_melee_ever`
+        + 4-dim causal opponent-relative geometry (`opp_dx_ego`, `opp_dy`, `opp_dist`, `opp_near`) natively,
+        `persistent_pe` `v14_all` admission (enemy PE + own-setup PB tier 0), `trigger_rules_v14()`,
+        PB decorative-particle downweighting, and 5-dim causal own-setup summary in `rel` (`REL_DIM_V14=78`).
       * 48-dim causal `opp_profile` (`opponent_profile_v14`) and fair sparse event gate `slow_evt [N, 1]`.
   - `assemble_critic_v14(...)` builds lag=0 CTDE Critic-only observations:
       * Lag=0 self/opp/rel/weather/cards/objects, UNMASKED Mountain Vapor & UNMASKED Aurora!
@@ -31,6 +33,7 @@ import numpy as np
 from . import persistent_pe as PPE
 from . import tables_v14 as T
 from . import tail4 as T4
+from .env import DIR as _ENV_DIR
 from .assemble_v13 import (
     K_MAX,
     K_MAX_OLD,
@@ -53,9 +56,7 @@ from .assemble_v13 import (
     _slot_levels,
     dir_index,
     ego_key,
-    enemy_object_contact,
     guard_requirement,
-    hurt_extent,
     object_raw,
     opp_height_pred,
     pend_k_col,
@@ -86,8 +87,156 @@ from .weather_table import (
 E_ENEMY = 24
 E_BACK = 32
 EXTRA = 32
+EXTRA_K0 = 16
+EXTRA_LAG = 25
+EXTRA_LAG_HI = 26
+LAG_SCALE = 8.0
 AURORA_MASK = True
 OPP_SKILLS = "all"
+
+_DIR_TO_IDX_V14 = {d: i for i, d in enumerate(_ENV_DIR)}
+_EGO_DIR_LUT = np.zeros((3, 3), dtype=np.int64)
+for _di, (_dx, _dy) in enumerate(_ENV_DIR):
+    _EGO_DIR_LUT[_dx + 1, _dy + 1] = _di
+
+
+def gru_extra_v14(frame, side: int, ext_ok, K: int, lag: int = 0, prev_face=None, *, out=None) -> np.ndarray:
+    """Build 32-dim GRU extra input [1, 32] (float32) with P0-3 crossup face-flip zeroing.
+
+    Whenever `prev_face` is provided and non-zero and `frame.players[side].face != prev_face`,
+    `extra[0, :15]` (previous executed direction + buttons) is zeroed so a crossup facing flip
+    never feeds an inverted forward/back copycat cue into `gru_fast`.
+    Shared identically by `predict_v14.py` and `bc_v14.py`.
+    """
+    buf = np.zeros((1, EXTRA), dtype=np.float32) if out is None else out
+    buf.fill(0.0)
+    p = frame.players[int(side)]
+    cur_face = int(p.face)
+    face_flipped = (prev_face is not None) and (int(prev_face) != 0) and (cur_face != int(prev_face))
+    if not face_flipped:
+        ego = -1 if cur_face < 0 else 1
+        ex = int(p.kx) * ego
+        ex = -1 if ex < -1 else (1 if ex > 1 else ex)
+        ey = -1 if int(p.ky) < -1 else (1 if int(p.ky) > 1 else int(p.ky))
+        buf[0, _DIR_TO_IDX_V14.get((ex, ey), 0)] = 1.0
+        b_ex = int(p.buttons) & 0x3F
+        if b_ex:
+            for j in range(6):
+                if (b_ex >> j) & 1:
+                    buf[0, 9 + j] = 1.0
+    buf[0, 15] = 1.0 if float(ext_ok) > 0.5 else 0.0
+    kc = 0 if int(K) < 0 else (K_MAX if int(K) > K_MAX else int(K))
+    buf[0, EXTRA_K0 + kc] = 1.0
+    lag_i = max(int(lag or 0), 0)
+    buf[0, EXTRA_LAG] = float(lag_i) / LAG_SCALE
+    buf[0, EXTRA_LAG_HI] = 1.0 if lag_i > 4 else 0.0
+    return buf
+
+
+def gru_extra_v14_batch(kx, ky, buttons, face, ext_ok, K, lag=0, prev_face=None) -> np.ndarray:
+    """Vectorized float32 [N, 32] twin of `gru_extra_v14` with identical P0-3 crossup face-flip zeroing."""
+    kx_a = np.asarray(kx, dtype=np.int64)
+    N = len(kx_a)
+    out = np.zeros((N, EXTRA), dtype=np.float32)
+    if N == 0:
+        return out
+    ky_a = np.asarray(ky, dtype=np.int64)
+    btn_a = np.asarray(buttons, dtype=np.int64) & 0x3F
+    fc_a = np.asarray(face, dtype=np.int64)
+    eok_a = (np.asarray(ext_ok, dtype=np.float32) > 0.5).astype(np.float32)
+    k_a = np.clip(np.broadcast_to(np.asarray(K, dtype=np.int64), (N,)), 0, K_MAX)
+    lag_a = np.maximum(np.broadcast_to(np.asarray(lag, dtype=np.int64), (N,)), 0)
+
+    if prev_face is not None:
+        pf_a = np.asarray(prev_face, dtype=np.int64)
+        flipped = (pf_a != 0) & (fc_a != pf_a)
+    else:
+        flipped = np.zeros(N, dtype=bool)
+
+    keep = ~flipped
+    if keep.any():
+        rows = np.flatnonzero(keep)
+        ego = np.where(fc_a[rows] < 0, -1, 1)
+        ex = np.clip(kx_a[rows] * ego, -1, 1) + 1
+        ey = np.clip(ky_a[rows], -1, 1) + 1
+        d = _EGO_DIR_LUT[ex, ey]
+        out[rows, d] = 1.0
+        b_k = btn_a[rows]
+        for j in range(6):
+            out[rows, 9 + j] = ((b_k >> j) & 1).astype(np.float32)
+
+    ar = np.arange(N)
+    out[:, 15] = eok_a
+    out[ar, EXTRA_K0 + k_a] = 1.0
+    out[:, EXTRA_LAG] = lag_a.astype(np.float32) / np.float32(LAG_SCALE)
+    out[:, EXTRA_LAG_HI] = (lag_a > 4).astype(np.float32)
+    return out
+
+
+def guard_requirement_v14(aflags) -> np.ndarray:
+    """Ordered guard-danger requirement per object for V14 threat_radar (P2-2, third='max'):
+      0.0: mid (stand or crouch guard)
+      1.0: specific high/low guard required (overhead bit1 XOR low bit2)
+      1.5: guard-crush attack (bit19 = 0x80000)
+      2.0: unblockable attack (bit4 = 0x10)
+    """
+    a = np.asarray(aflags, dtype=np.int64)
+    hi_lo = (((a >> 1) & 1) ^ ((a >> 2) & 1)) != 0
+    crush = ((a >> 19) & 1) != 0
+    unblk = ((a >> 4) & 1) != 0
+    return np.where(unblk, 2.0, np.where(crush, 1.5, np.where(hi_lo, 1.0, 0.0)))
+
+
+def hurt_extent(hb, n, y):
+    """P0-6 normalized world-up hurt extent of fighters: (top, bottom, center, has) from screen-space boxes
+    hb [N, 5, 4] (l, t, r, b; world y = -screen y), sorting min/max(t, b) so rotated hurt boxes never invert!"""
+    hb = np.asarray(hb, np.float64)
+    t_scr = np.minimum(hb[:, :, 1], hb[:, :, 3])
+    b_scr = np.maximum(hb[:, :, 1], hb[:, :, 3])
+    n = np.minimum(np.asarray(n, np.int64), 5)
+    on = np.arange(5)[None, :] < n[:, None]
+    has = n > 0
+    top = np.where(has, np.where(on, -t_scr, -np.inf).max(1), y + STAND_BOX_H)
+    bot = np.where(has, np.where(on, -b_scr, np.inf).min(1), y)
+    return top, bot, (top + bot) / 2.0, has
+
+
+def enemy_object_contact(block, g, side):
+    """P0-6 hurt-normalized enemy-object contact detector (mirrors assemble_v13.enemy_object_contact)."""
+    x = block.x
+    g = np.asarray(g, np.int64)
+    N = len(g)
+    ok = np.asarray(x.ok[g], bool)
+    samp, rows = _gather(block, g, np.full(N, 1 - side), ok)
+    out = np.zeros(N, bool)
+    if not len(rows):
+        return out
+    hb = np.asarray(x.p_hurt[g, side], np.float64)
+    hl = np.minimum(hb[:, :, 0], hb[:, :, 2])
+    hr = np.maximum(hb[:, :, 0], hb[:, :, 2])
+    ht = np.minimum(hb[:, :, 1], hb[:, :, 3])
+    hbm = np.maximum(hb[:, :, 1], hb[:, :, 3])
+    hn = np.minimum(np.asarray(x.p_n_hurt[g, side], np.int64), 5)
+    act = np.asarray(x.o_active[rows]) != 0
+    Hl, Hr, Ht, Hb = hl[samp], hr[samp], ht[samp], hbm[samp]
+    hon = np.arange(5)[None, :] < hn[samp][:, None]
+    geo = np.zeros(len(rows), bool)
+    for on, l, t, r, b in _attack_box_bounds(x, rows):
+        gx = np.maximum(Hl - r[:, None], l[:, None] - Hr)
+        gy = np.maximum(Ht - b[:, None], t[:, None] - Hb)
+        geo |= on & ((gx <= 0) & (gy <= 0) & hon).any(1)
+    out[samp[geo & act]] = True
+    v2 = (np.asarray(x.flags[g], np.int64) & EXT_OBJ_V2) != 0
+    ct = np.asarray(x.o_collision_type[rows], np.int64)
+    cl = np.asarray(x.o_collision_limit[rows], np.int64)
+    oid = np.asarray(x.o_id[rows], np.int64)
+    o = np.lexsort((samp, oid))
+    s_, i_, c_, l_ = samp[o], oid[o], ct[o], cl[o]
+    same = np.r_[False, (i_[1:] == i_[:-1]) & (s_[1:] == s_[:-1] + 1)]
+    pc, pl = np.r_[0, c_[:-1]], np.r_[0, l_[:-1]]
+    ev = np.isin(c_, (1, 2, 6)) & (~same | (pc != c_) | (l_ < pl)) & v2[s_]
+    out[s_[ev]] = True
+    return out
 
 # Fighter numeric cols (NO keyhold0..7 copycat cue!)
 FIGHTER_BASE_COLS_V14 = (
@@ -101,8 +250,9 @@ FIGHTER_EXT_COLS_V14 = (
     "heal_timer", "grimoires", "fans", "dolls", "rod", "dragon_star", "drops", "drop_timer",
 )
 FIGHTER_V14_FAIR_COLS = (
-    "is_soft_kd", "is_hard_kd",
+    "is_soft_kd", "is_hard_kd", "is_grabbed",
     "has_spotlight", "confusion_timer", "magic_potion_timer", "stopwatch_timer",
+    "charged_attack", "red_hp", "flight_speed", "flight_angle",
     "tail4_0", "tail4_1", "tail4_2", "tail4_3",
 )
 FIGHTER_COLS_V14 = (
@@ -116,10 +266,10 @@ FIGHTER_COLS_V14 = (
     + ("hurt_w", "hurt_h", "hurt_top")
     + FIGHTER_V14_FAIR_COLS
 )
-FIGHTER_DIM_V14 = len(FIGHTER_COLS_V14)  # 111
+FIGHTER_DIM_V14 = len(FIGHTER_COLS_V14)  # 116
 
-SELF_DIM = FIGHTER_DIM_V14 + NA + KB_PER_FIGHTER_V14           # 111 + 32 + 35 = 178
-OPP_DIM = FIGHTER_DIM_V14 + NA + KB_PER_FIGHTER_V14 + 1        # 179 (+ opp_known; 48d opp_profile has own stem)
+SELF_DIM = FIGHTER_DIM_V14 + NA + KB_PER_FIGHTER_V14
+OPP_DIM = FIGHTER_DIM_V14 + NA + KB_PER_FIGHTER_V14 + 1        # (+ opp_known; 48d opp_profile has own stem)
 
 # Relative cols
 REL_BASE_COLS_V14 = (
@@ -129,16 +279,26 @@ REL_BASE_COLS_V14 = (
     "my_spirit_lt250_blocking", "sunshower_crush_danger",
     "me_wins", "opp_wins", "is_match_point_me", "is_match_point_opp", "round_idx",
 )
+OWN_SETUP_SUMMARY_COLS = (
+    "own_setup_count",
+    "own_setup_near_opp_count",
+    "nearest_own_setup_opp_dx",
+    "nearest_own_setup_opp_dy",
+    "nearest_own_setup_opp_near",
+)
 REL_COLS_V14 = (
     REL_BASE_COLS_V14
     + tuple(f"box_{c}" for c in GEO.FIGHTER_BOX_COLS)
     + RADAR_NAMES
     + VERT_COLS
+    + OWN_SETUP_SUMMARY_COLS
 )
-REL_DIM_V14 = len(REL_COLS_V14)  # 23 + 8 + 32 + 10 = 73
+REL_DIM_V14 = len(REL_COLS_V14)  # 23 + 8 + 32 + 10 + 5 = 78
+assert REL_DIM_V14 == 78
 
 # Structured Card Slots
-CARD_STATIC_DIM = T.CARD_STATIC_DIM  # 40 (lossless from tables_v14)
+CARD_STATIC_DIM = T.CARD_STATIC_DIM  # 62 (lossless from tables_v14: 40 base + 21 sys one-hot + 1 is_counter_spell)
+assert CARD_STATIC_DIM == 62
 CARD_DYN_COLS = (
     "slot_valid",
     "cost",
@@ -156,7 +316,8 @@ CARD_DYN_COLS = (
     "usable_now",
 )
 CARD_DYN_DIM = len(CARD_DYN_COLS)  # 14
-CARD_SLOT_DIM = CARD_STATIC_DIM + CARD_DYN_DIM  # 54 (54 + 8 card_emb = 62 -> exact 64-wide AlignedLinear tile!)
+CARD_SLOT_DIM = CARD_STATIC_DIM + CARD_DYN_DIM  # 76 (62 static + 14 dynamic)
+assert CARD_SLOT_DIM == 76
 CARD_GLOBAL_DIM = 16
 CARD_GLOBAL_COLS = (
     "my_gauge", "my_card_count", "my_gauge_rem", "my_hand_full",
@@ -168,9 +329,10 @@ CARD_GLOBAL_COLS = (
 )
 assert len(CARD_GLOBAL_COLS) == CARD_GLOBAL_DIM
 
-# Object cols (native obj_age + raw7 -> exact 64!)
+# Object cols (native obj_age + raw7 + obj_is_melee_ever + 4-dim causal opp-relative geometry -> 69)
 RAW_OBJ_COLS = ("raw_dx_rel", "raw_dy_rel", "raw_dist", "raw_closing", "raw_eta")
 ROT_AXIS_COLS = ("rot_axis_x", "rot_axis_y")
+OPP_OBJ_COLS = ("opp_dx_ego", "opp_dy", "opp_dist", "opp_near")
 OBJ_COLS_V14 = (
     (
         "enemy", "active", "has_rot", "n_attack", "n_hurt", "hp", "hitstop",
@@ -186,9 +348,11 @@ OBJ_COLS_V14 = (
     + tuple(f"trig_{k}" for k in TRG.KIND_NAMES)
     + RAW_OBJ_COLS
     + ROT_AXIS_COLS
+    + ("obj_is_melee_ever",)
+    + OPP_OBJ_COLS
 )
-OBJ_DIM = len(OBJ_COLS_V14)  # 64
-assert OBJ_DIM == 64
+OBJ_DIM = len(OBJ_COLS_V14)  # 69
+assert OBJ_DIM == 69
 
 # CTDE Critic-only privileged vector (13 per fighter x 2 fighters = 26; ZERO Actor access!)
 C_PRIV_PER_FIGHTER_COLS = (
@@ -424,11 +588,40 @@ def _slow_evt_batch(block, g_me, g_opp, sides, opp_known, opp_prev_ok=None) -> n
 
 # ---- Fighters (V14 fixed scaling + KD-type + Actor-fair ExtPlayerV14 + tail4_v14) -----------------------------
 
+def _has_v14(x, g, ext_ok: np.ndarray) -> np.ndarray:
+    """bool [N]: True where EXT_V14 player fields are populated (uses block.x.v14_ok when present)."""
+    v14_ok = getattr(x, "v14_ok", None)
+    if v14_ok is not None:
+        return np.asarray(v14_ok[g], dtype=bool) & ext_ok
+    return ((np.asarray(x.flags[g], np.int64) & EXT_V14) != 0) & ext_ok
+
+
+def _x_v14_arr(x, field_name: str):
+    """Fetch an EXT_V14 array on block.x supporting both `p_v14_<name>` and `p_<name>` conventions."""
+    arr = getattr(x, "p_v14_" + field_name, None)
+    if arr is None:
+        arr = getattr(x, "p_" + field_name, None)
+    return arr
+
+
 def _x_opt(x, name, g, s, default=0.0):
-    arr = getattr(x, name, None)
+    arr = _x_v14_arr(x, name[2:] if name.startswith("p_") else name)
     if arr is None:
         return np.full(len(g), default, dtype=np.float64)
     return np.asarray(arr[g, s], dtype=np.float64)
+
+
+def _effective_skills_batch(x, gw, s, has_v14: np.ndarray) -> np.ndarray:
+    """int64 [N, 16]: effective skill levels merging +0x6C4 `p_skills` with +0x6A4 `skill_levels_raw` (captures
+    Sprinkle / Flower-Cloud Lv4!), keeping unequipped slots strictly 0xFF."""
+    sk = np.asarray(x.p_skills[gw, s], np.int64)
+    raw_arr = _x_v14_arr(x, "skill_levels_raw")
+    if raw_arr is None or not has_v14.any():
+        return sk
+    sk_raw = np.asarray(raw_arr[gw, s], np.int64)
+    raw_clean = np.where((sk_raw >= 0) & (sk_raw < 0x80), np.minimum(sk_raw, 4), 0)
+    raw_eff = np.where(has_v14[:, None], raw_clean, 0)
+    return np.where(sk != 0xFF, np.maximum(np.minimum(sk, 4), raw_eff), 0xFF)
 
 
 def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
@@ -480,7 +673,7 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
         p("n_hurt") / 5.0,
         np.clip(p("time_stop") / 120.0, 0, 2),
         p("card_count") / 5.0,
-        p("card_gauge") / 500.0,
+        np.clip(p("card_gauge") / 500.0, 0.0, 1.0),
         np.clip(p("combo_rate"), 0, 2),
         np.clip(p("combo_limit") / 100.0, 0, 3),
         np.clip(p("speed_power"), 0, 3),
@@ -498,7 +691,8 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
     ], 1) * ok[:, None]
 
     corr = _bits(x.p_correction[gw, s], 8) * ok[:, None]
-    sk = np.asarray(x.p_skills[gw, s], np.int64)
+    has_v14 = _has_v14(x, gw, ext_ok)
+    sk = _effective_skills_batch(x, gw, s, has_v14)
     char = np.asarray(c.p_i8[gw, s, 1], np.int64)
     ns = np.where(char == 4, 5, 4)[:, None]
     ids = np.arange(16)[None, :]
@@ -509,14 +703,19 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
     slots = (_slot_levels(sk, char) / 4.0 * skill_mask) * ok[:, None]
 
     af = FL.attack_flag_features(np.asarray(x.p_attack_flags[gw, s], np.int64)) * ok[:, None]
+    # P0-6: normalize rotated fighter hurt boxes min/max(l,r) and min/max(t,b) so hurt_h >= 0 always!
     hb = np.asarray(x.p_hurt[gw, s], np.float64)
+    hb_l = np.minimum(hb[:, :, 0], hb[:, :, 2])
+    hb_r = np.maximum(hb[:, :, 0], hb[:, :, 2])
+    hb_t = np.minimum(hb[:, :, 1], hb[:, :, 3])
+    hb_b = np.maximum(hb[:, :, 1], hb[:, :, 3])
     nh = np.minimum(np.asarray(x.p_n_hurt[gw, s], np.int64), 5)
     on = np.arange(5)[None, :] < nh[:, None]
     big = 1e9
-    hl = np.where(on, hb[:, :, 0], big).min(1)
-    hr = np.where(on, hb[:, :, 2], -big).max(1)
-    ht = np.where(on, hb[:, :, 1], big).min(1)
-    hbm = np.where(on, hb[:, :, 3], -big).max(1)
+    hl = np.where(on, hb_l, big).min(1)
+    hr = np.where(on, hb_r, -big).max(1)
+    ht = np.where(on, hb_t, big).min(1)
+    hbm = np.where(on, hb_b, -big).max(1)
     has = nh > 0
     hurt = np.stack((
         np.where(has, (hr - hl) / 128.0, 0.0),
@@ -524,23 +723,29 @@ def _fighter_v14(block, gw, ghp, s, face_ego, ext_ok, skill_mask):
         np.where(has, (-ht - f32[:, 1]) / 256.0, 0.0),
     ), 1) * ok[:, None]
 
-    # KD-type (actor-fair base frame action IDs: 97/98 soft KD vs 100/102/107 hard KD)
-    is_soft_kd = np.isin(act_i, (97, 98)).astype(np.float64)
-    is_hard_kd = np.isin(act_i, (100, 102, 107)).astype(np.float64)
+    # P0-10: true KD-type + grabbed separation (88/89 or untech>=16384 soft KD = hard KD; 100/102/107 = grabbed!)
+    is_soft_kd_b = np.isin(act_i, (97, 98))
+    is_soft_kd = is_soft_kd_b.astype(np.float64)
+    is_hard_kd = (np.isin(act_i, (88, 89)) | (is_soft_kd_b & (untech >= 16384.0))).astype(np.float64)
+    is_grabbed = np.isin(act_i, (100, 102, 107)).astype(np.float64)
 
     # Actor-fair ExtPlayerV14 fields (ZERO CTDE-only fields!)
-    has_v14 = ((np.asarray(x.flags[gw], np.int64) & EXT_V14) != 0) & ext_ok
     v14f = has_v14.astype(np.float64)
-    has_spot = (_x_opt(x, "p_has_spotlight", gw, s) != 0.0).astype(np.float64) * v14f
-    conf_t = np.clip(_x_opt(x, "p_confusion_timer", gw, s) / 300.0, 0.0, 2.0) * v14f
-    mpot_t = np.clip(_x_opt(x, "p_magic_potion_timer", gw, s) / 600.0, 0.0, 2.0) * v14f
-    sw_t = np.clip(_x_opt(x, "p_stopwatch_timer", gw, s) / 300.0, 0.0, 2.0) * v14f
+    has_spot = (_x_opt(x, "has_spotlight", gw, s) != 0.0).astype(np.float64) * v14f
+    conf_t = np.clip(_x_opt(x, "confusion_timer", gw, s) / 300.0, 0.0, 2.0) * v14f
+    mpot_t = np.clip(_x_opt(x, "magic_potion_timer", gw, s) / 600.0, 0.0, 2.0) * v14f
+    sw_t = np.clip(_x_opt(x, "stopwatch_timer", gw, s) / 300.0, 0.0, 2.0) * v14f
+    chg_atk = (_x_opt(x, "charged_attack", gw, s) != 0.0).astype(np.float64) * v14f
+    red_hp = np.clip(_x_opt(x, "red_hp", gw, s) / 10000.0, 0.0, 1.0) * v14f
+    flt_spd = np.clip(_x_opt(x, "flight_speed", gw, s) / 20.0, -2.0, 2.0) * v14f
+    # flight_angle is verified DEGREES (-180..+180) in th123.exe 0x48a615 -> / 180.0 maps to [-1, +1]
+    flt_ang = np.clip(_x_opt(x, "flight_angle", gw, s) / 180.0, -2.0, 2.0) * v14f
 
     # tail4_v14 (16 chars incl. Remilia 0x890 & Yuyuko 0x8A0)
     t4 = T4.from_block_v14(block, gw, s, ext_ok).astype(np.float64)
 
     v14_tail = np.concatenate((
-        np.stack((is_soft_kd, is_hard_kd, has_spot, conf_t, mpot_t, sw_t), 1),
+        np.stack((is_soft_kd, is_hard_kd, is_grabbed, has_spot, conf_t, mpot_t, sw_t, chg_atk, red_hp, flt_spd, flt_ang), 1),
         t4,
     ), 1)
 
@@ -641,28 +846,40 @@ def _hand_slots_v14(
     sl_clip = np.clip(slot_i, 0, 4)
     motion_oh = np.where(is_skill[..., None], SKILL_SLOT_MOTION_OH[ch_clip, sl_clip].astype(np.float64), 0.0)
 
-    # Immediate context-aware legality `usable_now`
+    # Immediate context-aware legality `usable_now`:
+    #   - Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., 12 Yoi-goshi & 13 Feather Robe) are
+    #     usable ONLY in `in_block` (150..166) — strictly 0 in `in_wu` (even though 13 has invincible=1!),
+    #     `can_act`, `in_hs_atk`, `in_shot_cancel`, `in_jump_start`.
+    #   - Final actionable guard-recovery frames (`in_block & can_act`) allow both `guard_ok` and `normal_ok`.
+    #   - `CARD_HAS_GROUND_ACT_V14` & `CARD_HAS_AIR_ACT_V14` gate BOTH system cards (`kind==0`) AND spells (`kind==2`);
+    #     skills (`kind==1`) remain ground+air usable.
     in_block = (act >= 150) & (act <= 166)
     in_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
     in_hs_atk = ext_ok & (act >= 300) & (act <= 599) & (hitstop > 0)
+    in_shot_cancel = (act >= 400) & (act <= 499)
+    in_jump_start = (act >= 6) & (act <= 8)
     fallback_can = (act < 50) | ((act >= 200) & (act <= 215))
     can_act = np.where(ext_ok, (ff & 0x20) != 0, fallback_can)
     airborne = y > 0.0
 
     guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
     invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
-    air_ok = (kind_i != 2) | (T.CARD_HAS_AIR_ACT_V14[cidx] != 0)
+    air_ok = (kind_i == 1) | (T.CARD_HAS_AIR_ACT_V14[cidx] != 0)
+    ground_ok = (kind_i == 1) | (T.CARD_HAS_GROUND_ACT_V14[cidx] != 0)
+    guard_only = guard_ok & (~ground_ok) & (~air_ok)
+    wu_ok = invul_or_rev & (~guard_only) & ground_ok
 
+    normal_ok = np.where(airborne[:, None], air_ok, ground_ok)
     ctx_ok = np.where(
         in_block[:, None],
-        guard_ok,
+        guard_ok | (can_act[:, None] & normal_ok),
         np.where(
             in_wu[:, None],
-            invul_or_rev,
+            wu_ok,
             np.where(
-                (can_act | in_hs_atk)[:, None],
-                np.where(airborne[:, None], air_ok, True),
-                False,
+                (can_act | in_hs_atk | in_shot_cancel)[:, None],
+                normal_ok,
+                np.where(in_jump_start[:, None], air_ok, False),
             ),
         ),
     )
@@ -849,8 +1066,10 @@ def object_section_v14(
     persistent_pe="v14_all",
     kn=None,
     tr=None,
+    opp_xy=None,
+    opp_known=None,
 ):
-    """V14 object tokens [OBJ_DIM=64], PE(24)/PB(32) pools, and scaled threat radar."""
+    """V14 object tokens [OBJ_DIM=69], PE(24)/PB(32) pools, scaled threat radar, and 5-dim causal own-setup summary."""
     mx, my = me4[:, 0], me4[:, 1]
     geo = GEO.object_geometry(raw, oxyv, me4[samp], face[samp])
     if drop_enemy_px is not None and len(samp):
@@ -862,20 +1081,49 @@ def object_section_v14(
         of = {k: v[keep] for k, v in of.items()}
 
     o = lambda n: of[n]
-    graze = (o("attack_flags") >> 22) & 1
-    # V14 live threat: non-grazable melee objects ((attack_flags & 0x400000) == 0, e.g. Alice 3|849)
-    # never use collision_limit (always 0) while multi-hitting with ct=1/2 -> keep live=1!
-    live = TH.live_threat(raw, own) | (~own & (raw[:, 6] != 0) & (raw[:, 7] > 0) & (graze == 0))
+    af_o = o("attack_flags") & 0xFFFFFFFF
+    graze = (af_o >> 22) & 1
+    active_o = raw[:, 6]
+    na_o = raw[:, 7]
+    coll_o = raw[:, 8]
+    lim_o = raw[:, 9]
+    # P0-4: exact Soku engine multi-hit live_threat rule (clears dead af==0 sprites, keeps Alice 3|849 & multi-hit beams)
+    multi_hit = (
+        (((af_o & 0x30000) == 0x20000) & np.isin(coll_o, (1, 2, 6, 7)))
+        | (((af_o & 0x20000) != 0) & np.isin(coll_o, (1, 2, 7)))
+    )
+    live = (~own) & (active_o != 0) & (na_o > 0) & (af_o != 0) & ((coll_o < 0) | (lim_o > 0) | (coll_o == 0) | multi_hit)
+
+    # P2-1: smooth V14 geo_eta (unify closing > 0.0 + smooth edge/12.0 on live walls within 0 < edge < 240 & closing <= 1.0)
+    boxed_g = geo[:, 0] > 0.0
+    edge_g = geo[:, 5]
+    clos_g = geo[:, 8]
+    geo[:, 9] = np.where(
+        ~boxed_g,
+        GEO.ETA_NONE,
+        np.where(
+            edge_g <= 0.0,
+            0.0,
+            np.where(
+                live & (edge_g < 240.0) & (clos_g <= 1.0),
+                edge_g / 12.0,
+                np.where(clos_g > 0.0, edge_g / np.where(clos_g > 0.0, clos_g, 1.0), GEO.ETA_NONE),
+            ),
+        ),
+    )
+
     radar = TH.threat_radar(
         live, graze, geo[:, 1], geo[:, 2], geo[:, 5], geo[:, 9], samp, N,
-        third_values=guard_requirement(o("attack_flags")), **TH.SPEC_RADAR,
+        third_values=guard_requirement_v14(af_o), **TH.SPEC_RADAR,
     )
     radar_s = scale_radar(radar)
+    own_sum = np.zeros((N, 5), dtype=np.float64)
     if radar_only or len(samp) == 0:
-        return radar_s, _empty_pools_v14(N)
+        return radar_s, _empty_pools_v14(N), own_sum
 
     ct = TH.contact_inputs(raw)
-    kn4, act3, trig = _object_knowledge_v14(of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn, tr=tr)
+    kn_obj = knowledge() if kn is None else kn
+    kn4, act3, trig = _object_knowledge_v14(of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn_obj, tr=tr)
 
     gs = geo.copy()
     gs[:, 1] /= X_MAX
@@ -893,11 +1141,30 @@ def object_section_v14(
     raw5 = raw_object_features(raw, oxyv, me4[samp], face[samp])
     axis2 = rotation_axis(rot_edges, face[samp])
     obj_age = np.clip(o("frame").astype(np.float64) / 360.0, 0.0, 2.0)
+    if hasattr(kn_obj, "obj_is_melee_ever_batch"):
+        melee_ever = np.asarray(kn_obj.obj_is_melee_ever_batch(ochar, o("action")), dtype=np.float64)[:, None]
+    else:
+        melee_ever = np.zeros((len(samp), 1), dtype=np.float64)
+
+    # Addendum B: 4-dim causal opponent-relative geometry (delayed g_opp in Actor, lag=0 in Critic; zeroed when ~opp_known or active==0)
+    opp_xy_a = np.zeros((N, 2), dtype=np.float64) if opp_xy is None else np.asarray(opp_xy, dtype=np.float64)
+    opp_kn_a = np.zeros(N, dtype=bool) if opp_known is None else np.asarray(opp_known, dtype=bool)
+    opp_ok_e = opp_kn_a[samp] & (active_o != 0)
+    odx_raw = oxyv[:, 0] - opp_xy_a[samp, 0]
+    ody_raw = oxyv[:, 1] - (opp_xy_a[samp, 1] + GEO.BODY_DY)
+    odist = np.hypot(odx_raw, ody_raw)
+    opp_dx_e = np.clip(odx_raw * face[samp] / X_MAX, -2.0, 2.0)
+    opp_dy_e = np.clip(ody_raw / 1000.0, -2.0, 2.0)
+    opp_dist_e = np.clip(odist / X_MAX, 0.0, 2.0)
+    opp_near_e = np.clip(1.0 - odist / 250.0, 0.0, 1.0)
+    opp_geo = np.stack((opp_dx_e, opp_dy_e, opp_dist_e, opp_near_e), 1)
+    opp_geo[~np.isfinite(opp_geo)] = 0.0
+    opp_geo = np.where(opp_ok_e[:, None], opp_geo, 0.0)
 
     tok = np.concatenate((
         np.stack((
             ~own,
-            o("active") != 0,
+            active_o != 0,
             raw[:, 4],
             raw[:, 7] / 5.0,
             o("n_hurt") / 5.0,
@@ -917,14 +1184,19 @@ def object_section_v14(
         trig,
         raw5,
         axis2,
+        melee_ever,
+        opp_geo,
     ), 1).astype(np.float32)
     assert tok.shape[1] == OBJ_DIM
 
     oact = T.obj_act_index(ochar, o("action"))
     edge = np.where(geo[:, 0] > 0, geo[:, 5], np.hypot(oxyv[:, 0] - mx[samp], oxyv[:, 1] - my[samp]))
+    odist_sort = np.where(np.isfinite(odist), np.minimum(odist, 9999.0), 9999.0)
+    edge_sort = np.where(np.isfinite(edge), np.minimum(edge, 9999.0), 9999.0)
 
-    # PE admission: base threats + persistent_pe `v14_all` (legacy order strictly preserved!)
-    old_threat = ~own & (live | (act3[:, 1] > 0.5) | (kn4[:, 2] > 0.5) | (trig[:, 0] > 0.5))
+    # PE admission: base threats + trig_eta>0 (P0-5) + persistent_pe `v14_all` (legacy order strictly preserved!)
+    trig_hot = (trig[:, 0] > 0.5) | ((trig[:, 1] > 0.0) & (active_o != 0))
+    old_threat = ~own & (live | (act3[:, 1] > 0.5) | (kn4[:, 2] > 0.5) | trig_hot)
     extra = PPE.extra_mask(
         own, raw, ochar, o("action"), o("image"), old_threat, persistent_pe,
         frame=o("frame"), ff=o("frame_flags"), af=o("attack_flags"), hurt=o("n_hurt"),
@@ -932,27 +1204,64 @@ def object_section_v14(
     threat, pe_rank = PPE.admit(samp, edge, old_threat, extra, N, E_ENEMY, xp=np)
     pe = _pad_v14(samp[threat], pe_rank[threat], tok[threat], oact[threat], N, E_ENEMY)
 
-    # PB admission: downweight purely decorative active particles so own setups survive in E_BACK=32
-    bg = ~threat & (o("active") != 0)
+    # Addendum B: own-setup identification (standard setups OR persistent_pe own-carriers like Alice/Komachi/Suwako)
+    is_setup = (
+        (raw[:, 7] > 0)
+        | (o("n_hurt") > 0)
+        | (o("hp") > 0)
+        | (kn4[:, 2] > 0.5)
+        | (kn4[:, 3] > 0.5)
+        | (act3[:, 1] > 0.5)
+        | trig_hot
+    )
+    own_carrier = PPE.own_setup_mask(
+        own, raw, ochar, o("action"), o("image"), persistent_pe,
+        frame=o("frame"), ff=o("frame_flags"), af=o("attack_flags"), hurt=o("n_hurt"),
+    )
+    is_own_setup = own & (active_o != 0) & (is_setup | own_carrier)
+
+    # 5-dim causal Own-Setup Summary for `rel`:
+    #   [0] own_setup_count = min(count, 8) / 8.0 (always available even when ~opp_known)
+    #   [1] own_setup_near_opp_count = min(count_within_250px, 4) / 4.0 (0 when ~opp_known)
+    #   [2..4] nearest_own_setup_opp_dx, opp_dy, opp_near (from min dist_to_opp own setup; 0 when none or ~opp_known)
+    if is_own_setup.any():
+        os_idx = np.flatnonzero(is_own_setup)
+        os_samp = samp[os_idx]
+        cnt = np.bincount(os_samp, minlength=N)
+        own_sum[:, 0] = np.minimum(cnt, 8) / 8.0
+
+        os_opp_ok = opp_kn_a[os_samp]
+        if os_opp_ok.any():
+            os_ok_idx = os_idx[os_opp_ok]
+            os_ok_samp = os_samp[os_opp_ok]
+            os_odist = odist[os_ok_idx]
+            near_m = np.isfinite(os_odist) & (os_odist < 250.0)
+            if near_m.any():
+                ncnt = np.bincount(os_ok_samp[near_m], minlength=N)
+                own_sum[:, 1] = np.minimum(ncnt, 4) / 4.0
+            order = np.lexsort((odist_sort[os_ok_idx], os_ok_samp))
+            s_ord = os_ok_samp[order]
+            first_m = np.empty(len(s_ord), dtype=bool)
+            first_m[0] = True
+            first_m[1:] = s_ord[1:] != s_ord[:-1]
+            best_s = s_ord[first_m]
+            best_e = os_ok_idx[order[first_m]]
+            own_sum[best_s, 2] = opp_geo[best_e, 0]
+            own_sum[best_s, 3] = opp_geo[best_e, 1]
+            own_sum[best_s, 4] = opp_geo[best_e, 3]
+
+    # PB admission: own setups (tier 0) sorted by dist_to_opp when opp_known (else edge), then non-decor (tier 1), then decor (tier 2)
+    bg = ~threat & (active_o != 0)
     if bg.any():
-        is_setup = (
-            (raw[:, 7] > 0)
-            | (o("n_hurt") > 0)
-            | (o("hp") > 0)
-            | (kn4[:, 2] > 0.5)
-            | (kn4[:, 3] > 0.5)
-            | (act3[:, 1] > 0.5)
-            | (trig[:, 0] > 0.5)
-        )
-        is_own_setup = own & is_setup
         is_non_decor = is_setup | (own & ((o("attack_flags") != 0) | (o("frame_flags") != 0)))
         tier_off = np.where(is_own_setup, 0.0, np.where(is_non_decor, 10000.0, 20000.0))
-        pb_key = tier_off + edge
+        own_key = np.where(opp_kn_a[samp], odist_sort, edge_sort)
+        pb_key = np.where(is_own_setup, own_key, tier_off + edge_sort)
         pb = _pad_v14(samp[bg], pb_key[bg], tok[bg], oact[bg], N, E_BACK)
     else:
         pb = _empty_pools_v14(N)[3:]
 
-    return radar_s, pe + pb
+    return radar_s, pe + pb, own_sum
 
 
 def _fctx_batch_v14(block, g_me, g_opp, sides, opp_known):
@@ -1037,7 +1346,8 @@ def _assemble_core(
     allslots = np.ones((N, 5), dtype=bool)
 
     me = _fighter_v14(block, g_me, g_me, sides, np.ones(N), ext_me, allslots)
-    op = _fighter_v14(block, g_opp, g_me, opp, ofc_ * face, ext_op, allslots & opp_known[:, None]) * opp_known[:, None]
+    # P1-7: strict causal opponent HUD (hp/spirit/hits from delayed g_opp, zero speculative/future leak!)
+    op = _fighter_v14(block, g_opp, g_opp, opp, ofc_ * face, ext_op, allslots & opp_known[:, None]) * opp_known[:, None]
 
     pframe = np.zeros((N, 2), dtype=np.int64)
     pframe[rows, sides] = x.p_frame[g_me, sides]
@@ -1071,10 +1381,10 @@ def _assemble_core(
     dx, dy = (ox - mx) * face, oy - my
     kk = opp_known.astype(np.float64)
 
-    # Fix rel negative-spirit wraparound (osp > 1000 -> 0) and my_spirit wraparound
+    # Fix rel negative-spirit wraparound (osp > 1000 -> 0) and my_spirit wraparound; P1-7 causal g_opp for osp!
     msp = np.asarray(c.p_u16[g_me, sides, 4], np.float64)
     msp = np.where(msp > 1000, 0.0, msp)
-    osp = np.asarray(c.p_u16[g_me, opp, 4], np.float64)
+    osp = np.asarray(c.p_u16[g_opp, opp, 4], np.float64)
     osp = np.where(osp > 1000, 0.0, osp)
 
     me_act = np.asarray(c.p_u16[g_me, sides, 0], np.int64)
@@ -1111,7 +1421,7 @@ def _assemble_core(
         (osp < 200.0).astype(np.float64),
         ((osp < 250.0) & opp_blocking).astype(np.float64),
         np.clip(np.asarray(c.p_u16[g_me, sides, 8], np.float64) / 30.0, 0, 2),
-        np.clip(np.asarray(c.p_u16[g_me, opp, 8], np.float64) / 30.0, 0, 2),
+        np.clip(np.asarray(c.p_u16[g_opp, opp, 8], np.float64) / 30.0, 0, 2),
         np.zeros(N),
         np.zeros(N),
         np.zeros(N),
@@ -1152,9 +1462,11 @@ def _assemble_core(
     of = {n: np.asarray(getattr(x, "o_" + n)[orow], np.int64) for n in OBJ_FIELDS}
     F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known)
     me4 = np.stack((mx, my, mvx, mvy), 1)
-    radar_s, pools = object_section_v14(
+    opp_xy = np.stack((ox, oy), 1)
+    radar_s, pools, own_sum = object_section_v14(
         of, raw, rot_edges, ochar, oxyv, samp, own, oside, F_ctx, Fxy, me4, face, N,
         drop_enemy_px=drop_enemy_px, persistent_pe="v14_all",
+        opp_xy=opp_xy, opp_known=opp_known,
     )
 
     if opp_prev_ok is None:
@@ -1167,7 +1479,7 @@ def _assemble_core(
         hurt_extent(x.p_hurt[g_opp, opp], np.where(ext_op, x.p_n_hurt[g_opp, opp], 0), oy),
         both, kk,
     )
-    rel = np.concatenate((geo_rel, fb, radar_s, vert), 1)
+    rel = np.concatenate((geo_rel, fb, radar_s, vert, own_sum), 1)
     assert rel.shape[1] == REL_DIM_V14
     obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask = pools
 
@@ -1196,37 +1508,44 @@ def _assemble_core(
     me_costs = _dyn_cost(me_cards, me_char, g_me, sides, ext_me, w_vis)
     op_costs = _dyn_cost(op_cards, op_char, g_opp, opp, ext_op, w_vis)
 
+    has_v14_me = _has_v14(x, g_me, ext_me)
+    has_v14_op = _has_v14(x, g_opp, ext_op)
+    me_eff_sk = _effective_skills_batch(x, g_me, sides, has_v14_me)
+    op_eff_sk = _effective_skills_batch(x, g_opp, opp, has_v14_op)
+
     me_slots, ci_me, _ = _hand_slots_v14(
-        me_cards, me_char, me_costs, x.p_skills[g_me, sides], ext_me,
+        me_cards, me_char, me_costs, me_eff_sk, ext_me,
         me_act, my, np.asarray(x.p_frame_flags[g_me, sides], np.int64),
         np.asarray(x.p_hitstop[g_me, sides], np.int64), mv_on_me, np.ones(N, dtype=bool),
     )
     op_slots, ci_op, _ = _hand_slots_v14(
-        op_cards, op_char, op_costs, x.p_skills[g_opp, opp], ext_op,
+        op_cards, op_char, op_costs, op_eff_sk, ext_op,
         opp_act, oy, np.asarray(x.p_frame_flags[g_opp, opp], np.int64),
         np.asarray(x.p_hitstop[g_opp, opp], np.int64), mv_on_op, opp_known,
     )
     card_slots = np.concatenate((me_slots, op_slots), 1)   # [N, 10, 54]
     card_idx = np.concatenate((ci_me, ci_op), 1)           # [N, 10]
 
-    # Card global [N, 16]: my/op gauge+count (op from g_opp!), HUD deck_rem/20, publicly observed discards/uses
-    my_cg = np.asarray(x.p_card_gauge[g_me, sides], np.float64) / 500.0 * ext_me
+    # Card global [N, 16]: my/op gauge+count (clipped [0,1] per P0-10; op from g_opp!), HUD deck_rem/20, pub cards
+    my_cg = np.clip(np.asarray(x.p_card_gauge[g_me, sides], np.float64) / 500.0, 0.0, 1.0) * ext_me
     my_cc = np.asarray(x.p_card_count[g_me, sides], np.float64)
-    op_cg = np.asarray(x.p_card_gauge[g_opp, opp], np.float64) / 500.0 * ext_op
+    op_cg = np.clip(np.asarray(x.p_card_gauge[g_opp, opp], np.float64) / 500.0, 0.0, 1.0) * ext_op
     op_cc = np.asarray(x.p_card_count[g_opp, opp], np.float64)
 
     pub_me = _lookup_per_match_pub_cards(block, g_me, sides)
     pub_op = _lookup_per_match_pub_cards(block, g_opp, opp) * opp_known[:, None]
 
-    v14_me = ext_me & ((np.asarray(x.flags[g_me], np.int64) & EXT_V14) != 0) & hasattr(x, "p_deck_remaining")
-    v14_op = ext_op & ((np.asarray(x.flags[g_opp], np.int64) & EXT_V14) != 0) & hasattr(x, "p_deck_remaining")
-    my_deck_rem = np.clip(_x_opt(x, "p_deck_remaining", g_me, sides) / 20.0, 0.0, 1.0) * v14_me
-    op_deck_rem = np.clip(_x_opt(x, "p_deck_remaining", g_opp, opp) / 20.0, 0.0, 1.0) * v14_op
+    has_deck_col = _x_v14_arr(x, "deck_remaining") is not None
+    v14_me = has_v14_me & has_deck_col
+    v14_op = has_v14_op & has_deck_col
+    my_deck_rem = np.clip(_x_opt(x, "deck_remaining", g_me, sides) / 20.0, 0.0, 1.0) * v14_me
+    op_deck_rem = np.clip(_x_opt(x, "deck_remaining", g_opp, opp) / 20.0, 0.0, 1.0) * v14_op
 
-    v14_used_me = ext_me & ((np.asarray(x.flags[g_me], np.int64) & EXT_V14) != 0) & hasattr(x, "p_hand_card_used")
-    v14_used_op = ext_op & ((np.asarray(x.flags[g_opp], np.int64) & EXT_V14) != 0) & hasattr(x, "p_hand_card_used")
-    my_used = np.where(v14_used_me, _x_opt(x, "p_hand_card_used", g_me, sides), pub_me[:, 0])
-    op_used = np.where(v14_used_op, _x_opt(x, "p_hand_card_used", g_opp, opp), pub_op[:, 0]) * opp_known
+    has_used_col = _x_v14_arr(x, "hand_card_used") is not None
+    v14_used_me = has_v14_me & has_used_col
+    v14_used_op = has_v14_op & has_used_col
+    my_used = np.where(v14_used_me, _x_opt(x, "hand_card_used", g_me, sides), pub_me[:, 0])
+    op_used = np.where(v14_used_op, _x_opt(x, "hand_card_used", g_opp, opp), pub_op[:, 0]) * opp_known
 
     card_global = np.stack((
         my_cg,
@@ -1286,12 +1605,30 @@ def _assemble_core(
         pd[rows, pend_k_col(np.clip(K, 0, K_MAX))] = 1.0
         if pend is not None:
             pend = np.asarray(pend, dtype=np.int64)
+            m_start = block.match_start[block.match_of(g_me)]
+            cur_ms2 = (meta[:, 5] == 2)
+            cur_r6, cur_r7, cur_r8 = meta[:, 6], meta[:, 7], meta[:, 8]
             for j in range(min(K_MAX, pend.shape[1])):
                 on = K > j
-                d, b = ego_key(pend[:, j, 0], pend[:, j, 1], pend[:, j, 2], face)
-                col = pend_slot_col(j)
-                pd[on, col + d[on]] = 1.0
-                pd[on, col + 9 : col + 15] = b[on]
+                # P0-3: zero pre-flip pending slots (decided at g_me - (K - j) under opposite facing in same round)
+                age = np.maximum(K - j, 1)
+                g_dec = np.maximum(g_me - age, m_start)
+                m_dec = np.asarray(c.frame_meta[g_dec], dtype=np.int64)
+                same_seg = (
+                    (g_me - age >= m_start)
+                    & ((m_dec[:, 5] == 2) == cur_ms2)
+                    & (m_dec[:, 6] == cur_r6)
+                    & (m_dec[:, 7] == cur_r7)
+                    & (m_dec[:, 8] == cur_r8)
+                )
+                dec_face = np.where(np.asarray(c.p_i8[g_dec, sides, 0]) < 0, -1.0, 1.0)
+                pre_flip = same_seg & (dec_face != face)
+                keep = on & ~pre_flip
+                if keep.any():
+                    d, b = ego_key(pend[:, j, 0], pend[:, j, 1], pend[:, j, 2], face)
+                    col = pend_slot_col(j)
+                    pd[keep, col + d[keep]] = 1.0
+                    pd[keep, col + 9 : col + 15] = b[keep]
         out["pend"] = pd
 
     if include_slow_evt:
@@ -1331,24 +1668,24 @@ def _ctde_priv_for_side(x, g, s, ok) -> np.ndarray:
     """float64 [N, 13]: CTDE-only ExtPlayerV14 timers for one fighter (ZERO Actor access!)."""
     N = len(g)
     okf = ok.astype(np.float64)
-    scu = getattr(x, "p_skill_cancels_used", None)
+    scu = _x_v14_arr(x, "skill_cancels_used")
     if scu is not None:
         scu_arr = (np.asarray(scu[g, s], dtype=np.float64) != 0.0).astype(np.float64) * okf[:, None]
     else:
         scu_arr = np.zeros((N, 5), dtype=np.float64)
     return np.concatenate((
         np.stack((
-            np.clip(_x_opt(x, "p_melee_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
-            np.clip(_x_opt(x, "p_grab_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
-            np.clip(_x_opt(x, "p_projectile_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
-            np.clip(_x_opt(x, "p_superarmor_damage_taken", g, s) / 2000.0, 0.0, 3.0) * okf,
-            np.clip(_x_opt(x, "p_skill_cancel_count", g, s) / 5.0, 0.0, 2.0) * okf,
+            np.clip(_x_opt(x, "melee_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
+            np.clip(_x_opt(x, "grab_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
+            np.clip(_x_opt(x, "projectile_invul_timer", g, s) / 60.0, 0.0, 3.0) * okf,
+            np.clip(_x_opt(x, "superarmor_damage_taken", g, s) / 2000.0, 0.0, 3.0) * okf,
+            np.clip(_x_opt(x, "skill_cancel_count", g, s) / 5.0, 0.0, 2.0) * okf,
         ), 1),
         scu_arr,
         np.stack((
-            np.clip(_x_opt(x, "p_river_mist_counter", g, s) / 300.0, -2.0, 2.0) * okf,
-            np.clip(_x_opt(x, "p_river_mist_speed", g, s) / 16.0, -2.0, 2.0) * okf,
-            np.clip(_x_opt(x, "p_spell_stop_counter", g, s) / 60.0, 0.0, 3.0) * okf,
+            np.clip(_x_opt(x, "river_mist_counter", g, s) / 300.0, -2.0, 2.0) * okf,
+            np.clip(_x_opt(x, "river_mist_speed", g, s) / 16.0, -2.0, 2.0) * okf,
+            np.clip(_x_opt(x, "spell_stop_counter", g, s) / 60.0, 0.0, 3.0) * okf,
         ), 1),
     ), 1)
 
@@ -1368,7 +1705,7 @@ def assemble_critic_v14(
     sides = np.asarray(sides, dtype=np.int64)
     opp = 1 - sides
     drop = np.zeros(N, dtype=bool) if ext_drop is None else np.asarray(ext_drop, dtype=bool)
-    ext_ok = np.asarray(block.x.ok[g_me], dtype=bool) & ~drop & ((np.asarray(block.x.flags[g_me], np.int64) & EXT_V14) != 0)
+    ext_ok = _has_v14(block.x, g_me, np.asarray(block.x.ok[g_me], dtype=bool) & ~drop)
 
     out = _assemble_core(
         block, g_me, sides, g_opp=g_me, ready=np.ones(N, dtype=bool),

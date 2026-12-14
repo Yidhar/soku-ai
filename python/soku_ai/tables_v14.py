@@ -1,18 +1,20 @@
 """V14 dense, collision-free lookup tables (built by tools/build_tables_v14.py; row 0 = padding/empty).
 
 Exports:
-  CARD_STATIC_DIM          40 (exact width of CARD_SEM_V14; zero dropped/aliased columns)
-  CARD_SEM_V14             float32 [N_CARD, 40] static card semantics (all 11 restored CARD_SEM cols,
-                           7 split system-card buckets, 15 .pat spell features for 218/218 spells, 4 spell categories)
-  CARD_SEM_V14_NAMES       tuple[str, ...] of length 40
+  CARD_STATIC_DIM          62 (exact width of CARD_SEM_V14; zero dropped/aliased columns)
+  CARD_SEM_V14             float32 [N_CARD, 62] static card semantics (all 11 restored CARD_SEM cols,
+                           7 split system-card buckets, 15 .pat spell features for 218/218 spells,
+                           4 spell categories, 21 orthogonal sys_id_0..sys_id_20 one-hots, 1 is_counter_spell)
+  CARD_SEM_V14_NAMES       tuple[str, ...] of length 62
   CARD_SEM_COL             dict[str, int] column index lookup
-  CARD_META_V14            int16 [N_CARD, 9]: [slot, variant, cost, card_kind, usable_in_guard, invincible,
-                           has_air_act, is_permanent, is_reversal]
-  CARD_META_V14_NAMES      tuple[str, ...] of length 9
-  META_SLOT .. META_IS_REVERSAL   int column indices into CARD_META_V14
+  CARD_META_V14            int16 [N_CARD, 11]: [slot, variant, cost, card_kind, usable_in_guard, invincible,
+                           has_air_act, is_permanent, is_reversal, has_ground_act, is_counter]
+  CARD_META_V14_NAMES      tuple[str, ...] of length 11
+  META_SLOT .. META_IS_COUNTER   int column indices into CARD_META_V14
   CARD_COST_V14            int64 [N_CARD] base costs (Card 12 Yoi-goshi = 0)
   CARD_SLOT_V14, CARD_VARIANT_V14, CARD_KIND_V14, CARD_USABLE_IN_GUARD_V14,
-  CARD_INVINCIBLE_V14, CARD_HAS_AIR_ACT_V14, CARD_IS_PERMANENT_V14, CARD_IS_REVERSAL_V14
+  CARD_INVINCIBLE_V14, CARD_HAS_AIR_ACT_V14, CARD_IS_PERMANENT_V14, CARD_IS_REVERSAL_V14,
+  CARD_HAS_GROUND_ACT_V14, CARD_IS_COUNTER_V14
   card_row(char, cid)      O(1) scalar int lookup (0..N_CARD-1) for fast live_v14 hot path
   card_index(char, card)   vectorized numpy int64 lookup (exact same row ids as tables_v13)
   act_row(char, action)    O(1) scalar int lookup (0..N_ACT-1)
@@ -45,7 +47,9 @@ CARD_META_V14_NAMES = tuple(str(x) for x in _Z["card_meta_v14_names"])
     META_HAS_AIR_ACT,
     META_IS_PERMANENT,
     META_IS_REVERSAL,
-) = range(9)
+    META_HAS_GROUND_ACT,
+    META_IS_COUNTER,
+) = range(11)
 
 CARD_SLOT_V14 = CARD_META_V14[:, META_SLOT].astype(np.int64)
 CARD_VARIANT_V14 = CARD_META_V14[:, META_VARIANT].astype(np.int64)
@@ -56,6 +60,8 @@ CARD_INVINCIBLE_V14 = CARD_META_V14[:, META_INVINCIBLE].astype(np.int64)
 CARD_HAS_AIR_ACT_V14 = CARD_META_V14[:, META_HAS_AIR_ACT].astype(np.int64)
 CARD_IS_PERMANENT_V14 = CARD_META_V14[:, META_IS_PERMANENT].astype(np.int64)
 CARD_IS_REVERSAL_V14 = CARD_META_V14[:, META_IS_REVERSAL].astype(np.int64)
+CARD_HAS_GROUND_ACT_V14 = CARD_META_V14[:, META_HAS_GROUND_ACT].astype(np.int64)
+CARD_IS_COUNTER_V14 = CARD_META_V14[:, META_IS_COUNTER].astype(np.int64)
 
 N_ACT = len(ACT_KEYS) + 1
 N_CARD = len(CARD_KEYS) + 1

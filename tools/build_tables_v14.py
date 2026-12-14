@@ -7,18 +7,23 @@ Purely derived from local files (no game install needed):
   - python/soku_ai/game_knowledge_v2.npz  (.pat actions & poses: 400+cid ground + 450+cid air -> 218/218 spells!)
 
 Produces:
-  - CARD_SEM_V14 [483, 40] float32 (row 0 = padding):
+  - CARD_SEM_V14 [483, 62] float32 (row 0 = padding):
       0..2   type_system, type_skill, type_spell
       3..13  11 restored CARD_SEM cols (slot0..4, variant0..2, sys_permanent, sys_usable_in_guard, sys_invincible)
       14..20 7 split system-card buckets (escape_wu, guard_cancel, shield_armor, mobility_cancel, buff_heal,
              weather_toggle, offense_trap) covering 21/21 system cards
-      21..35 15 spell .pat features auto-populated from game_knowledge_v2.npz (has_air_act, startup, active,
-             recovery, damage, spirit_dmg, reach_fwd, reach_up, reach_down, ff_invul_startup, ff_postflash_invul,
-             ff_armor, has_attack, af_grazable, af_guard)
-      36..39 4 spell usage category indicators derived purely from .pat flags (zero hand-hardcoded lists!):
-             is_reversal_spell, is_buff_spell, is_projectile_spell, is_melee_spell
-  - CARD_META_V14 [483, 9] int16:
-      [slot, variant, cost, card_kind, usable_in_guard, invincible, has_air_act, is_permanent, is_reversal]
+      21..35 15 spell .pat features auto-populated from game_knowledge_v2.npz (has_air_act, startup [unified
+             pre-flash startup / 60 across all 218 spells], active, recovery, damage, spirit_dmg, reach_fwd,
+             reach_up, reach_down, ff_invul_startup, ff_postflash_invul [seq==0 post-contiguous-flash invul/parry/gp],
+             ff_armor [seq==0], has_attack, af_grazable, af_guard)
+      36..39 4 spell usage category indicators:
+             is_reversal_spell (seq==0 invul/armor/post-flash invul+parry+gp), is_buff_spell (verified Touhou 12.3
+             buff/install/time-stop/shield/heal/utility spells), is_projectile_spell, is_melee_spell
+      40..60 21 orthogonal system-card identity one-hots (sys_id_0..sys_id_20; 1 for matching system card, 0 otherwise)
+      61     is_counter_spell (verified true hit-triggered counter/parry spells: Youmu 5|208 Rokkon)
+  - CARD_META_V14 [483, 11] int16:
+      [slot, variant, cost, card_kind, usable_in_guard, invincible, has_air_act, is_permanent, is_reversal,
+       has_ground_act, is_counter]
 """
 from __future__ import annotations
 
@@ -106,6 +111,9 @@ SPELL_CAT_COLS = (
     "is_melee_spell",
 )
 
+SYS_ID_COLS = tuple(f"sys_id_{i}" for i in range(21))
+SPELL_COUNTER_COLS = ("is_counter_spell",)
+
 SEM_NAMES_V14 = (
     ("type_system", "type_skill", "type_spell")
     + tuple(f"slot{i}" for i in range(5))
@@ -114,8 +122,10 @@ SEM_NAMES_V14 = (
     + tuple(f"sys_{b}" for b in SYS_BUCKETS)
     + SPELL_PAT_COLS
     + SPELL_CAT_COLS
+    + SYS_ID_COLS
+    + SPELL_COUNTER_COLS
 )
-assert len(SEM_NAMES_V14) == 40
+assert len(SEM_NAMES_V14) == 62
 
 META_NAMES_V14 = (
     "slot",
@@ -127,13 +137,62 @@ META_NAMES_V14 = (
     "has_air_act",
     "is_permanent",
     "is_reversal",
+    "has_ground_act",
+    "is_counter",
 )
-assert len(META_NAMES_V14) == 9
+assert len(META_NAMES_V14) == 11
 
-_INVUL_MASK = (1 << 13) | (1 << 14)                 # meleeInvincible | projectileInvincible
-_ARMOR_MASK = (1 << 7) | (1 << 8) | (1 << 9)        # superArmor | extendedArmor | guardPoint
+_INVUL_MASK = (1 << 13) | (1 << 14)                         # meleeInvincible | projectileInvincible
+_PARRY_GP_MASK = (1 << 9) | (1 << 15) | (1 << 16) | (1 << 17)  # guardPoint | invAirborne | invMidBlow | invLowBlow
+_ARMOR_MASK = (1 << 7) | (1 << 8) | (1 << 9)                # superArmor | extendedArmor | guardPoint
 _GRAZE_BIT = 1 << 10
 _DESC_COL = {n: i for i, n in enumerate(ACTION_DESC_NAMES)}
+
+# Verified Touhou 12.3 (1.10a) buff / install / time-stop / protective-shield / heal / weather-utility spell cards.
+# (In th123.exe these effects are implemented in C++ character update code, so fighter .pat has_attack alone cannot
+# distinguish them from projectile spells.)
+BUFF_INSTALL_SPELLS = frozenset((
+    (0, 219),   # Reimu: 「夢想天生」 Fantasy Heaven (900f 7-orb charge install)
+    (1, 215),   # Marisa: 儀符「オーレリーズサン」 Orreries Sun (600f orbiting solar orbs install)
+    (2, 201),   # Sakuya: 時符「プライベートスクウェア」 Private Square (300f time-slow buff)
+    (2, 204),   # Sakuya: 「咲夜の世界」 Sakuya's World (300f full time-stop buff)
+    (2, 209),   # Sakuya: 時符「咲夜特製ストップウォッチ」 Special Stopwatch (time-stop utility)
+    (2, 212),   # Sakuya: 時計「ルナダイアル」 Luna Dial (time-stop utility)
+    (4, 205),   # Patchouli: 火水木金土符「賢者の石」 Philosopher's Stone (1200f elemental install)
+    (4, 206),   # Patchouli: 水符「ジェリーフィッシュプリンセス」 Jellyfish Princess (600f/3000HP shield)
+    (4, 207),   # Patchouli: 月木符「サテライトヒマワリ」 Satellite Sunflower (600f orbiting install)
+    (4, 210),   # Patchouli: 日木符「フォトシンセシス」 Photosynthesis (spirit recharge self-buff)
+    (5, 202),   # Youmu: 魂符「幽明の苦輪」 (600f clone install)
+    (5, 205),   # Youmu: 魂魄「幽明求聞持聡明の法」 (600f upgraded clone install)
+    (6, 208),   # Remilia: 「ミレニアムの吸血鬼」 Millennium Vampire (600f speed/aura install)
+    (7, 219),   # Yuyuko: 「反魂蝶」 Resurrection Butterfly (stacking 0..4 install/revive buff)
+    (9, 205),   # Suika: 鬼神「ミッシングパープルパワー」 Missing Purple Power (480f giant-form install)
+    (10, 205),  # Reisen: 「幻朧月睨(ルナティックレッドアイズ)」 Lunatic Red Eyes (stealth/illusion install)
+    (10, 209),  # Reisen: 生薬「国士無双の薬」 Elixir of Peerless Strength (stacking permanent powerup)
+    (10, 211),  # Reisen: 長視「赤月下(インフレアドムーン)」 Infrared Moon (420f invisibility/blur install)
+    (13, 207),  # Iku: 羽衣「羽衣は空の如く」 (invul speed/mobility buff)
+    (13, 208),  # Iku: 羽衣「羽衣は時の如く」 (600f [esi+0x89e]=0x258 guard-cancel install buff)
+    (14, 206),  # Tenshi: 気符「無念無想の境地」 State of Enlightenment (900f superarmor+defense buff)
+    (14, 209),  # Tenshi: 天気「緋想天促」 Weather Acceleration (weather-activation utility)
+    (17, 211),  # Meiling: 気符「猛虎内勁」 Fierce Tiger Inner Power (chi attack-power self-buff)
+    (18, 211),  # Utsuho: 制御「セルフトカマク」 Self Tokamak (spirit/card-gauge recharge self-buff)
+    (18, 213),  # Utsuho: 遮光「核熱バイザー」 Nuclear Heat Visor (protective barrier shield)
+    (18, 214),  # Utsuho: 「アビスノヴァ」 Abyss Nova (countdown nuclear aura install)
+    (19, 212),  # Suwako: 蛙休「オールウェイズ冬眠できます」 Always Can Hibernate (invul HP-heal buff)
+))
+
+# Verified true hit-triggered counter/parry spells in Touhou 12.3 (th123.exe 1.10a + game_knowledge_v2.npz):
+#   - (5, 208) Youmu 空観剣「六根清浄斬」: SOLE spell among all 218 with parry frameFlags bits 15/16/17
+#     (seq=0 pose=6 dur=20f ff=0x38001 -> th123.exe:0x47b5d0 collisionType=3 counter slash).
+#   - Verified NOT hit-triggered counters:
+#     (13, 208) Iku Veils Like Time (600f guard-cancel install buff, th123.exe:0x6970ec/0x69c738/0x69d710),
+#     (3, 209)  Alice Tripwire (invul idle-doll activation reversal/setup),
+#     (8, 205)  Yukari Objective Border (4 screen-edge barrier beams projectile),
+#     (12, 204) Komachi HP-swap (invul command grab, seq=0 atk=1),
+#     (17, 208) Meiling Rainbow Taichi (expanding rainbow aura projectile wave).
+COUNTER_SPELLS = frozenset((
+    (5, 208),   # Youmu: 空観剣「六根清浄斬」
+))
 
 
 def _clip(v: float, lo: float, hi: float) -> float:
@@ -141,7 +200,7 @@ def _clip(v: float, lo: float, hi: float) -> float:
 
 
 def _extract_spell_pat(kn, ch: int, cid: int) -> dict:
-    """Derive all 15 .pat properties and 4 category indicators for spell (ch, cid) strictly from game_knowledge_v2."""
+    """Derive all 15 .pat properties and 4 semantic category indicators for spell (ch, cid)."""
     ak = kn[f"c{ch}_akey"]
     ad = kn[f"c{ch}_adesc"]
     pk = kn[f"c{ch}_pkey"]
@@ -161,56 +220,77 @@ def _extract_spell_pat(kn, ch: int, cid: int) -> dict:
     p_rows = po[pm].astype(np.int64)
     seqs = (pk[pm] >> 16) & 0xFFFF
     n_seqs = len(set(seqs.tolist()))
-    ff = p_rows[:, P_FFLAGS] & 0xFFFFFFFF
-    af = p_rows[:, P_AFLAGS] & 0xFFFFFFFF
-    dur = p_rows[:, P_DUR]
-    total_f = int(dur.sum())
-    cum_t = np.cumsum(dur) - dur
+    total_f = int(p_rows[:, P_DUR].sum())
 
-    inv_poses = (ff & _INVUL_MASK) != 0
-    arm_poses = (ff & _ARMOR_MASK) != 0
-    ff_invul_startup = 1.0 if (len(ff) > 0 and bool(inv_poses[0])) else 0.0
+    # P0-7 fix: Restrict superflash, startup invul, post-flash invul/parry/gp, and armor strictly to seq == 0
+    # (never concatenate seq >= 1 hit cinematics and never hardcode +40f superflash length!).
+    s0_mask = seqs == 0
+    r0 = p_rows[s0_mask] if s0_mask.any() else p_rows
+    ff0 = r0[:, P_FFLAGS] & 0xFFFFFFFF
+    dur0 = r0[:, P_DUR]
+    cum_t0 = np.cumsum(dur0) - dur0
 
-    # Identify superflash invul block (>= 20f contiguous invul) to measure pre-flash startup & post-flash invul.
-    inv_idx = np.nonzero(inv_poses)[0]
-    pre_flash_f = 0
-    flash_end_t = 45
-    if len(inv_idx) > 0:
-        start = int(inv_idx[0])
-        cur_dur = int(dur[start])
-        for k in range(1, len(inv_idx)):
-            if int(inv_idx[k]) == int(inv_idx[k - 1]) + 1:
-                cur_dur += int(dur[int(inv_idx[k])])
-            else:
-                if cur_dur >= 20:
-                    break
-                start = int(inv_idx[k])
-                cur_dur = int(dur[start])
-        if cur_dur >= 20:
-            pre_flash_f = int(cum_t[start])
-            flash_end_t = pre_flash_f + 40
-    pf_inv_f = int(dur[(cum_t >= flash_end_t) & inv_poses].sum())
+    inv0 = (ff0 & _INVUL_MASK) != 0
+    parry0 = (ff0 & _PARRY_GP_MASK) != 0
+    arm0 = (ff0 & _ARMOR_MASK) != 0
+    ff_invul_startup = 1.0 if (len(inv0) > 0 and bool(inv0[0])) else 0.0
+
+    # Find the actual contiguous superflash invul block (>= 20f contiguous invul in seq == 0).
+    flash_start_idx = None
+    flash_end_idx = None
+    i = 0
+    while i < len(inv0):
+        if inv0[i]:
+            j = i
+            while j < len(inv0) and inv0[j]:
+                j += 1
+            if int(dur0[i:j].sum()) >= 20:
+                flash_start_idx, flash_end_idx = i, j
+                break
+            i = j
+        else:
+            i += 1
+
+    # Unified pre-flash startup frames across ALL 218 spells (both has_attack==1 and has_attack==0):
+    # frames in seq == 0 before superflash invul block begins (or before first >=20f pose, else seq == 0 total).
+    if flash_start_idx is not None:
+        pre_flash_f = int(cum_t0[flash_start_idx])
+    else:
+        long_p = np.nonzero(dur0 >= 20)[0]
+        pre_flash_f = int(cum_t0[long_p[0]]) if len(long_p) > 0 else int(dur0.sum())
+
+    # Post-flash invul / parry / guard-point strictly on seq == 0 poses AFTER the contiguous superflash ends.
+    if flash_end_idx is not None:
+        pf_mask = np.zeros(len(inv0), dtype=bool)
+        pf_mask[flash_end_idx:] = inv0[flash_end_idx:] | parry0[flash_end_idx:]
+        pf_inv_f = int(dur0[pf_mask].sum())
+    else:
+        pf_inv_f = int(dur0[parry0].sum())
+
     ff_postflash_invul = _clip(pf_inv_f / 30.0, 0.0, 1.0)
-    ff_armor = 1.0 if bool(arm_poses.any()) else 0.0
+    ff_armor = 1.0 if bool(arm0.any()) else 0.0
 
     has_attack = 1.0 if d("has_attack") > 0.5 else 0.0
+    # Unified spell_startup scale across all 218 spells: pre_flash_startup / 60.0 (clipped [0, 2]).
+    startup = _clip(pre_flash_f / 60.0, 0.0, 2.0)
     if has_attack > 0.5:
-        startup = d("startup")
         active = d("active")
         recovery = d("recovery") if d("recovery") > 0.0 else _clip(max(total_f, 1) / 60.0, 0.0, 2.0)
     else:
-        startup = _clip(pre_flash_f / 60.0, 0.0, 2.0)
         active = 0.0
         recovery = _clip(max(total_f - pre_flash_f, 1) / 60.0, 0.0, 2.0)
 
     af_grazable = 1.0 if (d("af_grazable") > 0.5) else 0.0
     af_guard = 1.0 if (d("af_stand_guard") > 0.5 or d("af_crouch_guard") > 0.5 or d("af_mid") > 0.5) else 0.0
 
-    # Purely .pat-derived usage categories (zero hand-hardcoded card ID lists!)
+    # Semantic spell categories:
+    # - is_reversal_spell: frame-0 invul, seq==0 armor, OR >=8f seq==0 post-flash invul/parry/guard-point (e.g. Youmu 208)
+    # - mutually exclusive 3-way primary type: buff/install/utility vs melee vs projectile
     is_reversal = 1.0 if (ff_invul_startup > 0.5 or ff_armor > 0.5 or pf_inv_f >= 8) else 0.0
-    is_melee = 1.0 if (has_attack > 0.5 and af_grazable < 0.5) else 0.0
-    is_buff = 1.0 if (has_attack < 0.5 and n_seqs == 1 and total_f <= 70) else 0.0
-    is_projectile = 1.0 if (is_melee < 0.5 and is_buff < 0.5) else 0.0
+    is_buff = 1.0 if (ch, cid) in BUFF_INSTALL_SPELLS else 0.0
+    is_melee = 1.0 if (is_buff < 0.5 and has_attack > 0.5 and af_grazable < 0.5) else 0.0
+    is_projectile = 1.0 if (is_buff < 0.5 and is_melee < 0.5) else 0.0
+    is_counter = 1.0 if (ch, cid) in COUNTER_SPELLS else 0.0
 
     return {
         "spell_has_air_act": 1.0 if has_air else 0.0,
@@ -232,11 +312,14 @@ def _extract_spell_pat(kn, ch: int, cid: int) -> dict:
         "is_buff_spell": is_buff,
         "is_projectile_spell": is_projectile,
         "is_melee_spell": is_melee,
+        "is_counter_spell": is_counter,
         # Diagnostic metadata for tables_v14_cards.json
         "_pat_ground_act": (400 + cid) if has_ground else None,
         "_pat_air_act": (450 + cid) if has_air else None,
+        "_pat_has_ground_act": bool(has_ground),
         "_pat_total_frames": total_f,
         "_pat_n_seqs": n_seqs,
+        "_pat_pre_flash_frames": pre_flash_f,
         "_pat_postflash_invul_frames": pf_inv_f,
     }
 
@@ -262,7 +345,7 @@ def build(
     n_rows = len(raw_cards) + 1
     sem = np.zeros((n_rows, len(SEM_NAMES_V14)), dtype=np.float32)
     meta = np.zeros((n_rows, len(META_NAMES_V14)), dtype=np.int16)
-    meta[0] = (-1, -1, 0, -1, 0, 0, 0, 0, 0)  # row 0 = padding / empty
+    meta[0] = (-1, -1, 0, -1, 0, 0, 0, 0, 0, 0, 0)  # row 0 = padding / empty
 
     out_cards = []
     spell_count = 0
@@ -282,6 +365,8 @@ def build(
         has_air_act = 0
         is_permanent = 0
         is_reversal = 0
+        has_ground_act = 1
+        is_counter = 0
 
         if ctype == 0:
             bucket = SYS_BUCKET_BY_ID[cid]
@@ -289,30 +374,44 @@ def build(
             rec["bucket"] = bucket
             rec["flags"] = list(flags)
             sem[row_idx, col[f"sys_{bucket}"]] = 1.0
+            sem[row_idx, col[f"sys_id_{cid}"]] = 1.0
             for f in flags:
                 sem[row_idx, col[f"sys_{f}"]] = 1.0
             usable_in_guard = int("usable_in_guard" in flags)
             invincible = int("invincible" in flags)
             is_permanent = int("permanent" in flags)
             is_reversal = invincible
+            # Verified via th123.exe:0x48a700 (useSystemCard) + all 20 chars' isGround (0x463530) callers:
+            # - ALL 21 system cards are strictly ground-only (has_air_act = 0; 0/20 chars call useSystemCard in air).
+            # - cid=12 (Yoi-goshi) and cid=13 (Ryugyo) are strictly guard-cancel ONLY (has_ground_act = 0, has_air_act = 0).
+            has_air_act = 0
+            has_ground_act = 0 if usable_in_guard else 1
         elif ctype == 1:
             slot = int(r["slot"])
             variant = int(r["variant"])
             sem[row_idx, col[f"slot{slot}"]] = 1.0
             sem[row_idx, col[f"variant{variant}"]] = 1.0
+            # Skill cards (100..199) are usable both grounded and airborne (verified th123.exe air card handler).
+            has_ground_act = 1
+            has_air_act = 1
         elif ctype == 2:
             spell_count += 1
             sp = _extract_spell_pat(kn, ch, cid)
-            for k in SPELL_PAT_COLS + SPELL_CAT_COLS:
+            for k in SPELL_PAT_COLS + SPELL_CAT_COLS + SPELL_COUNTER_COLS:
                 sem[row_idx, col[k]] = float(sp[k])
             has_air_act = int(sp["spell_has_air_act"] > 0.5)
+            has_ground_act = int(sp["_pat_has_ground_act"])
             invincible = int(sp["spell_ff_invul_startup"] > 0.5)
             is_reversal = int(sp["is_reversal_spell"] > 0.5)
+            is_counter = int(sp["is_counter_spell"] > 0.5)
             rec["spell_pat"] = {k: (round(v, 5) if isinstance(v, float) else v) for k, v in sp.items()}
         else:
             raise ValueError(f"Unknown card type {ctype}")
 
-        meta[row_idx] = (slot, variant, cost, ctype, usable_in_guard, invincible, has_air_act, is_permanent, is_reversal)
+        meta[row_idx] = (
+            slot, variant, cost, ctype, usable_in_guard, invincible,
+            has_air_act, is_permanent, is_reversal, has_ground_act, is_counter,
+        )
         out_cards.append(rec)
 
     assert spell_count == 218, f"expected 218 spells, got {spell_count}"

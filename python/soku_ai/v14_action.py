@@ -7,15 +7,21 @@ Key V14 contracts:
       5: UseCard   -> EXCLUSIVE owner of bit5 (0x20): dir(9) + use_d(2) in {Sp (0x20), D+Sp (0x28)} + fixed hold=1
       6 / 7: 66 / 44 dashes (retained & broadened matcher {3,6,9}-0-6 / {1,4,7}-0-4 for ground + air dashes)
   - 60Hz air_combo_lock is DELETED in V14.
-  - should_interrupt_v14(me_prev, me_cur, ext_prev, ext_cur, K, kn): ONLY 3 strictly actor-local (self lag=0,
-    zero future peek) single-edge interrupts shared identically across BC / PPO / Eval / Live:
+  - Interrupt union shared identically across BC / PPO / Eval / Live (`env.py` `Macro.maybe_interrupt`):
+      `env.should_interrupt(prev_view, cur_view, side) OR should_interrupt_v14(me_prev, me_cur, ext_prev, ext_cur, K, kn)`
+    where `should_interrupt_v14` adds 5 strictly actor-local (self lag=0, zero opponent fields, zero future peek)
+    single-edge interrupts:
       1. self_can_act_edge: ((ext_prev.frame_flags & 0x20) == 0) and ((ext_cur.frame_flags & 0x20) != 0)
       2. self_hitstop_end:  in blockstun (150..166) OR attack (300..599), ext_prev.hitstop > K+1 and
                             ext_cur.hitstop <= K+1 (also hitstop > 0 -> 0 when K == 0)
-      3. self_wakeup_buffer_edge: in deterministic KD/tech (97, 98, 99, 197, 198, 199), static .pat
-                            remaining frames reaches K+2 (edge-triggered once per animation)
+      3. self_wakeup_buffer_edge: final non-looping sequence of actual ground wakeup tech (197, 198, 199) ONLY
+                            via `kn.wakeup_final_seq_remaining`, firing at most ONCE per wakeup at rem == K+2
+      4. landing_act_10_enter: me_prev.action != 10 and me_cur.action == 10
+      5. hitstun_entry_50_96:  not (50 <= me_prev.action <= 96) and (50 <= me_cur.action <= 96)
 """
 from __future__ import annotations
+
+from typing import NamedTuple
 
 import numpy as np
 
@@ -81,9 +87,15 @@ AIR_COMBO_LOCK_ENABLED = False
 # Action-state ranges for interrupts and cancellable windows
 BLOCKSTUN_LO, BLOCKSTUN_HI = 150, 166
 ATTACK_LO, ATTACK_HI = 300, 599
-WAKEUP_BUFFER_ACTIONS = frozenset((97, 98, 99, 197, 198, 199))
+SHOT_LO, SHOT_HI = 400, 499
+JUMP_START_LO, JUMP_START_HI = 6, 8
+HITSTUN_LO, HITSTUN_HI = 50, 96
+LANDING_ACTION = 10
+WAKEUP_BUFFER_ACTIONS = frozenset((197, 198, 199))
+KD_WAKEUP_ACTIONS = frozenset((97, 98, 99, 197, 198, 199))
 SOFT_KD_ACTIONS = frozenset((97, 98))
-HARD_KD_ACTIONS = frozenset((100, 102, 107))
+HARD_KD_ACTIONS = frozenset((88, 89))
+GRABBED_ACTIONS = frozenset((100, 102, 107))
 
 # Broadened 66/44 matcher in env.DIR indices:
 #   env.DIR = ((0,0), (-1,1), (0,1), (1,1), (-1,0), (1,0), (-1,-1), (0,-1), (1,-1))
@@ -190,21 +202,27 @@ def decode_v14_action(
 
 # ---- Fair actor-local single-edge interrupts --------------------------------------------------------------
 
+class InterruptReasonsV14(NamedTuple):
+    can_act_edge: bool
+    hitstop_end: bool
+    wakeup_buffer_edge: bool
+    landing_enter: bool
+    hitstun_entry: bool
+
+
 def wakeup_remaining_frames_one(kn, char: int, action: int, seq: int, pose: int, sub: int, ext_frame=None):
-    """Static .pat remaining frames in a deterministic KD/tech animation (97,98,99,197,198,199), or None."""
+    """Static .pat remaining frames in the FINAL non-looping sequence of actual ground wakeup tech
+    (197, 198, 199 ONLY — excludes 97/98/99 and non-final sequences), or None."""
     act = int(action)
     if kn is None or act not in WAKEUP_BUFFER_ACTIONS:
         return None
-    if hasattr(kn, "wakeup_remaining_frames"):
-        rem = kn.wakeup_remaining_frames(int(char), act, int(seq), int(pose), int(sub))
+    if hasattr(kn, "wakeup_final_seq_remaining"):
+        rem = kn.wakeup_final_seq_remaining(int(char), act, int(seq), int(pose), int(sub))
         return None if rem is None or rem < 0 else int(rem)
-    if hasattr(kn, "pose_seq_remaining"):
-        rem = kn.pose_seq_remaining(int(char), act, int(seq), int(pose), int(sub))
-        return None if rem is None or rem < 0 else int(rem)
-    from .game_knowledge import P_DUR, P_LOOP, P_OFF, P_TOTAL
+    from .game_knowledge import P_DUR, P_LOOP, P_NSEQ, P_OFF, P_TOTAL
     key = (int(char) << 48) | (act << 32) | (int(seq) << 16) | int(pose)
     r = kn._row_of_key.get(key)
-    if r is None or r[P_LOOP] != 0:
+    if r is None or r[P_LOOP] != 0 or int(seq) != int(r[P_NSEQ]) - 1:
         return None
     off, dur, total = int(r[P_OFF]), int(r[P_DUR]), int(r[P_TOTAL])
     t = off + min(max(int(sub), 0), max(dur - 1, 0))
@@ -216,21 +234,22 @@ def wakeup_remaining_frames_one(kn, char: int, action: int, seq: int, pose: int,
 
 
 def wakeup_remaining_frames_batch(kn, char, action, seq, pose, sub, ext_frame=None, ext_ok=None) -> np.ndarray:
-    """int64 [N]: static .pat remaining frames for deterministic KD/tech actions, or -1 if unknown/not wakeup."""
+    """int64 [N]: static .pat remaining frames for FINAL non-looping sequence of actual ground wakeup tech
+    (197, 198, 199 ONLY), or -1 if unknown / non-final / not wakeup."""
     act = np.asarray(action, dtype=np.int64)
     N = len(act)
     if kn is None or N == 0:
         return np.full(N, -1, dtype=np.int64)
-    if hasattr(kn, "wakeup_remaining_frames_batch"):
+    if hasattr(kn, "wakeup_final_seq_remaining_batch"):
         return np.asarray(
-            kn.wakeup_remaining_frames_batch(char, act, seq, pose, sub),
+            kn.wakeup_final_seq_remaining_batch(char, act, seq, pose, sub),
             dtype=np.int64,
         )
     out = np.full(N, -1, dtype=np.int64)
-    is_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
+    is_wu = np.isin(act, (197, 198, 199))
     if not is_wu.any():
         return out
-    from .game_knowledge import P_DUR, P_LOOP, P_OFF, P_TOTAL
+    from .game_knowledge import P_DUR, P_LOOP, P_NSEQ, P_OFF, P_TOTAL
     sel = np.flatnonzero(is_wu)
     c = np.asarray(char, dtype=np.int64)[sel]
     a = act[sel]
@@ -242,7 +261,8 @@ def wakeup_remaining_frames_batch(kn, char, action, seq, pose, sub, ext_frame=No
     hit = kn.keys[idx] == key
     r = kn.rows[idx]
     loop = r[:, P_LOOP] != 0
-    ok = hit & ~loop
+    is_final = sq == (r[:, P_NSEQ] - 1)
+    ok = hit & (~loop) & is_final
     off = r[:, P_OFF]
     dur = r[:, P_DUR]
     total = r[:, P_TOTAL]
@@ -257,13 +277,15 @@ def wakeup_remaining_frames_batch(kn, char, action, seq, pose, sub, ext_frame=No
     return out
 
 
-def interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> tuple[bool, bool, bool]:
-    """Evaluate the 3 strictly actor-local V14 single-edge interrupts individually:
-    (self_can_act_edge, self_hitstop_end, self_wakeup_buffer_edge).
+def interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> InterruptReasonsV14:
+    """Evaluate the 5 strictly actor-local V14 single-edge interrupts individually:
+    (self_can_act_edge, self_hitstop_end, self_wakeup_buffer_edge, landing_act_10_enter, hitstun_entry_50_96).
     Zero opponent fields, zero future peek, zero 60Hz air_combo_lock."""
     if me_prev is None or me_cur is None:
-        return (False, False, False)
+        return InterruptReasonsV14(False, False, False, False, False)
     k = max(int(K), 0)
+    act_prev = int(me_prev.action)
+    act_cur = int(me_cur.action)
 
     # 1. self_can_act_edge: frame_flags bit5 (0x20) rising edge 0 -> 1
     can_act_edge = False
@@ -272,7 +294,6 @@ def interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> tup
 
     # 2. self_hitstop_end: in blockstun (150..166) or attack (300..599), hitstop crosses <= K+1 (or >0 -> 0 at K==0)
     hitstop_end = False
-    act_cur = int(me_cur.action)
     if ext_prev is not None and ext_cur is not None:
         if (BLOCKSTUN_LO <= act_cur <= BLOCKSTUN_HI) or (ATTACK_LO <= act_cur <= ATTACK_HI):
             hs0 = int(ext_prev.hitstop)
@@ -280,17 +301,17 @@ def interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> tup
             if (hs0 > k + 1 and hs1 <= k + 1) or (k == 0 and hs0 > 0 and hs1 == 0):
                 hitstop_end = True
 
-    # 3. self_wakeup_buffer_edge: deterministic KD/tech remaining frames reaches K+2 (edge-triggered once/anim)
+    # 3. self_wakeup_buffer_edge: final non-looping seq of ground wakeup tech (197, 198, 199) reaches K+2
     wakeup_edge = False
     if act_cur in WAKEUP_BUFFER_ACTIONS and kn is not None:
         ef_cur = ext_cur.frame if ext_cur is not None else None
         rem_cur = wakeup_remaining_frames_one(kn, me_cur.character, act_cur, me_cur.sequence, me_cur.pose, me_cur.sub, ef_cur)
         if rem_cur is not None:
             target = k + 2
-            if int(me_prev.action) == act_cur and int(me_prev.sequence) == int(me_cur.sequence):
+            if act_prev == act_cur and int(me_prev.sequence) == int(me_cur.sequence):
                 ef_prev = ext_prev.frame if ext_prev is not None else None
                 rem_prev = wakeup_remaining_frames_one(
-                    kn, me_prev.character, int(me_prev.action), int(me_prev.sequence),
+                    kn, me_prev.character, act_prev, int(me_prev.sequence),
                     int(me_prev.pose), int(me_prev.sub), ef_prev,
                 )
             else:
@@ -300,14 +321,20 @@ def interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> tup
             else:
                 wakeup_edge = (rem_prev > target and rem_cur <= target)
 
-    return (can_act_edge, hitstop_end, wakeup_edge)
+    # 4. landing_act_10_enter: actor enters landing recovery action 10
+    landing_enter = (act_prev != LANDING_ACTION) and (act_cur == LANDING_ACTION)
+
+    # 5. hitstun_entry_50_96: actor enters hitstun (50..96)
+    hitstun_entry = (not (HITSTUN_LO <= act_prev <= HITSTUN_HI)) and (HITSTUN_LO <= act_cur <= HITSTUN_HI)
+
+    return InterruptReasonsV14(can_act_edge, hitstop_end, wakeup_edge, landing_enter, hitstun_entry)
 
 
 def should_interrupt_v14(me_prev, me_cur, ext_prev, ext_cur, K: int, kn) -> bool:
-    """ONLY the 3 strictly actor-local (self lag=0, zero future peek) single-edge V14 interrupts.
-    Shared identically across BC / PPO / Eval / Live."""
-    a, b, c = interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K, kn)
-    return a or b or c
+    """5 strictly actor-local (self lag=0, zero future peek) single-edge V14 interrupts.
+    Combined via OR with `env.should_interrupt` across BC / PPO / Eval / Live."""
+    r = interrupt_v14_reasons(me_prev, me_cur, ext_prev, ext_cur, K, kn)
+    return r[0] or r[1] or r[2] or r[3] or r[4]
 
 
 def should_interrupt_v14_batch(
@@ -346,7 +373,7 @@ def should_interrupt_v14_batch(
     hs_k0 = (k1 == 0) & (hs[:-1] > 0) & (hs[1:] == 0)
     hs_end = both_ext & in_hs & (hs_cross | hs_k0)
 
-    # 3. self_wakeup_buffer_edge
+    # 3. self_wakeup_buffer_edge (197, 198, 199 final non-looping seq ONLY)
     wu_edge = np.zeros(L - 1, dtype=bool)
     if kn is not None:
         sq = np.asarray(seq, dtype=np.int64)
@@ -356,7 +383,15 @@ def should_interrupt_v14_batch(
         same_anim = (act[1:] == act[:-1]) & (sq[1:] == sq[:-1]) & (rem[:-1] >= 0)
         wu_edge = has_cur & np.where(same_anim, (rem[:-1] > target) & (rem[1:] <= target), rem[1:] == target)
 
-    out[1:] = can_act | hs_end | wu_edge
+    # 4. landing_act_10_enter
+    landing_enter = (act[:-1] != LANDING_ACTION) & (act[1:] == LANDING_ACTION)
+
+    # 5. hitstun_entry_50_96
+    in_hs50_prev = (act[:-1] >= HITSTUN_LO) & (act[:-1] <= HITSTUN_HI)
+    in_hs50_cur = (act[1:] >= HITSTUN_LO) & (act[1:] <= HITSTUN_HI)
+    hitstun_entry = (~in_hs50_prev) & in_hs50_cur
+
+    out[1:] = can_act | hs_end | wu_edge | landing_enter | hitstun_entry
     return out
 
 
@@ -498,17 +533,38 @@ def label_intents_v14(act, kx, ky, face, btns, char: int, ok, *, with_421: bool 
     return res
 
 
-def cancellable_window_mask_batch(action, frame_flags=None, hitstop=None, ext_ok=None) -> np.ndarray:
-    """bool [L]: True on legal cancellable / actionable frames for BC v14 per-char calibration:
+def cancellable_window_mask_batch(
+    action,
+    frame_flags=None,
+    hitstop=None,
+    ext_ok=None,
+    *,
+    char=None,
+    card_id=None,
+    y=None,
+) -> np.ndarray:
+    """bool [L]: True on legal cancellable / actionable frames for BC v14 & PPO KL windows:
       - can_act (frame_flags & 0x20 != 0; fallback action < 50 or 200..215 without ext)
-      - blockstun (150..166: BE D / guard-cancel card)
-      - deterministic KD/tech wakeup buffer (97, 98, 99, 197, 198, 199)
+      - blockstun (150..166: BE D / guard-cancel card; final actionable guard-recovery also allows normal cards)
+      - KD/tech wakeup buffer (97, 98, 99, 197, 198, 199)
       - attack hitstop cancel window (300..599 with hitstop > 0)
+      - bullet/shot attack cancel window (400..499: legal shot-to-skill/spell/system card cancels even with hitstop==0)
+      - jump-startup cancel window (6..8: legal air-card cancels)
+
+    When `card_id` is supplied (card-aware mode), applies the exact `assemble_v14.usable_now` legality rules:
+      - Guard-only cards (`guard_ok & ~ground_ok & ~air_ok`, i.e., `12` Yoi-goshi & `13` Feather Robe) are legal
+        ONLY inside `in_block` (150..166) and strictly False in `in_wu` (even though `13` has `invincible=1`),
+        `can_act`, `hs_cancel`, `in_shot`, and `in_jmp`.
+      - `CARD_HAS_GROUND_ACT_V14` and `CARD_HAS_AIR_ACT_V14` gate BOTH system cards (`kind == 0`) AND spells
+        (`kind == 2`); skills (`kind == 1`) remain ground+air usable.
+      - Final actionable guard-recovery frames (`in_block & can_act`) permit both `guard_ok` and `normal_ok`.
     """
     act = np.asarray(action, dtype=np.int64)
     in_block = (act >= BLOCKSTUN_LO) & (act <= BLOCKSTUN_HI)
     in_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
     in_atk = (act >= ATTACK_LO) & (act <= ATTACK_HI)
+    in_shot = (act >= SHOT_LO) & (act <= SHOT_HI)
+    in_jmp = (act >= JUMP_START_LO) & (act <= JUMP_START_HI)
     fallback_act = (act < 50) | ((act >= 200) & (act <= 215))
     if frame_flags is not None and ext_ok is not None:
         eok = np.asarray(ext_ok, dtype=bool)
@@ -520,7 +576,38 @@ def cancellable_window_mask_batch(action, frame_flags=None, hitstop=None, ext_ok
         hs_cancel = eok & in_atk & (np.asarray(hitstop, dtype=np.int64) > 0)
     else:
         hs_cancel = np.zeros_like(in_block)
-    return can_act | in_block | in_wu | hs_cancel
+    if card_id is None:
+        return can_act | in_block | in_wu | hs_cancel | in_shot | in_jmp
+
+    from . import tables_v14 as T
+
+    cid_a = np.broadcast_to(np.asarray(card_id, dtype=np.int64), act.shape)
+    ch_a = np.zeros_like(act) if char is None else np.broadcast_to(np.asarray(char, dtype=np.int64), act.shape)
+    cidx = T.card_index(ch_a, cid_a)
+    valid_card = (cid_a >= 0) & (cid_a < T.NO_CARD) & (cidx > 0)
+    kind_i = T.CARD_KIND_V14[cidx]
+    guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
+    invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
+    air_ok = (kind_i == 1) | (T.CARD_HAS_AIR_ACT_V14[cidx] != 0)
+    ground_ok = (kind_i == 1) | (T.CARD_HAS_GROUND_ACT_V14[cidx] != 0)
+    guard_only = guard_ok & (~ground_ok) & (~air_ok)
+    wu_ok = invul_or_rev & (~guard_only) & ground_ok
+    airborne = np.zeros_like(in_block) if y is None else (np.broadcast_to(np.asarray(y, dtype=np.float64), act.shape) > 0.0)
+    normal_ok = np.where(airborne, air_ok, ground_ok)
+    ctx_ok = np.where(
+        in_block,
+        guard_ok | (can_act & normal_ok),
+        np.where(
+            in_wu,
+            wu_ok,
+            np.where(
+                can_act | hs_cancel | in_shot,
+                normal_ok,
+                np.where(in_jmp, air_ok, False),
+            ),
+        ),
+    )
+    return valid_card & ctx_ok
 
 
 def _ego_dir_batch(kx, ky, face) -> np.ndarray:
@@ -531,6 +618,90 @@ def _ego_dir_batch(kx, ky, face) -> np.ndarray:
     for i, (dx, dy) in enumerate(DIR):
         lut[dx + 1, dy + 1] = i
     return lut[ex, ey]
+
+
+_DIR_WORLD_LEFT_NP = np.asarray(_DIR_WORLD_LEFT, dtype=np.int64)
+
+
+class _LabelsDictV14(dict):
+    """Dict of pure np.ndarray BC v14 labels carrying a lightweight `k_shifted` guard against double-shifting."""
+
+    __slots__ = ("k_shifted",)
+
+    def __init__(self, *args, k_shifted: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.k_shifted = bool(k_shifted)
+
+
+def _self_base_interrupts_batch(act: np.ndarray, face: np.ndarray) -> np.ndarray:
+    """Actor-local subset of env.should_interrupt (face flip, blockstun enter/switch/exit, recoverable exit)."""
+    L = len(act)
+    out = np.zeros(L, dtype=bool)
+    if L <= 1:
+        return out
+    t6 = face[1:] != face[:-1]
+    blk = (act >= BLOCKSTUN_LO) & (act <= BLOCKSTUN_HI)
+    rec = ((act >= 50) & (act <= 99)) | np.isin(act, (100, 143, 145, 180, 181, 197, 198, 199))
+    t5 = (blk[1:] & (act[1:] != act[:-1])) | (blk[:-1] & ~blk[1:]) | (rec[:-1] & ~rec[1:])
+    out[1:] = t6 | t5
+    return out
+
+
+def shift_labels_v14_for_K(labels: dict[str, np.ndarray], face, K) -> dict[str, np.ndarray]:
+    """Consistently shift K=0 execution-time BC v14 labels to decision time for own input delay K (scalar or [L]).
+
+    For decision frame t with input delay K[t], the decided action executes at u = t + K[t]:
+      - ALL execution-time labels (`intent`, `chord`, `use_d`, `skill_bc`, `hold`, `sup`, `h_sup`, `cmin`,
+        `dir_onset_mask`, `cancellable_window_mask`, `intr`, `intr_v14_self`) shift identically to u = t + K[t].
+      - `dir[t]` is projected into decision-time `face[t]` ego coordinates so `decode_v14_action(..., face[t])`
+        emits the exact world direction executed at u + 1.
+      - Tail frames with t + K[t] >= L are cleanly masked (`sup = h_sup = False`).
+      - Raises ValueError if called on an already K-shifted label dict (prevents accidental double-shifting!).
+    """
+    if getattr(labels, "k_shifted", False):
+        raise ValueError("shift_labels_v14_for_K: labels were already shifted for K; pass K=0 execution labels")
+
+    L = len(labels["intent"])
+    if L == 0:
+        return _LabelsDictV14({k: np.asarray(v).copy() for k, v in labels.items()}, k_shifted=True)
+
+    K_arr = np.clip(np.broadcast_to(np.asarray(K, dtype=np.int64), (L,)), 0, 8)
+    t_idx = np.arange(L, dtype=np.int64)
+    u_raw = t_idx + K_arr
+    in_b = u_raw < L
+    u = np.minimum(u_raw, L - 1)
+
+    face_all = np.asarray(face, dtype=np.int64)
+    face_t = face_all[:L]
+
+    if "kx" in labels and "ky" in labels and len(labels["kx"]) >= L + 1:
+        kx_a = np.asarray(labels["kx"], dtype=np.int64)
+        ky_a = np.asarray(labels["ky"], dtype=np.int64)
+        tgt_dir = np.where(in_b, _ego_dir_batch(kx_a[u + 1], ky_a[u + 1], face_t), 0)
+    else:
+        # Fallback if raw kx/ky not attached: flip horizontal dir whenever face[t] != face[u]
+        d_u = np.asarray(labels["dir"], dtype=np.int64)[u]
+        f_u = face_all[u]
+        flipped = (face_t < 0) != (f_u < 0)
+        tgt_dir = np.where(in_b, np.where(flipped, _DIR_WORLD_LEFT_NP[d_u], d_u), 0)
+
+    out = _LabelsDictV14(k_shifted=bool(np.any(K_arr != 0)))
+    for k, v in labels.items():
+        out[k] = v
+    out["intent"] = np.where(in_b, labels["intent"][u], 0)
+    out["dir"] = tgt_dir
+    out["chord"] = np.where(in_b, labels["chord"][u], 0)
+    out["use_d"] = np.where(in_b, labels["use_d"][u], 0)
+    out["skill_bc"] = np.where(in_b, labels["skill_bc"][u], 0)
+    out["hold"] = np.where(in_b, labels["hold"][u], 0)
+    out["sup"] = np.asarray(labels["sup"], dtype=bool)[u] & in_b
+    out["h_sup"] = np.asarray(labels["h_sup"], dtype=bool)[u] & in_b
+    out["cmin"] = np.where(in_b, labels["cmin"][u], 0)
+    out["dir_onset_mask"] = np.asarray(labels["dir_onset_mask"], dtype=bool)[u] & in_b
+    out["cancellable_window_mask"] = np.asarray(labels["cancellable_window_mask"], dtype=bool)[u] & in_b
+    out["intr"] = np.asarray(labels["intr"], dtype=bool)[u] & in_b
+    out["intr_v14_self"] = np.asarray(labels["intr_v14_self"], dtype=bool)[u] & in_b
+    return out
 
 
 def build_labels_v14_arrays(
@@ -555,13 +726,9 @@ def build_labels_v14_arrays(
 ) -> dict[str, np.ndarray]:
     """Build unambiguous V14 BC labels directly from segment arrays of length L + 1 (decisions t in [0, L)).
 
-    Args:
-      act, seq, pose, sub, kx, ky, btns, face: arrays of length L + 1 (frame t+1 holds the key executed by decision t).
-      frame_flags, hitstop, ext_frame, ext_ok: optional length >= L ext arrays for self interrupts & cancel windows.
-      base_intr: optional bool [L] of delayed fair-view interrupts (combined via OR with V14 self-local interrupts).
-      K: scalar int or int64 [L] own input delay.
-      kn: optional GameKnowledge instance for self_wakeup_buffer_edge.
-      ok: optional bool [L] playable transition mask (defaults to all True).
+    Always builds execution-time (K=0) labels & interrupts first (consistent with `env.py`'s union of
+    `env.should_interrupt` OR `should_interrupt_v14`), and if `K != 0` cleanly shifts BOTH execution labels
+    and interrupts via `shift_labels_v14_for_K` so there is ZERO hybrid desync.
     """
     from .train_bc import split_hold_runs_v8
 
@@ -574,10 +741,11 @@ def build_labels_v14_arrays(
     if L <= 0:
         empty_i = np.zeros(0, dtype=np.int64)
         empty_b = np.zeros(0, dtype=bool)
-        return dict(
+        return _LabelsDictV14(
             intent=empty_i, dir=empty_i, chord=empty_i, use_d=empty_i, skill_bc=empty_i, hold=empty_i,
             sup=empty_b, h_sup=empty_b, cmin=empty_i, dir_onset_mask=empty_b,
             cancellable_window_mask=empty_b, intr=empty_b, intr_v14_self=empty_b,
+            kx=kx_a, ky=ky_a, btns=btns_a, face=face_a,
         )
 
     ok_list = [True] * L if ok is None else np.asarray(ok, dtype=bool).tolist()[:L]
@@ -590,24 +758,33 @@ def build_labels_v14_arrays(
         hs_a = np.asarray(hitstop, dtype=np.int64)[:L]
         ef_a = np.zeros(L, dtype=np.int64) if ext_frame is None else np.asarray(ext_frame, dtype=np.int64)[:L]
         eok_a = np.asarray(ext_ok, dtype=bool)[:L]
-        intr_self = should_interrupt_v14_batch(
-            np.full(L, int(char), dtype=np.int64),
-            act_a[:L],
-            np.asarray(seq, dtype=np.int64)[:L],
-            np.asarray(pose, dtype=np.int64)[:L],
-            np.asarray(sub, dtype=np.int64)[:L],
-            ff_a,
-            hs_a,
-            ef_a,
-            eok_a,
-            K,
-            kn,
-        )
     else:
-        ff_a = hs_a = eok_a = None
-        intr_self = np.zeros(L, dtype=bool)
+        ff_a = np.zeros(L, dtype=np.int64)
+        hs_a = np.zeros(L, dtype=np.int64)
+        ef_a = np.zeros(L, dtype=np.int64)
+        eok_a = np.zeros(L, dtype=bool)
 
-    intr = intr_self if base_intr is None else (np.asarray(base_intr, dtype=bool)[:L] | intr_self)
+    # Always compute execution-time (K=0) actor-local V14 interrupts first (zero hybrid desync when K>0!)
+    intr_self = should_interrupt_v14_batch(
+        np.full(L, int(char), dtype=np.int64),
+        act_a[:L],
+        np.asarray(seq, dtype=np.int64)[:L],
+        np.asarray(pose, dtype=np.int64)[:L],
+        np.asarray(sub, dtype=np.int64)[:L],
+        ff_a,
+        hs_a,
+        ef_a,
+        eok_a,
+        0,
+        kn,
+    )
+
+    if base_intr is None:
+        base_a = _self_base_interrupts_batch(act_a[:L], face_a[:L])
+    else:
+        base_a = np.asarray(base_intr, dtype=bool)[:L]
+    intr = base_a | intr_self
+
     # Strip bit5 from non-UseCard frames before hold chunking so held Sp after a rising edge is clean Direct
     btns_chunk = btns_a.copy()
     for t in range(L):
@@ -623,7 +800,7 @@ def build_labels_v14_arrays(
 
     # Target ego dir: key executing at t -> t+1, relative to facing at t
     tgt_dir = _ego_dir_batch(kx_a[1 : L + 1], ky_a[1 : L + 1], face_a[:L])
-    # Previous executed ego dir: key executed at t, relative to facing at t
+    # Previous executed ego dir: key executed at t, relative to facing at t (GUARDRAIL #134: MUST stay face[t]!)
     prev_dir = _ego_dir_batch(kx_a[:L], ky_a[:L], face_a[:L])
     dir_onset_mask = tgt_dir != prev_dir
 
@@ -633,9 +810,15 @@ def build_labels_v14_arrays(
     skill_bc = ((payload & BIT_C) != 0).astype(np.int64)  # 0=B (0x02), 1=C (0x04)
     hold = np.where(intent == INTENT_DIRECT, np.asarray(hold_y, dtype=np.int64), 0)
 
-    cancel_mask = cancellable_window_mask_batch(act_a[:L], ff_a, hs_a, eok_a)
+    has_ext_in = (frame_flags is not None and hitstop is not None and ext_ok is not None)
+    cancel_mask = cancellable_window_mask_batch(
+        act_a[:L],
+        ff_a if has_ext_in else None,
+        hs_a if has_ext_in else None,
+        eok_a if has_ext_in else None,
+    )
 
-    return dict(
+    out = _LabelsDictV14(
         intent=intent,
         dir=tgt_dir,
         chord=chord,
@@ -649,7 +832,14 @@ def build_labels_v14_arrays(
         cancellable_window_mask=cancel_mask,
         intr=intr,
         intr_v14_self=intr_self,
+        kx=kx_a,
+        ky=ky_a,
+        btns=btns_a,
+        face=face_a,
     )
+    if np.any(np.asarray(K, dtype=np.int64) != 0):
+        return shift_labels_v14_for_K(out, face_a, K)
+    return out
 
 
 def build_labels_v14(
@@ -668,8 +858,9 @@ def build_labels_v14(
 ) -> dict[str, np.ndarray]:
     """Build unambiguous BC v14 labels for playable segment [ss, se) of match [f0, f1) in a blocks_v13.Block.
 
-    Uses the exact same 3 actor-local V14 interrupts (`should_interrupt_v14_batch`) combined with delayed fair-view
-    interrupts (and ZERO air_combo_lock).
+    Uses the exact same union (`env.should_interrupt` OR `should_interrupt_v14`, ZERO air_combo_lock).
+    When `K=0`, returns execution-time labels ready for `shift_labels_v14_for_K(lab, lab['face'], K)`.
+    When `K>0` (scalar or [L]), shifts BOTH execution labels and interrupts consistently with ZERO hybrid desync.
     """
     from .game_knowledge import knowledge
     from .wire_cache import prepare_v8_segment
@@ -703,8 +894,4 @@ def build_labels_v14(
     out["g_me"] = np.asarray(seg["g_me"], dtype=np.int64)
     out["g_opp"] = np.asarray(seg["g_opp"], dtype=np.int64)
     out["ready"] = np.asarray(seg["ready"], dtype=bool)
-    out["kx"] = kx
-    out["ky"] = ky
-    out["btns"] = btns
-    out["face"] = face
     return out

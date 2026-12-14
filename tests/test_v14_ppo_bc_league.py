@@ -380,6 +380,165 @@ class TestSMDPDualHorizonPPO:
         assert ctx_strict["wakeup_reversal_card"].tolist() == [False, False, False, False, False]
         assert ctx_strict["hitstop_cancel_card"].tolist() == [False, False, False, False, False]
 
+        # 6. P0-8: 400..499 bullet-to-card cancels (me.hitstop==0) & 6..8 jump-startup air-card cancels!
+        ctx_p08 = SMDP.build_v14_kl_context_masks(
+            torch.tensor([401, 410, 415, 320, 6, 7, 8, 410]),
+            torch.tensor([0, 0, 0, 0, 0, 0, 0, 0]),
+            torch.tensor([True, True, True, True, True, True, True, False]),
+            has_air_card=torch.tensor([True, True, True, True, True, False, True, True]),
+        )
+        assert ctx_p08["hitstop_cancel_card"].tolist() == [True, True, True, False, False, False, False, False]
+        assert ctx_p08["neutral_card"].tolist() == [False, False, False, False, True, False, True, False]
+
+        # Parity with v14_action.cancellable_window_mask_batch: 400..499 shot cancels allowed even with ff=0, hs=0!
+        ctx_p08_ff = SMDP.build_v14_kl_context_masks(
+            torch.tensor([410, 410, 320, 320]),
+            torch.tensor([0, 3, 0, 3]),
+            torch.tensor([True, True, True, True]),
+            me_frame_flags=torch.tensor([0, 0x200000, 0, 0]),
+        )
+        assert ctx_p08_ff["hitstop_cancel_card"].tolist() == [True, True, False, True]
+
+        # 7. Addendum A/B + #148: guard-only 12/13 (even 13 invincible!), ground-only system cards, air-only Suwako 207,
+        #    and final actionable guard-recovery (in_block & ff & 0x20)
+        from soku_ai import tables_v14 as T14
+        idx_c12 = int(T14.card_index(0, 12))     # Yoi-goshi (guard-only)
+        idx_c13 = int(T14.card_index(0, 13))     # Feather Robe (guard-only, invincible=1!)
+        idx_c16 = int(T14.card_index(0, 16))     # Frozen Frog (system: ground=1, air=0)
+        idx_c0 = int(T14.card_index(0, 0))       # Grimoire (system: ground=1, air=0)
+        idx_s207 = int(T14.card_index(19, 207))  # Suwako 207 (spell: ground=0, air=1)
+
+        # Feather Robe (13) across [neutral, blockstun, wakeup, hitstop, shot, jump_start, block_can_act]
+        c13_ctx = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 152, 198, 320, 410, 6, 150]),
+            torch.tensor([0, 0, 0, 5, 0, 0, 0]),
+            torch.ones(7, dtype=torch.bool),
+            me_frame_flags=torch.tensor([0x20, 0, 0, 0, 0, 0, 0x20]),
+            front_card_idx=torch.full((7,), idx_c13, dtype=torch.long),
+        )
+        assert c13_ctx["guard_cancel_card"].tolist() == [False, True, False, False, False, False, True]
+        assert c13_ctx["wakeup_reversal_card"].tolist() == [False] * 7
+        assert c13_ctx["hitstop_cancel_card"].tolist() == [False] * 7
+        assert c13_ctx["neutral_card"].tolist() == [False] * 7
+        assert c13_ctx["card_ready"].tolist() == [False, True, False, False, False, False, True]
+
+        # Yoi-goshi (12) strictly guard-cancel only
+        c12_ctx = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 155, 198, 410]),
+            torch.tensor([0, 0, 0, 0]),
+            torch.ones(4, dtype=torch.bool),
+            front_card_idx=torch.full((4,), idx_c12, dtype=torch.long),
+        )
+        assert c12_ctx["guard_cancel_card"].tolist() == [False, True, False, False]
+        assert c12_ctx["card_ready"].tolist() == [False, True, False, False]
+
+        # System card ground=1, air=0 (cid=16 Frozen Frog): ground neutral/shot OK; air/jump-startup BLOCKED!
+        c16_ctx = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 0, 6, 410, 410]),
+            torch.zeros(5, dtype=torch.long),
+            torch.ones(5, dtype=torch.bool),
+            is_airborne=torch.tensor([False, True, False, False, True]),
+            front_card_idx=torch.full((5,), idx_c16, dtype=torch.long),
+        )
+        assert c16_ctx["neutral_card"].tolist() == [True, False, False, False, False]
+        assert c16_ctx["hitstop_cancel_card"].tolist() == [False, False, False, True, False]
+
+        # Air-only Suwako 207 (ground=0, air=1): blocked on ground, legal airborne & jump startup!
+        s207_ctx = SMDP.build_v14_kl_context_masks(
+            torch.tensor([0, 0, 6]),
+            torch.zeros(3, dtype=torch.long),
+            torch.ones(3, dtype=torch.bool),
+            is_airborne=torch.tensor([False, True, False]),
+            front_card_idx=torch.full((3,), idx_s207, dtype=torch.long),
+        )
+        assert s207_ctx["neutral_card"].tolist() == [False, True, True]
+
+        # Final actionable guard-recovery (#148): normal card (cid=0) legal on in_block & ff & 0x20, blocked when ff==0
+        rec_ctx = SMDP.build_v14_kl_context_masks(
+            torch.tensor([152, 152]),
+            torch.tensor([0, 0]),
+            torch.tensor([True, True]),
+            me_frame_flags=torch.tensor([0x20, 0]),
+            is_airborne=torch.tensor([False, False]),
+            front_card_idx=torch.tensor([idx_c0, idx_c0]),
+        )
+        assert rec_ctx["neutral_card"].tolist() == [True, False]
+        assert rec_ctx["guard_cancel_card"].tolist() == [False, False]
+
+    def test_p1_1_popart_old_v_norm_coordinate_frame_1000x_shift(self):
+        """P1-1: Recomputing old_v_norm after popart.update_stats preserves exact coordinate frame on 1000x shifts."""
+        torch.manual_seed(111)
+        actor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
+        anchor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
+        anchor.load_state_dict(actor.state_dict())
+        anchor.requires_grad_(False)
+        critic = P14.CriticV14(d_c=64)
+        adapter = P14.PPOAdapterV14(actor=actor, critic=critic)
+
+        B, T = 2, 16
+        ax = M14.dummy_actor_inputs(actor, batch=B * T, n_enemy=2, n_back=2)
+        cx = P14.dummy_critic_inputs(critic, batch=B * T, n_enemy=2, n_back=2)
+        for k in ("self", "opp", "rel", "priv"):
+            cx[k] = torch.randn_like(cx[k]) * 0.5
+        ax_seq = {k: v.reshape(B, T, *v.shape[1:]) for k, v in ax.items()}
+        cx_seq = {k: v.reshape(B, T, *v.shape[1:]) for k, v in cx.items()}
+
+        # Direct coordinate-frame invariant under 1000x return scale shift
+        with torch.no_grad():
+            v_denorm0, old_v_norm_stale, _, _ = adapter.forward_critic_chunk(cx_seq, batch_first=True)
+        huge_returns = torch.stack(
+            (torch.randn(B * T) * 1000.0 + 1500.0, torch.randn(B * T) * 1000.0 - 2000.0), dim=-1
+        )
+        adapter.critic.popart.update_stats(huge_returns)
+        with torch.no_grad():
+            _, new_v_norm, _, _ = adapter.forward_critic_chunk(cx_seq, batch_first=True)
+            old_v_norm_fixed = adapter.critic.popart.normalize(v_denorm0)
+
+        stale_err = float((new_v_norm - old_v_norm_stale).abs().max().item())
+        fixed_err = float((new_v_norm - old_v_norm_fixed).abs().max().item())
+        assert stale_err > 1.0, f"Expected large stale coordinate error, got {stale_err}"
+        assert fixed_err < 1e-4, f"P1-1 failed: max|new_v_norm - old_v_norm| = {fixed_err} >= 1e-4"
+
+        # End-to-end check through ppo_v14_adapter_step with lr=0: clipped VF loss == unclipped VF loss!
+        critic2 = P14.CriticV14(d_c=64)
+        adapter2 = P14.PPOAdapterV14(actor=actor, critic=critic2)
+        acts = torch.zeros(B, T, 6, dtype=torch.long)
+        with torch.no_grad():
+            feat, _, _, _, _ = adapter2.forward_actor_chunk(ax_seq, batch_first=True)
+            h0 = adapter2.ar_heads(feat, acts[..., 0], acts[..., 1], acts[..., 2], char_idx=ax_seq["ids"][..., 2])
+            old_lp = SMDP.v14_log_prob(h0, acts)
+
+        batch_1000x = dict(
+            actor_seq=ax_seq,
+            critic_seq=cx_seq,
+            actions=acts,
+            old_logp=old_lp,
+            rewards=torch.full((B, T), 1000.0),
+            dt=torch.ones(B, T),
+            round_done=torch.zeros(B, T, dtype=torch.bool),
+            match_done=torch.zeros(B, T, dtype=torch.bool),
+            alive=torch.ones(B, T, dtype=torch.bool),
+            active=torch.ones(B, T, dtype=torch.bool),
+        )
+        opt_zero = torch.optim.SGD(adapter2.parameters(), lr=0.0)
+        _, st_clip = SMDP.ppo_v14_adapter_step(
+            adapter2, anchor, batch_1000x, opt_zero, cfg=SMDP.PPOV14Config(vf_clip=0.2), critic_only=True
+        )
+        # Re-evaluate unclipped VF loss with same post-update PopArt stats -> must match st_clip["vf_loss"]!
+        with torch.no_grad():
+            _, v_norm_post, _, _ = adapter2.forward_critic_chunk(cx_seq, batch_first=True)
+            v_denorm_post = adapter2.critic.popart.denormalize(v_norm_post)
+            gae = SMDP.smdp_dual_gae_v14(
+                batch_1000x["rewards"], v_denorm_post[..., 0], v_denorm_post[..., 1],
+                batch_1000x["dt"], batch_1000x["round_done"], batch_1000x["match_done"],
+                torch.zeros(B), torch.zeros(B),
+            )
+            vf_unclip, _, _, _ = SMDP.dual_value_loss_v14(
+                v_norm_post[..., 0], v_norm_post[..., 1], gae.ret_tac, gae.ret_mat,
+                popart_head=adapter2.critic.popart, predictions_normalized=True, clip_vf=0.0,
+            )
+        assert abs(st_clip["vf_loss"] - float(vf_unclip.item())) < 1e-4
+
     def test_execution_pulse_schedule_and_end_to_end_adapter_step_chunk128(self):
         """Forbid leaky combo_execution_v1; verify pulse/head_isolated & chunk=128 PPOAdapterV14 step."""
         with pytest.raises(ValueError, match="combo_execution_v1"):
@@ -391,10 +550,17 @@ class TestSMDPDualHorizonPPO:
         assert pulse.execution_kl_scale(2) == pytest.approx(1.0)
 
         # End-to-end differentiable PPOAdapterV14 + CriticV14 step with chunk=128 (tiny widths for fast CPU test)
-        # Uses live assemble_v14 default dims (self=178, opp=179, rel=73, card_slots=54, weather=47, obj=64, c_priv=26)!
+        # Uses live assemble_v14 Addendum A/B dims (self=182, opp=183, rel=78, card_slots=76, weather=47, obj=69, c_priv=26)!
         torch.manual_seed(14)
         actor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
-        assert actor.cfg["card_slot_dim"] == 54 and actor.cfg["groups"]["weather"] == 47 and actor.cfg["obj_dim"] == 64
+        assert (
+            actor.cfg["groups"]["self"] == 182
+            and actor.cfg["groups"]["opp"] == 183
+            and actor.cfg["groups"]["rel"] == 78
+            and actor.cfg["card_slot_dim"] == 76
+            and actor.cfg["groups"]["weather"] == 47
+            and actor.cfg["obj_dim"] == 69
+        )
         anchor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
         anchor.load_state_dict(actor.state_dict())
         anchor.requires_grad_(False)
@@ -502,14 +668,27 @@ class TestBCV14:
         assert 1.0 < mid < 1.50
         assert BC14.annealed_onset_weight(99, 100, 1.50) == pytest.approx(1.0)
 
-        # Validation gate: dir_change_rate in [0.20, 0.24]
+        # Validation gate (P0-9 recalibrated): dir_change_rate in [0.15, 0.23] + stochastic sample mode
+        assert BC14.DIR_CHANGE_RATE_LO == pytest.approx(0.15)
+        assert BC14.DIR_CHANGE_RATE_HI == pytest.approx(0.23)
         prev = np.zeros(100, dtype=np.int64)
-        pred_ok = np.zeros(100, dtype=np.int64); pred_ok[:22] = 1
-        pred_lo = np.zeros(100, dtype=np.int64); pred_lo[:15] = 1
-        pred_hi = np.zeros(100, dtype=np.int64); pred_hi[:30] = 1
+        pred_ok = np.zeros(100, dtype=np.int64); pred_ok[:18] = 1
+        pred_lo = np.zeros(100, dtype=np.int64); pred_lo[:10] = 1
+        pred_hi = np.zeros(100, dtype=np.int64); pred_hi[:28] = 1
         assert BC14.validate_dir_change_rate_gate(pred_ok, prev)["passed"] is True
         assert BC14.validate_dir_change_rate_gate(pred_lo, prev)["passed"] is False
         assert BC14.validate_dir_change_rate_gate(pred_hi, prev)["passed"] is False
+
+        # Stochastic / sample-mode evaluation on 2D logits where argmax stays 0 (rate=0.0) but sample rate is ~0.18!
+        logits = np.full((1000, M14.N_DIR), -4.0, dtype=np.float32)
+        logits[:, 0] = 1.52  # softmax P(0) ~= 0.82 -> expected change rate ~= 0.18 in [0.15, 0.23]
+        logits[:, 1] = 0.0
+        g_both = BC14.validate_dir_change_rate_gate(logits, np.zeros(1000, dtype=np.int64), mode="both", seed=14)
+        assert g_both["argmax_rate"] == 0.0 and g_both["argmax_passed"] is False
+        assert 0.15 <= g_both["expected_sample_rate"] <= 0.23
+        assert g_both["sample_passed"] is True and g_both["passed"] is True
+        g_samp = BC14.validate_dir_change_rate_gate(logits, np.zeros(1000, dtype=np.int64), mode="sample", seed=14)
+        assert g_samp["passed"] is True and 0.15 <= g_samp["dir_change_rate"] <= 0.23
 
     def test_bc_v14_2step_smoke_aux_card_legality_and_h_slow_carryover(self, tmp_path):
         """2-step BC v14 synthetic smoke: all aux heads + card_emb gradient + persistent h_slow carry-over."""
@@ -563,6 +742,178 @@ class TestBCV14:
             r_clean["global_shifts"]["use_card_bias_delta"] - r_corrupt["global_shifts"]["use_card_bias_delta"]
         ) < 1e-7
         assert len(r_clean["per_char"]) >= 1
+
+    def test_p0_2_no_w_squared_staggered_pos_oversampling_copycat_ext_drop_and_grads(self):
+        """P0-2: Zero w^2 double-weighting, staggered pos, WEATHER_HI/BULLET/copycat/ext_drop, and ALL grad flows."""
+        torch.manual_seed(202)
+        net = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=True)
+
+        # 1. Exact 1.0x effective weight ratio (NEVER w^2!) in BOTH weighting_mode='sample' and 'loss'
+        ep_hi = BC14.make_synthetic_match_episode(net, match_id="hi", round_len=160, weather_id=21, seed=1)
+        ep_lo = BC14.make_synthetic_match_episode(net, match_id="lo", round_len=160, weather_id=21, seed=2)
+        # Clear weather, zero bullet threat so event_w == 1.0 everywhere
+        ep_hi.tg_seq["bullet_threat"][:] = False
+        ep_lo.tg_seq["bullet_threat"][:] = False
+        w_raw = np.array([3.0, 1.0], dtype=np.float64)
+
+        b_samp = BC14.MatchStreamBatcher(
+            [ep_hi, ep_lo], batch_size=4, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            sample_weights=w_raw, seed=99, weighting_mode="sample", copycat=None, ext_drop=0.0,
+        )
+        _, _, _, _, sw_samp = b_samp.next_batch()
+        assert torch.allclose(sw_samp, torch.ones_like(sw_samp)), "sample mode must NOT re-multiply sw by ep_weights!"
+        draws = [b_samp._draw_slot(0)["ep_i"] for _ in range(4000)]
+        emp_ratio_samp = draws.count(0) / max(draws.count(1), 1)
+        # Effective weight = emp_ratio * 1.0 ~= 3.0 (NEVER 9.0 = w^2!)
+        assert 2.5 <= emp_ratio_samp <= 3.5, f"Expected ~3.0x draw ratio, got {emp_ratio_samp}"
+
+        b_loss = BC14.MatchStreamBatcher(
+            [ep_hi, ep_lo], batch_size=4, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            sample_weights=w_raw, seed=99, weighting_mode="loss", copycat=None, ext_drop=0.0,
+        )
+        draws_u = [b_loss._draw_slot(0)["ep_i"] for _ in range(4000)]
+        emp_ratio_u = draws_u.count(0) / max(draws_u.count(1), 1)
+        assert 0.85 <= emp_ratio_u <= 1.15, f"loss mode must sample uniformly (~1.0), got {emp_ratio_u}"
+        # Check exact sw values match ep_weights (3.0 vs 1.0)
+        b_loss.slots = [dict(ep_i=0, pos=0, is_new_match=True), dict(ep_i=1, pos=0, is_new_match=True),
+                        dict(ep_i=0, pos=0, is_new_match=True), dict(ep_i=1, pos=0, is_new_match=True)]
+        _, _, _, _, sw_loss = b_loss.next_batch()
+        assert float(sw_loss[:, 0].mean()) == pytest.approx(3.0)
+        assert float(sw_loss[:, 1].mean()) == pytest.approx(1.0)
+
+        # 2. Staggered initial pos across B slots (NOT all synchronized at pos=0!)
+        ep_long = BC14.make_synthetic_match_episode(net, match_id="long", n_rounds=3, round_len=240, seed=3)
+        b_stag = BC14.MatchStreamBatcher([ep_long], batch_size=8, chunk=64, d_fast=net.d, d_slow=net.d_slow, seed=7)
+        init_positions = [s["pos"] for s in b_stag.slots]
+        assert init_positions[0] == 0
+        assert len(set(init_positions)) == 8, f"Expected 8 distinct staggered initial positions, got {init_positions}"
+        assert max(init_positions) <= 720 - 2 * 64
+
+        # 3. WEATHER_HI = 3.0x (Typhoon, SunShower, SpringHaze, ScorchingSun, MV, Aurora) & BULLET_OVERSAMPLE = 2.5x
+        for wid in (13, 8, 5, 17, 11, 19):
+            assert float(BC14.weather_weight_v14(np.array([wid]))[0]) == pytest.approx(3.0)
+        assert float(BC14.weather_weight_v14(np.array([21]))[0]) == pytest.approx(1.0)
+        assert float(BC14.weather_weight_v14(np.array([10]))[0]) == pytest.approx(1.75)
+
+        ep_typh = BC14.make_synthetic_match_episode(
+            net, match_id="typh", round_len=160, weather_id=13, bullet_threat_rate=0.5, seed=4
+        )
+        ep_typh.tg_seq["bullet_threat"][:64] = False
+        ep_typh.tg_seq["bullet_threat"][64:128] = True
+        b_rare = BC14.MatchStreamBatcher(
+            [ep_typh], batch_size=2, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            stagger_init=False, copycat=None, ext_drop=0.0, seed=5,
+        )
+        _, _, _, _, sw_c1 = b_rare.next_batch()
+        assert torch.allclose(sw_c1, torch.full_like(sw_c1, 3.0))  # Typhoon alone -> 3.0x
+        _, _, _, _, sw_c2 = b_rare.next_batch()
+        assert torch.allclose(sw_c2, torch.full_like(sw_c2, 4.0))  # Typhoon 3.0 * Bullet 2.5 capped at 4.0x
+
+        # Bullet alone on Clear weather -> 2.5x
+        ep_clr_b = BC14.make_synthetic_match_episode(net, match_id="cb", round_len=160, weather_id=21, seed=6)
+        ep_clr_b.tg_seq["bullet_threat"][:] = True
+        b_bul = BC14.MatchStreamBatcher(
+            [ep_clr_b], batch_size=1, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            stagger_init=False, copycat=None, ext_drop=0.0, seed=6,
+        )
+        _, _, _, _, sw_b = b_bul.next_batch()
+        assert torch.allclose(sw_b, torch.full_like(sw_b, 2.5))
+
+        # 4. copycat_spans zeroes extra[:15] while preserving K one-hot; ext_drop zeroes extra[..., 15] & objects
+        ep_k3 = BC14.make_synthetic_match_episode(net, match_id="k3", round_len=160, K=3, lag=6, seed=8)
+        ep_k3.x_seq["obj_e_mask"][:] = True
+        b_cc = BC14.MatchStreamBatcher(
+            [ep_k3], batch_size=8, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            copycat=(0.5, 8.0), ext_drop=1.0, seed=11,
+        )
+        xcc, _, _, _, _ = b_cc.next_batch()
+        zero_spans = (xcc["extra"][:, :, :15].abs().sum(-1) == 0.0)
+        assert zero_spans.any() and (~zero_spans).any(), "copycat_spans must zero partial spans of extra[:15]"
+        # K=3 one-hot stays intact even on dropped spans!
+        assert torch.allclose(xcc["extra"][:, :, M14.EXTRA_K0 + 3], torch.ones(64, 8))
+        # ext_drop=1.0 zeroes extra[..., 15] and all object masks
+        assert float(xcc["extra"][:, :, 15].abs().max()) == 0.0
+        assert not bool(xcc["obj_e_mask"].any()) and not bool(xcc["obj_b_mask"].any())
+
+        # 5. P0-3 face-flip zeroing in build_gru_extra_v14 (bit-identical to live assemble_v14.gru_extra_v14!)
+        from soku_ai import assemble_v14 as AS14
+        ex_flip = BC14.build_gru_extra_v14(
+            kx=np.array([1, 1, -1]),
+            ky=np.array([0, 0, 0]),
+            btns=np.array([1, 3, 2]),
+            face=np.array([1, -1, -1]),
+            ext_ok=np.array([1.0, 1.0, 1.0]),
+            K=np.array([2, 2, 2]),
+            lag=np.array([3, 6, 2]),
+            prev_face=np.array([1, 1, -1]),
+        )
+        assert float(np.abs(ex_flip[0, :15]).sum()) > 0.0   # no flip
+        assert float(np.abs(ex_flip[1, :15]).sum()) == 0.0  # face flipped 1 -> -1: extra[:15] MUST be zeroed!
+        assert ex_flip[1, 15] == 1.0 and ex_flip[1, M14.EXTRA_K0 + 2] == 1.0 and ex_flip[1, M14.EXTRA_LAG_HI] == 1.0
+        assert float(np.abs(ex_flip[2, :15]).sum()) > 0.0   # stayed -1
+        for i, (kx_i, ky_i, b_i, f_i, pf_i, lag_i) in enumerate(((1, 0, 1, 1, 1, 3), (1, 0, 3, -1, 1, 6), (-1, 0, 2, -1, -1, 2))):
+            fr_i = Frame(seq=i + 1, weather=21, players=(Fighter(face=f_i, kx=kx_i, ky=ky_i, buttons=b_i), Fighter()))
+            ex_live = AS14.gru_extra_v14(fr_i, 0, 1.0, 2, lag=lag_i, prev_face=pf_i)[0]
+            assert np.array_equal(ex_flip[i], ex_live), f"Batch vs live gru_extra_v14 mismatch at row {i}"
+
+        # 6. Full gradient verification: card_emb, h_bullet, ALL aux.*, AND gru_fast.weight_ih[:, d:d+32]!
+        net.zero_grad()
+        ep_g = BC14.make_synthetic_match_episode(net, match_id="grad", round_len=160, K=4, lag=7, seed=12)
+        b_g = BC14.MatchStreamBatcher(
+            [ep_g], batch_size=2, chunk=64, d_fast=net.d, d_slow=net.d_slow,
+            stagger_init=False, copycat=None, ext_drop=0.0, seed=12,
+        )
+        xg, tgg, hfg, hsg, swg = b_g.next_batch()
+        loss_g, _, _, _ = BC14.compute_bc_v14_loss(net, xg, tgg, h_fast0=hfg, h_slow0=hsg, sample_weights=swg)
+        loss_g.backward()
+        assert net.card_emb.weight.grad is not None and float(net.card_emb.weight.grad.abs().sum()) > 0.0
+        assert net.h_bullet[0].lin.weight.grad is not None and float(net.h_bullet[0].lin.weight.grad.abs().sum()) > 0.0
+        assert net.aux_card_legality[0].lin.weight.grad is not None and float(net.aux_card_legality[0].lin.weight.grad.abs().sum()) > 0.0
+        for aux_k in ("opp8", "opp15", "risk20", "hp60"):
+            g_aux = net.aux[aux_k][0].lin.weight.grad
+            assert g_aux is not None and float(g_aux.abs().sum()) > 0.0, f"Dead gradient on aux.{aux_k}!"
+        g_extra_ih = net.gru_fast.weight_ih.grad[:, net.d : net.d + net.extra_dim]
+        assert g_extra_ih is not None and float(g_extra_ih.abs().sum()) > 0.0, "Dead gradient on gru_fast extra cols!"
+
+    def test_p1_6_calibrate_per_char_off_by_1_and_persistent_buffers(self):
+        """P1-6: Fallback ids[:, 2] - 1 fixes off-by-1; per-char shifts persist in PolicyV14 & LiveStepV14."""
+        torch.manual_seed(160)
+        net = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
+        ep5 = BC14.make_synthetic_match_episode(net, match_id="c5", char=5, round_len=128, seed=21)
+        ep18 = BC14.make_synthetic_match_episode(net, match_id="c18", char=18, round_len=128, seed=22)
+
+        # Force high UseCard rate on char 5 (80%) and low UseCard rate on char 18 (5%) on legal windows!
+        for ep, rate_n in ((ep5, 100), (ep18, 6)):
+            ep.tg_seq["sup"][:] = True
+            ep.tg_seq["cancellable_window_mask"][:] = True
+            ep.tg_seq["card_ready"][:] = True
+            ep.tg_seq["intent"][:] = M14.DIRECT_INTENT
+            ep.tg_seq["intent"][:rate_n] = M14.USE_CARD_INTENT
+            # Remove tg["char"] to exercise the x["ids"][:, 2] - 1 fallback path!
+            ep.tg_seq.pop("char", None)
+
+        batcher = BC14.MatchStreamBatcher(
+            [ep5, ep18], batch_size=2, chunk=128, d_fast=net.d, d_slow=net.d_slow, training=False
+        )
+        cx, ctg, chf, chs, _ = batcher.next_batch()
+        res = BC14.calibrate_per_char_v14(net, [(cx, ctg, chf, chs)], min_samples_per_char=16, apply_global_bias=True)
+
+        # Exact char IDs {5, 18} (NOT {6, 19}!)
+        assert set(res["per_char"].keys()) == {5, 18}
+        assert res["per_char"][5]["used_char_specific"] and res["per_char"][18]["used_char_specific"]
+        # Char 5 (80% UseCard) gets higher bias than char 18 (5% UseCard), stored persistently in rows 6 & 19!
+        assert float(net.char_bias_intent[6, M14.USE_CARD_INTENT]) > float(net.char_bias_intent[19, M14.USE_CARD_INTENT]) + 1.0
+        assert float(net.char_bias_intent[0].abs().max()) == 0.0  # pad row stays exact 0
+
+        # Idempotent fixed-point check: re-calibrating on the exact same batch gives ~0 residual delta!
+        res2 = BC14.calibrate_per_char_v14(net, [(cx, ctg, chf, chs)], min_samples_per_char=16, apply_global_bias=False)
+        assert abs(res2["per_char"][5]["use_card_bias_delta"]) < 1e-2
+        assert abs(res2["per_char"][18]["use_card_bias_delta"]) < 1e-2
+
+        # Traced LiveStepV14 reflects persisted per-char calibration buffers!
+        live = M14.LiveStepV14(net.eval())
+        assert torch.allclose(live.actor.char_bias_all[6, :M14.N_INTENT], net.char_bias_intent[6])
+        assert torch.allclose(live.actor.char_bias_all[19, :M14.N_INTENT], net.char_bias_intent[19])
 
 
 # =============================================================================

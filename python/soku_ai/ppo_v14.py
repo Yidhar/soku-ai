@@ -921,7 +921,17 @@ def reverse_kl_v14(heads, prior, intent, *, contexts=None):
 
 
 @torch.no_grad()
-def act_v14(actor: PolicyV14, feat, face=1, *, temperature=1.0, greedy=False, rng_u=None, generator=None):
+def act_v14(
+    actor: PolicyV14,
+    feat,
+    face=1,
+    *,
+    temperature=1.0,
+    greedy=False,
+    rng_u=None,
+    generator=None,
+    char_idx=None,
+):
     """Unified temperature-scaled V14 sampling matching LiveStepV14 identically.
 
     Args:
@@ -931,6 +941,7 @@ def act_v14(actor: PolicyV14, feat, face=1, *, temperature=1.0, greedy=False, rn
       temperature: float > 0 (applied identically across all 6 categorical heads)
       greedy:      bool (argmax when True)
       rng_u:       optional [B, U_DIM_V14] uniform draws (for deterministic parity checks with LiveStepV14)
+      char_idx:    optional [B] int64 character embedding index (`ids[:, 2]`, 0=pad, 1..20=chars 0..19)
 
     Returns:
       - If B == 1: `(ego_tuple, world_tuple, heads)` where
@@ -946,8 +957,10 @@ def act_v14(actor: PolicyV14, feat, face=1, *, temperature=1.0, greedy=False, rn
     if rng_u is None:
         rng_u = torch.rand(B, U_DIM_V14, dtype=torch.float32, device=feat.device, generator=generator)
     temp = torch.as_tensor(float(temperature), dtype=torch.float32, device=feat.device)
-    intent, d, chord, use_d, skill_bc, hold, bits = gumbel_sample_v14(net, feat, rng_u, temp, greedy=greedy)
-    heads = net.ar_heads(feat, intent, d, chord)
+    intent, d, chord, use_d, skill_bc, hold, bits = gumbel_sample_v14(
+        net, feat, rng_u, temp, greedy=greedy, char_idx=char_idx
+    )
+    heads = net.ar_heads(feat, intent, d, chord, char_idx=char_idx)
     if B == 1:
         i_v = int(intent[0].item())
         d_v = int(d[0].item())
@@ -1208,12 +1221,19 @@ class PPOAdapterV14(nn.Module):
 
     # ---- Heads & Single-Step Helpers ----
 
-    def ar_heads(self, feat, intent, d, chord):
-        return self.actor.ar_heads(feat, intent, d, chord)
+    def ar_heads(self, feat, intent, d, chord, char_idx=None):
+        return self.actor.ar_heads(feat, intent, d, chord, char_idx=char_idx)
 
-    def act(self, feat, face=1, *, temperature=1.0, greedy=False, rng_u=None, generator=None):
+    def act(self, feat, face=1, *, temperature=1.0, greedy=False, rng_u=None, generator=None, char_idx=None):
         return act_v14(
-            self.actor, feat, face=face, temperature=temperature, greedy=greedy, rng_u=rng_u, generator=generator
+            self.actor,
+            feat,
+            face=face,
+            temperature=temperature,
+            greedy=greedy,
+            rng_u=rng_u,
+            generator=generator,
+            char_idx=char_idx,
         )
 
     @torch.no_grad()
@@ -1227,7 +1247,9 @@ class PPOAdapterV14(nn.Module):
         if h_slow is None:
             h_slow = torch.zeros(B, self.actor.d_slow, dtype=torch.float32, device=dev)
         feat, h_f, h_s, _ = self.actor.forward_step(x, h_fast, h_slow)
-        res = self.act(feat, face=face, temperature=temperature, greedy=greedy, rng_u=rng_u)
+        res = self.act(
+            feat, face=face, temperature=temperature, greedy=greedy, rng_u=rng_u, char_idx=x["ids"][:, 2]
+        )
         return res, h_f, h_s, feat
 
     def step_critic(self, critic_flat, h_c=None):
@@ -1339,13 +1361,16 @@ def load_v14_checkpoint(
         raise ValueError("checkpoint is missing config['v14'] metadata")
 
     actor = _policy_from_v14_cfg(v14_cfg, aux=aux)
-    state = ck.get("model") or ck.get("model_state_dict")
+    state = dict(ck.get("model") or ck.get("model_state_dict"))
     if aux is False:
         # Filter out training-only aux weights when loading into an aux=False actor
         state = {
             k: v for k, v in state.items()
             if not (k.startswith("aux.") or k.startswith("h_bullet.") or k.startswith("aux_card_"))
         }
+    for cb_key in ("char_bias_intent", "char_bias_dir", "char_bias_chord"):
+        if cb_key not in state:
+            state[cb_key] = getattr(actor, cb_key).clone()
     actor.load_state_dict(state, strict=strict)
 
     critic = None

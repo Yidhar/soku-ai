@@ -59,6 +59,7 @@ int main(int argc,char** argv){
   v14[0].deckRemaining=14;v14[0].handCardUsed=6;v14[0].hasSpotlight=1;v14[0].confusionTimer=180;
   v14[0].magicPotionTimer=bits(240.5f);v14[0].stopwatchTimer=95;
   for(int i=0;i<16;i++)v14[0].skillLevelsRaw[i]=u8(i%5);
+  v14[0].chargedAttack=1;v14[0].redHp=8250;v14[0].flightSpeed=bits(11.5f);v14[0].flightAngle=bits(-45.0f);
   v14[0].meleeInvulTimer=12;v14[0].grabInvulTimer=8;v14[0].projectileInvulTimer=-1;
   v14[0].superarmorDamageTaken=1750;v14[0].skillCancelCount=3;
   v14[0].skillCancelsUsed[0]=1;v14[0].skillCancelsUsed[2]=1;v14[0].skillCancelsUsed[4]=1;
@@ -66,6 +67,7 @@ int main(int argc,char** argv){
   v14[1].deckRemaining=20;v14[1].handCardUsed=0;v14[1].hasSpotlight=0;v14[1].confusionTimer=-1;
   v14[1].magicPotionTimer=bits(0.0f);v14[1].stopwatchTimer=0;
   v14[1].skillLevelsRaw[0]=4;v14[1].skillLevelsRaw[15]=2;
+  v14[1].chargedAttack=0;v14[1].redHp=10000;v14[1].flightSpeed=bits(0.0f);v14[1].flightAngle=bits(135.0f);
   v14[1].meleeInvulTimer=0;v14[1].grabInvulTimer=15;v14[1].projectileInvulTimer=30;
   v14[1].superarmorDamageTaken=0;v14[1].skillCancelCount=1;v14[1].skillCancelsUsed[1]=1;
   v14[1].riverMistCounter=-10;v14[1].riverMistSpeed=bits(3.5f);v14[1].spellStopCounter=0;

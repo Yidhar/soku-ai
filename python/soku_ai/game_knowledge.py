@@ -72,15 +72,27 @@ ACTION_DESC_NAMES = (
 NA = len(ACTION_DESC_NAMES)        # 32
 
 FIGHTER_FFLAG_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 21)
-# V14 restores 7 fighter FrameFlag bits omitted in V12/V13 (SokuLib FrameData.hpp:56-67):
-#   8 extendedArmor, 9 guardPoint, 15 invAirborne, 16 invMidBlow, 17 invLowBlow, 18 invShoot, 19 reflectionProjectile
-FIGHTER_FFLAG_EXTRA_V14 = (8, 9, 15, 16, 17, 18, 19)
-FIGHTER_FFLAG_BITS_V14 = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21)
+# V14 extra fighter FrameFlag masks (P0-10 fix: removed dead bit 8 [0 poses], dead fighter bit 19 [0 fighter poses],
+# and collapsed identical bits 15/16/17 [39 identical parry poses] into one union mask `ff_parry_any`, adding genuinely
+# active non-V13 fighter flags from SokuLib FrameData.hpp:48-73):
+#   bit 9 guardPoint (27 poses), bits 15|16|17 parry_any (39 poses), bit 18 invShoot (1 pose),
+#   bit 20 flipVelocity (1,908 poses), bit 22 unk400000 (98 poses), bit 23 unk800000 (749 poses).
+FIGHTER_FFLAG_EXTRA_V14_SPECS = (
+    ("ff_guard_point", 1 << 9),
+    ("ff_parry_any", (1 << 15) | (1 << 16) | (1 << 17)),
+    ("ff_inv_shoot", 1 << 18),
+    ("ff_flip_velocity", 1 << 20),
+    ("ff_unk22", 1 << 22),
+    ("ff_unk23", 1 << 23),
+)
+FIGHTER_FFLAG_EXTRA_V14 = tuple(name for name, _ in FIGHTER_FFLAG_EXTRA_V14_SPECS)
+FIGHTER_FFLAG_MASKS_V14 = tuple(1 << b for b in FIGHTER_FFLAG_BITS) + tuple(m for _, m in FIGHTER_FFLAG_EXTRA_V14_SPECS)
+FIGHTER_FFLAG_BITS_V14 = FIGHTER_FFLAG_BITS + (9, 15, 18, 20, 22, 23)
 FIGHTER_AFLAG_BITS = (1, 13, 14, 15, 19, 22)
 FIGHTER_DYN_NAMES = ("resolved", "pos_exact", "attack_now", "attack_ahead", "until_attack", "active_left",
                      "seq_left", "seq_loops")
-KB_PER_FIGHTER = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS)   # 28
-KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS_V14) + len(FIGHTER_AFLAG_BITS)  # 35
+KB_PER_FIGHTER = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS)              # 28
+KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_MASKS_V14) + len(FIGHTER_AFLAG_BITS)     # 34
 KB_DIM = 2 * KB_PER_FIGHTER                                                                     # 56 (me, opp)
 # The numeric block tail of a v12 model with game knowledge: A of me, A of the opponent, B of me, B of the opponent.
 KN_NUMERIC_DIM = 2 * NA + KB_DIM                                                                # 120
@@ -97,13 +109,13 @@ _FLAG_MASKS[1, :len(FIGHTER_AFLAG_BITS)] = [1 << b for b in FIGHTER_AFLAG_BITS]
 _ZERO_KB = [0.0] * (8 + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS))
 _FLAG_SEL = np.r_[np.arange(len(FIGHTER_FFLAG_BITS)), len(FIGHTER_FFLAG_BITS) + np.arange(len(FIGHTER_AFLAG_BITS))]
 
-# V14 [2, 21] flag masks for fighter_v14 / fighter_rows_v14.
-_FLAG_MASKS_V14 = np.zeros((2, len(FIGHTER_FFLAG_BITS_V14)), dtype=np.int64)
-_FLAG_MASKS_V14[0] = [1 << b for b in FIGHTER_FFLAG_BITS_V14]
+# V14 [2, 20] flag masks for fighter_v14 / fighter_rows_v14 (zero dead bits, zero duplicate bits).
+_FLAG_MASKS_V14 = np.zeros((2, len(FIGHTER_FFLAG_MASKS_V14)), dtype=np.int64)
+_FLAG_MASKS_V14[0] = list(FIGHTER_FFLAG_MASKS_V14)
 _FLAG_MASKS_V14[1, :len(FIGHTER_AFLAG_BITS)] = [1 << b for b in FIGHTER_AFLAG_BITS]
 _ZERO_KB_V14 = [0.0] * KB_PER_FIGHTER_V14
-_FLAG_SEL_V14 = np.r_[np.arange(len(FIGHTER_FFLAG_BITS_V14)),
-                      len(FIGHTER_FFLAG_BITS_V14) + np.arange(len(FIGHTER_AFLAG_BITS))]
+_FLAG_SEL_V14 = np.r_[np.arange(len(FIGHTER_FFLAG_MASKS_V14)),
+                      len(FIGHTER_FFLAG_MASKS_V14) + np.arange(len(FIGHTER_AFLAG_BITS))]
 
 
 def _gkey(char, action, seq, pose):
@@ -169,9 +181,10 @@ class GameKnowledge:
             raise ValueError("game knowledge: object frame tables do not match the pose table")
         self._g_info = np.asarray(tables["obj_ginfo"], dtype=np.int64)
         self._g_code = np.asarray(tables["obj_code"], dtype=np.int64)
-        # V14 wakeup/tech tail table: per (char, action, seq) for action in {197,198,199}, total frames of all
-        # trailing non-looping sequences (seq+1 .. end), or -1 if any later sequence loops / is infinite (>=9000).
+        # V14 wakeup/tech tail table & P0-9 final-sequence wakeup table for ground tech (197, 198, 199).
         self._wakeup_after = {}
+        self._wakeup_final_seq = {}
+        self._wakeup_final_seq_arr = np.full((N_CHARS, 3), -1, dtype=np.int64)
         for c in range(N_CHARS):
             for a in _TECH_CHAIN_ACTIONS:
                 # collect unique sequences present for (c, a)
@@ -183,6 +196,11 @@ class GameKnowledge:
                 if not seqs_info:
                     continue
                 ordered = sorted(seqs_info)
+                s_last = ordered[-1]
+                tot_last, lp_last = seqs_info[s_last]
+                if (not lp_last) and tot_last < _INF_SEQ_SENTINEL:
+                    self._wakeup_final_seq[(c, a)] = s_last
+                    self._wakeup_final_seq_arr[c, a - 197] = s_last
                 suffix = 0
                 valid_tail = True
                 for s in reversed(ordered):
@@ -192,6 +210,20 @@ class GameKnowledge:
                         valid_tail = False
                     else:
                         suffix += tot
+        # P0-5 static non-grazable / melee object lookup derived directly from game_knowledge_v2 object poses:
+        # True (1) iff (char, obj_act >= 800) has ANY pose with non-zero attack flags and af_grazable (bit 22) == 0.
+        ch_all = self.keys >> 48
+        ac_all = (self.keys >> 32) & 0xFFFF
+        af_all = self.rows[:, P_AFLAGS].astype(np.int64) & 0xFFFFFFFF
+        melee_obj_mask = (ac_all >= 800) & (ac_all < N_ACTIONS) & (af_all != 0) & ((af_all & (1 << 22)) == 0)
+        self._obj_melee_ever_tbl = np.zeros((N_CHARS, N_ACTIONS), dtype=np.uint8)
+        if melee_obj_mask.any():
+            mc = ch_all[melee_obj_mask]
+            ma = ac_all[melee_obj_mask]
+            valid_m = (mc >= 0) & (mc < N_CHARS) & (ma >= 0) & (ma < N_ACTIONS)
+            self._obj_melee_ever_tbl[mc[valid_m], ma[valid_m]] = 1
+        melee_coords = np.nonzero(self._obj_melee_ever_tbl)
+        self._obj_melee_ever_set = frozenset(zip(melee_coords[0].tolist(), melee_coords[1].tolist()))
 
     @property
     def _by_image(self):
@@ -312,7 +344,7 @@ class GameKnowledge:
         return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER)
 
     def fighter_v14(self, valid, char, action, seq, pose, sub, sub_exact, ext_frame, use_ext):
-        """float32 [N, KB_PER_FIGHTER_V14 (35)]: V14 fighter knowledge with restored bits (8, 9, 15..19)."""
+        """float32 [N, KB_PER_FIGHTER_V14 (34)]: V14 fighter knowledge with clean non-redundant extra fflags."""
         valid = np.asarray(valid, dtype=np.bool_)
         key = (np.asarray(char, dtype=np.int64) << 48) | (np.asarray(action, dtype=np.int64) << 32) \
             | (np.asarray(seq, dtype=np.int64) << 16) | np.asarray(pose, dtype=np.int64)
@@ -343,7 +375,7 @@ class GameKnowledge:
         return out.astype(np.float32)
 
     def fighter_rows_v14(self, rows):
-        """float32 [N, KB_PER_FIGHTER_V14 (35)]: plain-Python twin of `fighter_v14` (exact parity for live_v14)."""
+        """float32 [N, KB_PER_FIGHTER_V14 (34)]: plain-Python twin of `fighter_v14` (exact parity for live_v14)."""
         out = []
         for valid, char, action, seq, pose, sub, sub_exact, ef, use_ext in rows:
             r = self._row_of_key.get((char << 48) | (action << 32) | (seq << 16) | pose) if valid else None
@@ -365,7 +397,7 @@ class GameKnowledge:
                 min(max((r[P_RUN_END] - t) / 30.0, 0.0), 2.0) if atk else 0.0,
                 0.0 if loop else min(max((total - t) / 60.0, 0.0), 2.0),
                 float(loop),
-            ] + [float(ff >> b & 1) for b in FIGHTER_FFLAG_BITS_V14] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS])
+            ] + [float((ff & m) != 0) for m in FIGHTER_FFLAG_MASKS_V14] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS])
         return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER_V14)
 
     def pose_seq_remaining(self, char: int, action: int, sequence: int, pose: int, sub: int = 0) -> int:
@@ -434,6 +466,47 @@ class GameKnowledge:
                 after = wa.get((int(ch[i]), int(ac[i]), int(sq[i])), -1)
                 out[i] = -1 if after < 0 else (int(out[i]) + after)
         return out
+
+    def wakeup_final_seq_remaining(self, char: int, action: int, sequence: int, pose: int, sub: int = 0) -> int:
+        """P0-9 fix: exact integer frames remaining ONLY on the final non-looping sequence of actual ground
+        wakeup tech actions (197, 198, 199). Strictly returns -1 on KD actions (97, 98, 99), non-wakeup actions,
+        and non-final sequences so `wakeup_buffer_edge` fires at most ONCE per wakeup."""
+        ac = int(action)
+        if ac not in _TECH_CHAIN_ACTIONS:
+            return -1
+        s_last = self._wakeup_final_seq.get((int(char), ac), -1)
+        if s_last < 0 or int(sequence) != s_last:
+            return -1
+        return self.pose_seq_remaining(char, ac, sequence, pose, sub)
+
+    def wakeup_final_seq_remaining_batch(self, char, action, sequence, pose, sub=0) -> np.ndarray:
+        """int32 [N] fully vectorized twin of `wakeup_final_seq_remaining` (exact parity with scalar)."""
+        ch = np.asarray(char, dtype=np.int64)
+        ac = np.asarray(action, dtype=np.int64)
+        sq = np.asarray(sequence, dtype=np.int64)
+        po = np.asarray(pose, dtype=np.int64)
+        sb = np.broadcast_to(np.asarray(sub, dtype=np.int64), ch.shape)
+        is_tech = (ac >= 197) & (ac <= 199) & (ch >= 0) & (ch < N_CHARS)
+        ch_c = np.clip(ch, 0, N_CHARS - 1)
+        ac_c = np.clip(ac - 197, 0, 2)
+        s_last = np.where(is_tech, self._wakeup_final_seq_arr[ch_c, ac_c], -1)
+        on_final = is_tech & (s_last >= 0) & (sq == s_last)
+        rem = self.pose_seq_remaining_batch(ch, ac, sq, po, sb)
+        return np.where(on_final, rem, -1).astype(np.int32)
+
+    def obj_is_melee_ever(self, char: int, obj_act: int) -> int:
+        """P0-5 static non-grazable/melee object indicator (0 or 1) from game_knowledge_v2.npz.
+        Returns 1 iff `(char, obj_act >= 800)` has any non-grazable (melee) attack pose in .pat
+        (e.g. Alice 3|849, Alice 3|821, Sanae 15|820), breaking startup `af_grazable == 1` lies."""
+        return 1 if (int(char), int(obj_act)) in self._obj_melee_ever_set else 0
+
+    def obj_is_melee_ever_batch(self, char, obj_act) -> np.ndarray:
+        """uint8 [...] vectorized twin of `obj_is_melee_ever` (values 0 or 1; exact parity with scalar)."""
+        c, a = np.broadcast_arrays(np.asarray(char, dtype=np.int64), np.asarray(obj_act, dtype=np.int64))
+        ok = (c >= 0) & (c < N_CHARS) & (a >= 800) & (a < N_ACTIONS)
+        cc = np.where(ok, c, 0)
+        aa = np.where(ok, a, 0)
+        return np.where(ok, self._obj_melee_ever_tbl[cc, aa], np.uint8(0)).astype(np.uint8)
 
     # -- C ---------------------------------------------------------------------------------------------------
     def object(self, owner_char, action, image, frame, fflags, aflags):
@@ -553,3 +626,23 @@ def knowledge(version=None) -> GameKnowledge:
     if v not in _SHARED:
         _SHARED[v] = GameKnowledge(version=v)
     return _SHARED[v]
+
+
+def obj_is_melee_ever(char: int, obj_act: int, version=None) -> int:
+    """Module-level convenience wrapper for `knowledge(version).obj_is_melee_ever`."""
+    return knowledge(version).obj_is_melee_ever(char, obj_act)
+
+
+def obj_is_melee_ever_batch(char, obj_act, version=None) -> np.ndarray:
+    """Module-level convenience wrapper for `knowledge(version).obj_is_melee_ever_batch`."""
+    return knowledge(version).obj_is_melee_ever_batch(char, obj_act)
+
+
+def wakeup_final_seq_remaining(char: int, action: int, sequence: int, pose: int, sub: int = 0, version=None) -> int:
+    """Module-level convenience wrapper for `knowledge(version).wakeup_final_seq_remaining`."""
+    return knowledge(version).wakeup_final_seq_remaining(char, action, sequence, pose, sub)
+
+
+def wakeup_final_seq_remaining_batch(char, action, sequence, pose, sub=0, version=None) -> np.ndarray:
+    """Module-level convenience wrapper for `knowledge(version).wakeup_final_seq_remaining_batch`."""
+    return knowledge(version).wakeup_final_seq_remaining_batch(char, action, sequence, pose, sub)

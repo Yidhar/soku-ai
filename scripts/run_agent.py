@@ -4,9 +4,11 @@ import collections
 import dataclasses
 import json
 import math
+import queue
 import select
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
@@ -146,6 +148,41 @@ def _net_stall_tick(f):
 
 DEFAULT_LOG_DIR = Path(__file__).resolve().parents[1] / "data" / "live_agent"
 LOG_DIR = None   # set by main(); library / test use stays silent on disk
+
+
+class _AsyncConsoleLogger:
+    """Non-blocking daemon writer for periodic 60Hz status lines (P1-3: zero synchronous flush=True stalls)."""
+
+    def __init__(self, maxsize: int = 256):
+        self._q: queue.Queue[str] = queue.Queue(maxsize=maxsize)
+        self._started = False
+        self._lock = threading.Lock()
+
+    def _ensure_started(self):
+        if not self._started:
+            with self._lock:
+                if not self._started:
+                    t = threading.Thread(target=self._run, name="soku-async-log", daemon=True)
+                    t.start()
+                    self._started = True
+
+    def _run(self):
+        while True:
+            msg = self._q.get()
+            try:
+                sys.stdout.write(msg + "\n")
+            except OSError:
+                pass
+
+    def emit(self, msg: str):
+        self._ensure_started()
+        try:
+            self._q.put_nowait(msg)
+        except queue.Full:
+            pass
+
+
+_ASYNC_LOG = _AsyncConsoleLogger()
 
 
 def _say(msg):
@@ -327,6 +364,15 @@ class DecidedQueue:
             self.last_executed = last_prev
             self._snap = None
 
+    def clone_state(self):
+        return (tuple(self.q), self.last_executed, self._snap)
+
+    def restore_state(self, state):
+        q_prev, last_prev, snap_prev = state
+        self.q = collections.deque(q_prev)
+        self.last_executed = last_prev
+        self._snap = snap_prev
+
     def push(self, key):
         key = tuple(key)[:3]
         self._snap = (tuple(self.q), self.last_executed)
@@ -357,11 +403,12 @@ class Agent:
             return f
         return w.frame(reader)
 
-    def v13_netplay_view(self, last_time, seg_start=None):
-        """v13 online view from the confirmed history (docs/v13_delay_netplay_proposal.md 4.1): with F = this
+    def v13_netplay_view(self, last_time, seg_start=None, *, clamp_stall: bool = False):
+        """v13/v14 online view from the confirmed history (docs/v13_delay_netplay_proposal.md 4.1): with F = this
         packet's frame number and C = giuroll's confirmed frame, the opponent (+ his objects) comes from the confirmed
-        snapshot of F - L, L = max(F - C, 2), self from the newest frame. -> dict(opp, lag, k, replace) or None
-        (no net block / no confirmed snapshot yet: the old path)."""
+        snapshot of F - L, L = max(F - C, 2), self from the newest frame.
+        When `clamp_stall=True` (V14 P1-4), stalls with `F - snap.frame > V13_NET_LAG_CAP` clamp lag to
+        `V13_NET_LAG_CAP` instead of dropping `nv` to None (preventing discontinuous K / lag jumps)."""
         e, hist = self.cur_ext, self.confirmed
         if e is None or e.net is None or hist is None or hist.confirmed is None:
             return None
@@ -370,15 +417,29 @@ class Agent:
         snap = hist.get(F - L) or hist.at_most(F - L)
         if snap is None or (seg_start is not None and snap.frame < seg_start):
             return None           # nothing confirmed yet / still the previous round: the old path (opponent unknown)
-        if F - int(snap.frame) > V13_NET_LAG_CAP:
-            return None           # a stall left the confirmed opponent older than any training lag: the old path
+        raw_lag = F - int(snap.frame)
+        if raw_lag > V13_NET_LAG_CAP:
+            if not clamp_stall:
+                return None       # v13 default: a stall older than training cap falls back to speculative path
+            lag_eff = V13_NET_LAG_CAP
+        else:
+            lag_eff = raw_lag
         # a truncated snapshot (objects cut to fit) keeps the opponent's fighter state but no object list
         opp = (snap.state, None if snap.truncated else snap.ext)
         # the confirmed frame before it (same round): its opponent vy is the vertical extrapolation's gravity term
         prev = hist.get(int(snap.frame) - 1)
         opp_prev = prev.state if prev is not None and (seg_start is None or prev.frame >= seg_start) else None
-        return dict(opp=opp, lag=F - int(snap.frame), k=int(e.net.local_delay), replace=(last_time == F),
-                    opp_prev=opp_prev)
+        rb_depth = int(e.net.rollback_depth) if int(e.net.rollbacks) > 0 else 0
+        return dict(
+            opp=opp,
+            opp_frame=int(snap.frame),
+            lag=lag_eff,
+            raw_lag=raw_lag,
+            k=int(e.net.local_delay),
+            replace=(last_time == F),
+            opp_prev=opp_prev,
+            rb_depth=rb_depth,
+        )
 
     def finished(self):
         return bool(self.args.frames and self.total >= self.args.frames)
@@ -429,6 +490,8 @@ class Agent:
         diag = MatchDiag()
         last_seq = None   # wire seq of the previous packet (stall ticks included)
         vseq = 0          # contiguous numbering of the simulated frames the policy actually sees
+        rb_ring = collections.OrderedDict()  # P1-4: frame_time -> pre-frame (h, macro, prev_view, prev_ext, pad, decided)
+        last_confirmed_fed = -1
         while not _terminal(f) and not self.finished():
             if not _controllable_frame(f):
                 if a.loop and mode == 1:
@@ -576,9 +639,13 @@ class Agent:
                     h = (None, h[1])
                 else:
                     h = None
+                reset_match_flag = bool(hard_match_reset)
+                rb_ring.clear()
+                last_confirmed_fed = -1
                 prev_view = None
                 prev_ext_player = None
             else:
+                reset_match_flag = False
                 metrics.add(det.update(prev, f))
 
             if a.verify_live:
@@ -601,16 +668,93 @@ class Agent:
             view = delay.push(f, self.cur_ext)
             v13_live = bool(predict) and getattr(predict, "feature_version", 0) >= 13
             v14_live = bool(predict) and getattr(predict, "feature_version", 0) >= 14
-            nv = self.v13_netplay_view(last_time, seg_start) if (v13_live and f.scene_id in (13, 14)) else None
+            nv = (
+                self.v13_netplay_view(last_time, seg_start, clamp_stall=v14_live)
+                if (v13_live and f.scene_id in (13, 14))
+                else None
+            )
+
+            # Collect newly confirmed Kind-7 snapshots for V14 confirmed-only profile & public card tracking (P1-4).
+            new_confirmed = ()
+            if v14_live and self.cur_ext is not None and getattr(self.cur_ext, "confirmed", None):
+                cands = [
+                    cf for cf in self.cur_ext.confirmed
+                    if (seg_start is None or int(cf.frame) >= seg_start) and int(cf.frame) > last_confirmed_fed
+                ]
+                if cands:
+                    cands.sort(key=lambda cf: int(cf.frame))
+                    last_confirmed_fed = int(cands[-1].frame)
+                    new_confirmed = tuple(cands)
+
+            # P1-4: Rewind state ring-buffer on replace_last / explicit frame rewind / silent multi-frame rollback.
+            rb_depth_live = int(nv["rb_depth"]) if nv is not None else 0
+            is_frame_rewind = bool(
+                v14_live
+                and cur_time is not None
+                and last_time is not None
+                and cur_time <= last_time
+            )
+            rewound_from_ring = False
+            if v14_live and cur_time is not None:
+                if (nv is not None and nv["replace"]) or is_frame_rewind:
+                    snap_pre = rb_ring.get(cur_time)
+                    if snap_pre is None:
+                        # Pick closest saved checkpoint >= cur_time if exact key evicted
+                        for k_t in sorted(rb_ring.keys()):
+                            if k_t >= cur_time:
+                                snap_pre = rb_ring[k_t]
+                                break
+                    if snap_pre is not None:
+                        h, macro_st, prev_view, prev_ext_player, pad_st, dec_st = snap_pre
+                        macro.restore_state(macro_st)
+                        pad.restore_state(pad_st)
+                        if decided is not None and dec_st is not None:
+                            decided.restore_state(dec_st)
+                        rewound_from_ring = True
+                    # Drop checkpoints strictly newer than cur_time
+                    for k_t in [k_t for k_t in rb_ring.keys() if k_t > cur_time]:
+                        del rb_ring[k_t]
+                elif rb_depth_live >= 1 and rb_ring:
+                    # Silent giuroll multi-frame rollback (F > last_time, rb_depth >= 1):
+                    # Rewind GRU hidden state to pre-divergence checkpoint & drop speculative Direct hold.
+                    target_t = cur_time - rb_depth_live
+                    best_k = None
+                    for k_t in rb_ring.keys():
+                        if k_t <= target_t:
+                            best_k = k_t
+                    if best_k is None:
+                        best_k = next(iter(rb_ring.keys()))
+                    h = rb_ring[best_k][0]
+                    if macro.q and not macro._in_motion:
+                        macro.q.clear()
+                        macro._hold_face = None
+
+            # Save pre-frame checkpoint in ring buffer (16-frame capacity) BEFORE mutating decided/macro/pad/h.
+            if v14_live and cur_time is not None:
+                rb_ring[cur_time] = (
+                    h,
+                    macro.clone_state(),
+                    prev_view,
+                    prev_ext_player,
+                    pad.clone_state(),
+                    decided.clone_state() if decided is not None else None,
+                )
+                rb_ring.move_to_end(cur_time)
+                while len(rb_ring) > 16:
+                    rb_ring.popitem(last=False)
+
             # Sync right-padded decided queue on replace_last and dynamic K / own_lag before interrupts & predict.
             if v13_live and nv is not None:
                 k_eff = min(max(int(nv["k"]) + own_lag, 0), DecidedQueue.MAX_K)
                 if decided is not None:
-                    if nv["replace"]:
+                    if nv["replace"] and not rewound_from_ring:
                         decided.rollback_last()
                     decided.sync_k(k_eff)
             elif v13_live:
-                k_eff = min(max(int(getattr(predict, "input_delay", 0) or 0), own_lag), DecidedQueue.MAX_K)
+                if v14_live and self.cur_ext is not None and getattr(self.cur_ext, "net", None) is not None:
+                    k_eff = min(max(int(self.cur_ext.net.local_delay) + own_lag, 0), DecidedQueue.MAX_K)
+                else:
+                    k_eff = min(max(int(getattr(predict, "input_delay", 0) or 0), own_lag), DecidedQueue.MAX_K)
                 if decided is not None:
                     decided.sync_k(k_eff)
             else:
@@ -641,16 +785,34 @@ class Agent:
                 if nv is not None:
                     # netplay with confirmed snapshots: opponent from frame F - L of the confirmed history, K =
                     # giuroll's local delay (+ own_lag) this frame, a repeated frame number replaces the newest entry
+                    v14_kw = {}
+                    if v14_live:
+                        v14_kw = dict(
+                            reset_match=reset_match_flag,
+                            opp_frame=nv["opp_frame"],
+                            confirmed_frames=new_confirmed,
+                            rollback_depth=rb_depth_live,
+                            rewind_to=(cur_time if (is_frame_rewind and cur_time < last_time) else None),
+                        )
                     act, h = predict(f, cur_side, h, ext=self.cur_ext,
                                      pending=decided.pending() if decided is not None else (),
                                      lag=nv["lag"], k=k_eff, opp=nv["opp"], replace_last=nv["replace"],
-                                     **({"opp_prev": nv["opp_prev"]} if nv["opp_prev"] is not None else {}))
+                                     **({"opp_prev": nv["opp_prev"]} if nv["opp_prev"] is not None else {}),
+                                     **v14_kw)
                     diag.v13_confirmed += 1
                 else:
                     # v13/v14 applies the observation delay itself: true frame + packet, the delay's lag and fill state
+                    v14_kw = {}
+                    if v14_live:
+                        v14_kw = dict(
+                            reset_match=reset_match_flag,
+                            confirmed_frames=new_confirmed,
+                            rewind_to=(cur_time if (is_frame_rewind and cur_time < last_time) else None),
+                        )
                     act, h = predict(f, cur_side, h, ext=self.cur_ext,
                                      pending=decided.pending() if (decided is not None and k_eff) else None,
-                                     lag=delay.lag, ready=len(delay.history) > delay.lag)
+                                     lag=delay.lag, ready=len(delay.history) > delay.lag,
+                                     **v14_kw)
                 last_time = int(self.cur_ext.time) if self.cur_ext is not None else None
             elif predict and getattr(predict, "feature_version", 0) >= 12:
                 act, h = predict(view, cur_side, h, ext=delay.view_ext,
@@ -674,13 +836,12 @@ class Agent:
             diag.frames += 1
             diag.decision_ms.append((time.perf_counter() - now) * 1000)
             if t % 60 == 0 or self.finished():
-                print(
+                _ASYNC_LOG.emit(
                     f"{a.policy} frame={wire_seq} side=P{cur_side+1} fps={t/max(now-start,.001):.1f} "
                     f"decision_ms={diag.decision_ms[-1]:.2f} stall_ticks={diag.stalls} "
                     f"resets={sum(diag.resets.values())} "
-                    f"x={player.x:.1f} action={player.action} executed={(player.kx,player.ky,player.buttons)}",
-                    metrics.report(),
-                    flush=True,
+                    f"x={player.x:.1f} action={player.action} executed={(player.kx,player.ky,player.buttons)} "
+                    f"{metrics.report()}"
                 )
             if self.finished():
                 if mode == 3:

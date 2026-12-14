@@ -162,7 +162,11 @@ def _boxes_of(p, kind):
     """Boxes (left, top, right, bottom) of an ExtFighter: hurt or attack (rotated attack boxes as their
     parallelogram's bounding box, fighters keep one rotation slot per box)."""
     if kind == "hurt":
-        return [tuple(p.hurt[i]) for i in range(min(int(p.n_hurt), 5))]
+        out = []
+        for i in range(min(int(p.n_hurt), 5)):
+            l, t, r, b = p.hurt[i]
+            out.append((l if l <= r else r, t if t <= b else b, r if r >= l else l, b if b >= t else t))
+        return out
     out = []
     for i in range(min(int(p.n_attack), 5)):
         u = box_union((p.attack[i],), p.attack_rot >> i & 1, (p.attack_rot_box[i],), compact=True)
@@ -214,8 +218,12 @@ def fighter_box_arrays(fighters):
 
 
 def _closest_batch(A, an, B, bn):
-    gx = np.maximum(B[:, None, :, 0] - A[:, :, None, 2], A[:, :, None, 0] - B[:, None, :, 2])   # [N, 5, 5]
-    gy = np.maximum(B[:, None, :, 1] - A[:, :, None, 3], A[:, :, None, 1] - B[:, None, :, 3])
+    al, ar = np.minimum(A[:, :, 0], A[:, :, 2]), np.maximum(A[:, :, 0], A[:, :, 2])
+    at, ab = np.minimum(A[:, :, 1], A[:, :, 3]), np.maximum(A[:, :, 1], A[:, :, 3])
+    bl, br = np.minimum(B[:, :, 0], B[:, :, 2]), np.maximum(B[:, :, 0], B[:, :, 2])
+    bt, bb = np.minimum(B[:, :, 1], B[:, :, 3]), np.maximum(B[:, :, 1], B[:, :, 3])
+    gx = np.maximum(bl[:, None, :] - ar[:, :, None], al[:, :, None] - br[:, None, :])   # [N, 5, 5]
+    gy = np.maximum(bt[:, None, :] - ab[:, :, None], at[:, :, None] - bb[:, None, :])
     apart = (gx > 0) | (gy > 0)
     d = np.where(apart, np.hypot(np.maximum(gx, 0.0), np.maximum(gy, 0.0)), np.maximum(gx, gy))
     valid = (np.arange(5)[None, :, None] < an[:, None, None]) & (np.arange(5)[None, None, :] < bn[:, None, None])

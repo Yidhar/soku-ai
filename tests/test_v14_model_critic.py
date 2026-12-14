@@ -676,6 +676,92 @@ def test_v14_checkpoint_save_and_load(tmp_path):
     assert actor_live.aux is None and actor_live.h_bullet is None and actor_live.aux_card_legality is None
 
 
+def test_p1_6_per_char_bias_buffers_policy_livestep_and_checkpoint(tmp_path):
+    """P1-6: Persistent zero-init per-char bias buffers apply cleanly in PolicyV14, LiveStepV14, and PPOAdapterV14."""
+    torch.manual_seed(106)
+    net = M.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False).eval()
+
+    # Zero-initialized persistent buffers of exact shape [21, C]
+    assert net.char_bias_intent.shape == (21, M.N_INTENT)
+    assert net.char_bias_dir.shape == (21, M.N_DIR)
+    assert net.char_bias_chord.shape == (21, M.N_CHORD)
+    assert float(net.char_bias_intent.abs().max()) == 0.0
+    assert float(net.char_bias_dir.abs().max()) == 0.0
+    assert float(net.char_bias_chord.abs().max()) == 0.0
+
+    # Set distinct strong biases for char 5 (row 6) vs char 18 (row 19); pad row 0 stays exact 0
+    with torch.no_grad():
+        net.char_bias_intent[6, M.USE_CARD_INTENT] = 12.0
+        net.char_bias_intent[19, M.DIRECT_INTENT] = 12.0
+        net.char_bias_dir[6, 3] = 9.0
+        net.char_bias_dir[19, 7] = 9.0
+        net.char_bias_chord[19, 5] = 10.0
+
+    x = _rand_actor_inputs(net, batch=1, seed=107, n_enemy=4, n_back=4)
+    h_f = torch.zeros(1, net.d)
+    h_s = torch.zeros(1, net.d_slow)
+    with torch.no_grad():
+        feat, _, _, _ = net.forward_step(x, h_f, h_s)
+        # Pad index 0 -> exact 0 bias (identical to char_idx=None)
+        pad_id = torch.tensor([0], dtype=torch.long)
+        assert torch.allclose(net.intent_logits(feat, char_idx=pad_id), net.intent_logits(feat), atol=1e-7)
+        assert torch.allclose(net.dir_logits(feat, char_idx=pad_id), net.dir_logits(feat), atol=1e-7)
+        assert torch.allclose(net.chord_logits(feat, torch.tensor([0]), char_idx=pad_id),
+                              net.chord_logits(feat, torch.tensor([0])), atol=1e-7)
+
+        # Row 6 (char 5) vs Row 19 (char 18) shift logits by exact buffer values
+        c5_id = torch.tensor([6], dtype=torch.long)
+        c18_id = torch.tensor([19], dtype=torch.long)
+        assert torch.allclose(
+            net.intent_logits(feat, char_idx=c5_id) - net.intent_logits(feat),
+            net.char_bias_intent[6:7],
+            atol=1e-6,
+        )
+        assert torch.allclose(
+            net.dir_logits(feat, char_idx=c18_id) - net.dir_logits(feat),
+            net.char_bias_dir[19:20],
+            atol=1e-6,
+        )
+        assert torch.allclose(
+            net.chord_logits(feat, torch.tensor([7]), char_idx=c18_id) - net.chord_logits(feat, torch.tensor([7])),
+            net.char_bias_chord[19:20],
+            atol=1e-6,
+        )
+
+    # Traced LiveStepV14 AND PPOAdapterV14.step_actor must both apply per-char biases identically!
+    tr = M.make_live_step_v14(net, greedy=True)
+    adapter = P.PPOAdapterV14(actor=net).eval()
+    u = torch.full((1, M.U_DIM_V14), 0.5)
+    temp = torch.tensor(1.0)
+    for row_id, exp_intent, exp_dir, exp_chord in ((6, M.USE_CARD_INTENT, 3, 0), (19, M.DIRECT_INTENT, 7, 5)):
+        xi = {k: v.clone() for k, v in x.items()}
+        xi["ids"][:, 2] = row_id
+        vals = [xi[k] for k in M.LIVE_KEYS_V14]
+        with torch.no_grad():
+            act_live, _, _ = tr(*vals, h_f, h_s, temp, u)
+            (ego_ppo, _, _), _, _, _ = adapter.step_actor(
+                torch.from_numpy(P.pack_actor(xi)), h_fast=h_f, h_slow=h_s, greedy=True, rng_u=u
+            )
+            feat_e, _, _, _ = net.forward_step(xi, h_f, h_s)
+            act_eager = M.gumbel_sample_v14(net, feat_e, u, temp, greedy=True, char_idx=xi["ids"][:, 2])
+        live_t = tuple(int(t[0].item()) for t in act_live)
+        eager_t = tuple(int(t[0].item()) for t in act_eager)
+        assert live_t == ego_ppo == eager_t
+        assert live_t[0] == exp_intent and live_t[1] == exp_dir and live_t[2] == exp_chord
+
+    # Checkpoint save/load persists per-char buffers (and legacy dict without char_bias_* loads cleanly)
+    ck_path = tmp_path / "p1_6_char_bias.pt"
+    P.save_v14_checkpoint(ck_path, net)
+    loaded, ck = P.load_v14_checkpoint(ck_path, aux=False)
+    assert torch.equal(loaded.char_bias_intent, net.char_bias_intent)
+    assert torch.equal(loaded.char_bias_dir, net.char_bias_dir)
+    assert torch.equal(loaded.char_bias_chord, net.char_bias_chord)
+
+    legacy_ck = dict(ck, model={k: v for k, v in ck["model"].items() if not k.startswith("char_bias_")})
+    loaded_leg, _ = P.load_v14_checkpoint(legacy_ck, aux=False, strict=True)
+    assert float(loaded_leg.char_bias_intent.abs().max()) == 0.0
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # 12. Single-Thread CPU Latency Benchmark (500 frames, 24 enemy + 32 bg objects)
 # ---------------------------------------------------------------------------------------------------------------

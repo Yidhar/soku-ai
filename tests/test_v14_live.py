@@ -123,12 +123,15 @@ def _build_bo3_match_wire(F: int = 120):
         if r2 and t >= 75:
             c1 = (201, 13, 65535, 65535, 65535)
 
+        # Crossup facing flip during t in 76..82 (tests P0-3 pre-flip pend parity with K=5!)
+        f0_face = -1 if (76 <= t < 82) else 1
+        f1_face = 1 if (76 <= t < 82) else -1
         p0 = w.Fighter(
             x=380.0 + (t % 20) * 6.0,
             y=0.0 if t % 3 else 45.0,
             vx=3.5 if t % 2 else -2.0,
             vy=0.0 if t % 3 else -4.0,
-            face=1,
+            face=f0_face,
             character=6,  # Remilia
             action=act0,
             sequence=0,
@@ -152,7 +155,7 @@ def _build_bo3_match_wire(F: int = 120):
             y=0.0 if t % 4 else 60.0,
             vx=-2.5 if t % 2 else 1.5,
             vy=0.0 if t % 4 else -3.0,
-            face=-1,
+            face=f1_face,
             character=10,  # Reisen
             action=act1,
             sequence=0,
@@ -193,6 +196,8 @@ def _build_bo3_match_wire(F: int = 120):
             exts.append(None)
             continue
 
+        # Exercise P0-6 rotated hurt box (top > bottom) on t == 19 and P0-10 card_gauge > 500 on t == 21
+        h0_box = (420, 110, 360, 0) if t == 19 else (360, 0, 420, 110)
         ef0 = w.ExtFighter(
             frame=t % 20,
             frame_flags=0x20 if (t % 3 == 0) else 0x00,
@@ -200,13 +205,13 @@ def _build_bo3_match_wire(F: int = 120):
             hitstop=4 if t == 11 else 0,
             n_attack=1 if act0 >= 300 else 0,
             n_hurt=1,
-            hurt=_pad5_boxes([(360, 0, 420, 110)]),
+            hurt=_pad5_boxes([h0_box]),
             attack=_pad5_boxes([(410, 20, 500, 80)] if act0 >= 300 else []),
             time_stop=0,
             card_count=sum(1 for c in c0 if c < 65535),
             combo_rate=0.85,
             combo_limit=20,
-            card_gauge=(t * 37) % 500,
+            card_gauge=530 if t == 21 else ((t * 37) % 500),
             speed_power=1.0,
             attack_power=1.0,
             defense_power=1.0,
@@ -290,6 +295,11 @@ def _build_bo3_match_wire(F: int = 120):
                 confusion_timer=30 if (t == 22) else 0,
                 magic_potion_timer=90.0 if (t == 23) else 0.0,
                 stopwatch_timer=45 if (t == 24) else 0,
+                skill_levels_raw=bytes([4, 4, 0, 1] + [0] * 12) if (10 <= t < 20) else bytes(16),
+                charged_attack=1 if (t == 33) else 0,
+                red_hp=max(1000, 10000 - t * 25),
+                flight_speed=10.5 if (t % 5 == 0) else 0.0,
+                flight_angle=-45.0 if (t % 5 == 0) else 0.0,
                 melee_invul_timer=12 if (t % 10 == 0) else 0,
                 grab_invul_timer=8 if (t % 12 == 0) else 0,
                 projectile_invul_timer=15 if (t % 14 == 0) else 0,
@@ -676,19 +686,15 @@ def test_predict_v14_checkpoint_dispatch_greedy_parity_and_bo3_persistence(tmp_p
             assert btn in USE_D_BITS
             assert h_idx == 0
 
-        # Reference eager PolicyV14 forward
+        # Reference eager PolicyV14 forward (using shared A14.gru_extra_v14 with prev_face!)
         lv_ref.push(f_t, e_t)
         x_ref = lv_ref.features(0, 2 if t >= 2 else len(lv_ref.seg), 2, pend)
-        ex_buf = np.zeros((1, M14.EXTRA), dtype=np.float32)
         p0 = f_t.players[0]
-        ex_buf[0, PR14._ego_dir_one(p0.kx, p0.ky, p0.face)] = 1.0
-        for j in range(6):
-            if (int(p0.buttons) >> j) & 1:
-                ex_buf[0, 9 + j] = 1.0
-        ex_buf[0, 15] = float(x_ref["ext_ok"][0])
-        ex_buf[0, M14.EXTRA_K0 + 2] = 1.0
-        ex_buf[0, M14.EXTRA_LAG] = float(min(2, max(len(lv_ref.seg) - 1, 0))) / M14.LAG_SCALE
-        ex_buf[0, M14.EXTRA_LAG_HI] = 0.0
+        prev_fc = int(lv_ref.seg[-2][0].players[0].face) if len(lv_ref.seg) >= 2 else None
+        ex_buf = A14.gru_extra_v14(
+            f_t, 0, float(x_ref["ext_ok"][0]), 2,
+            lag=min(2, max(len(lv_ref.seg) - 1, 0)), prev_face=prev_fc,
+        )
         x_t = {
             k: torch.from_numpy(ex_buf if k == "extra" else np.asarray(x_ref[k]))
             for k in M14.LIVE_KEYS_V14
@@ -734,7 +740,7 @@ def test_run_agent_play_match_v14_netplay_replace_last_k_sync_interrupt_and_bo3(
     calls = []
 
     def stub_predict(f, side, h, *, ext=None, pending=None, lag=0, ready=None, k=None,
-                     opp=None, replace_last=False, opp_prev=None, **_kw):
+                     opp=None, replace_last=False, opp_prev=None, reset_match=False, **_kw):
         calls.append(dict(
             seq=f.seq,
             t=int(ext.time) if ext is not None else None,
@@ -744,6 +750,7 @@ def test_run_agent_play_match_v14_netplay_replace_last_k_sync_interrupt_and_bo3(
             pending=tuple(pending) if pending is not None else (),
             k=k,
             replace_last=bool(replace_last),
+            reset_match=bool(reset_match),
             p1_wins=f.p1_wins,
             round=f.current_round,
         ))
@@ -855,14 +862,16 @@ def test_run_agent_play_match_v14_netplay_replace_last_k_sync_interrupt_and_bo3(
     assert calls[3]["pending"] == ((1, 0, 0x01),)
     # Frame 4: frame 3 pushed (1, 0, 0x02) (confirmed interrupt worked!), k grows 1 -> 2!
     assert calls[4]["k"] == 2 and calls[4]["pending"][-1] == (1, 0, 0x02)
-    # Frame 6 (Round 2 start, p1w=1, rnd=1): h_fast reset, h_slow PRESERVED!
+    # Frame 6 (Round 2 start, p1w=1, rnd=1): h_fast reset, h_slow PRESERVED, reset_match=False!
     assert calls[6]["p1_wins"] == 1 and calls[6]["round"] == 1
     assert calls[6]["h_was_none"] is False
     assert calls[6]["h_fast_was_none"] is True
+    assert calls[6]["reset_match"] is False
     assert calls[6]["h_slow_val"] is not None and calls[6]["h_slow_val"] > 1.0
-    # Frame 7 (rematch back to 0-0 round 0 after progress): full hard match reset -> h is None!
+    # Frame 7 (rematch back to 0-0 round 0 after progress): full hard match reset -> h is None & reset_match=True!
     assert calls[7]["p1_wins"] == 0 and calls[7]["round"] == 0
-    assert calls[7]["h_was_none"] is True
+    assert calls[7]["h_was_none"] is True and calls[7]["reset_match"] is True
+    assert calls[0]["reset_match"] is True and calls[1]["reset_match"] is False
 
 
 # ---- 4. Single-Thread CPU Latency Benchmark (Full Object Capacity: 24 Enemy + 32 Bg) ----------------------
@@ -1058,7 +1067,8 @@ def test_v14_non_grazable_melee_live_threat_and_alice_3_849_pe():
         _assert_dicts_match(ba, [la], atol=0.0)
         return ba, la
 
-    # (a) Non-grazable melee Shanghai doll (3|849, af=0x2000a -> bit22==0, ct=2, lim=0, na=2)
+    # (a) Non-grazable melee Shanghai doll (3|849, af=0x2000a -> b16=0,b17=1, ct=2, lim=0, na=2) -> live=1 & melee_ever=1
+    melee_col = A14.OBJ_COLS_V14.index("obj_is_melee_ever")
     melee_obj = w.ExtObject(
         id=9001, x=470.0, y=40.0, vx=-12.0, vy=0.0,
         frame=10, image=317, frame_flags=0, attack_flags=0x2000A,
@@ -1070,32 +1080,73 @@ def test_v14_non_grazable_melee_live_threat_and_alice_3_849_pe():
     assert bool(ba_a["obj_e_mask"][0, 0]) is True
     assert float(ba_a["obj_e"][0, 0, live_col]) == 1.0
     assert float(la_a["obj_e"][0, 0, live_col]) == 1.0
+    assert float(ba_a["obj_e"][0, 0, melee_col]) == 1.0
     assert float(ba_a["rel"][0, radar_slice].max()) > 0.0, "non-grazable melee ct=2,lim=0 must light up threat_radar"
     assert float(la_a["rel"][0, radar_slice].max()) > 0.0
     # V13 TH.live_threat MUST remain unchanged (still False on ct=2, lim=0)!
     raw_v13 = np.array([[440, -80, 510, -10, 0, -1, 1, 2, 2, 0]], dtype=np.int64)
     assert bool(TH.live_threat(raw_v13, np.array([False]))[0]) is False
 
-    # (b) Spent grazable bullet (af=0x42000e -> bit22==1, ct=2, lim=0, na=1) -> live=0 & radar==0
-    spent_bullet = w.ExtObject(
+    # (b1) Multi-hit grazable laser/spell (af=0x42000e -> b16=0,b17=1, ct=2, lim=0, na=1) -> P0-4 RESTORED to live=1!
+    multihit_laser = w.ExtObject(
         id=9002, x=470.0, y=40.0, vx=-12.0, vy=0.0,
         frame=10, image=317, frame_flags=0, attack_flags=0x42000E,
+        action=853, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0,
+        active=1, attack=((440, -80, 500, -10),),
+        collision_type=2, collision_limit=0,
+    )
+    ba_b1, la_b1 = _run_case([multihit_laser])
+    assert float(ba_b1["obj_e"][0, 0, live_col]) == 1.0 and float(ba_b1["rel"][0, radar_slice].max()) > 0.0
+
+    # (b2) Spent single-hit grazable bullet (af=0x41000e -> b16=1,b17=0, ct=2, lim=0, na=1) -> live=0 & radar==0
+    spent_bullet = w.ExtObject(
+        id=9006, x=470.0, y=40.0, vx=-12.0, vy=0.0,
+        frame=10, image=317, frame_flags=0, attack_flags=0x41000E,
         action=849, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0,
         active=1, attack=((440, -80, 500, -10),),
         collision_type=2, collision_limit=0,
     )
     ba_b, la_b = _run_case([spent_bullet])
-    assert float(ba_b["rel"][0, radar_slice].max()) == 0.0, "spent grazable bullet must keep threat_radar == 0"
+    assert float(ba_b["rel"][0, radar_slice].max()) == 0.0, "spent single-hit bullet must keep threat_radar == 0"
     assert float(la_b["rel"][0, radar_slice].max()) == 0.0
     if bool(ba_b["obj_e_mask"][0, 0]):
         assert float(ba_b["obj_e"][0, 0, live_col]) == 0.0
     if bool(ba_b["obj_b_mask"][0, 0]):
         assert float(ba_b["obj_b"][0, 0, live_col]) == 0.0
 
-    # (c) Alice 3|849 startup body (im=314, fr=1) enters PE; sparks (im=196) & anchor (im=360) stay out of PE!
+    # (b3) Dead dissolving sprite (af==0, na=1, ct=0 or ct=2) -> P0-4 strictly live=0 & ZERO SOLID radar pollution!
+    dead_ct0 = w.ExtObject(
+        id=9007, x=460.0, y=40.0, vx=0.0, vy=0.0, frame=15, image=100, frame_flags=0, attack_flags=0,
+        action=899, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0, active=1,
+        attack=((440, -80, 500, -10),), collision_type=0, collision_limit=0,
+    )
+    dead_ct2 = w.ExtObject(
+        id=9008, x=460.0, y=40.0, vx=0.0, vy=0.0, frame=15, image=101, frame_flags=0, attack_flags=0,
+        action=804, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0, active=1,
+        attack=((440, -80, 500, -10),), collision_type=2, collision_limit=0,
+    )
+    ba_d, la_d = _run_case([dead_ct0, dead_ct2])
+    assert float(ba_d["rel"][0, radar_slice].max()) == 0.0
+    assert float(la_d["rel"][0, radar_slice].max()) == 0.0
+    assert float(ba_d["obj_e"][0, :, live_col].max()) == 0.0
+    assert float(ba_d["obj_b"][0, :, live_col].max()) == 0.0
+
+    # (c) Alice 3|849 startup bodies (301/302/304/307/418: im=314/294/323) enter PE; sparks (196) & anchor (360) stay out!
     doll_startup = w.ExtObject(
         id=9003, x=520.0, y=40.0, vx=-27.0, vy=0.0,
         frame=1, image=314, frame_flags=0, attack_flags=0x42000E,
+        action=849, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0,
+        active=1, collision_type=0, collision_limit=0,
+    )
+    doll_6a = w.ExtObject(
+        id=9010, x=530.0, y=40.0, vx=-20.0, vy=0.0,
+        frame=2, image=294, frame_flags=0, attack_flags=0x42000E,
+        action=849, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0,
+        active=1, collision_type=0, collision_limit=1,
+    )
+    doll_66c = w.ExtObject(
+        id=9011, x=535.0, y=40.0, vx=-25.0, vy=0.0,
+        frame=5, image=323, frame_flags=0, attack_flags=0x404,
         action=849, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0,
         active=1, collision_type=0, collision_limit=0,
     )
@@ -1111,12 +1162,225 @@ def test_v14_non_grazable_melee_live_threat_and_alice_3_849_pe():
         action=849, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0,
         active=1, collision_type=0, collision_limit=0,
     )
-    ba_c, la_c = _run_case([doll_startup, doll_spark, doll_anchor])
-    assert int(ba_c["obj_e_mask"][0].sum()) == 1, "only im=314 startup body may enter PE (not sparks/anchor)"
-    assert int(la_c["obj_e_mask"][0].sum()) == 1
+    ba_c, la_c = _run_case([doll_startup, doll_6a, doll_66c, doll_spark, doll_anchor])
+    assert int(ba_c["obj_e_mask"][0].sum()) == 3, "im=314/294/323 startup bodies enter PE (not sparks/anchor)"
+    assert int(la_c["obj_e_mask"][0].sum()) == 3
     assert int(ba_c["obj_b_mask"][0].sum()) == 2, "sparks (im=196) & anchor (im=360) stay in PB, not PE"
     assert int(la_c["obj_b_mask"][0].sum()) == 2
-    # Confirm the PE slot is strictly the im=314 body (vx=-27 -> raw_closing > 0; at x=520 vs spark 500, anchor 540)
     raw_dx_col = A14.OBJ_COLS_V14.index("raw_dx_rel")
-    assert float(ba_c["obj_e"][0, 0, raw_dx_col]) == pytest.approx((520.0 - 400.0) / A14.X_MAX, abs=1e-5)
+    got_dx = sorted(round(float(ba_c["obj_e"][0, k, raw_dx_col]), 6) for k in range(3))
+    exp_dx = sorted(round((x_i - 400.0) / A14.X_MAX, 6) for x_i in (520.0, 530.0, 535.0))
+    assert got_dx == exp_dx
+
+
+# ---- 6. P1-2 Overflow Parity, P1-3 Async Log, P1-4 Confirmed & Multi-Frame Rollback, P1-5 Router ---------
+
+def test_p1_2_live_v14_obj_b_overflow_parity_gt24_threats():
+    """Verify exact 0.00e+00 parity between `assemble_v14` and `LiveV14.features` when >24 live enemy threats
+    PLUS extra persistent carriers exist (overflowed live threats MUST NOT spill into obj_b!)."""
+    p0 = w.Fighter(character=6, face=1, x=350.0, y=0.0, hp=9000, spirit=1000, max_spirit=1000, action=0)
+    p1 = w.Fighter(character=3, face=-1, x=850.0, y=0.0, hp=9000, spirit=1000, max_spirit=1000, action=301)
+    ef0 = w.ExtFighter(frame=5, n_hurt=1, hurt=_pad5_boxes([(320, -110, 380, 0)]))
+    ef1 = w.ExtFighter(frame=5, n_hurt=1, hurt=_pad5_boxes([(820, -110, 880, 0)]))
+    # 30 live enemy bullets (> E_ENEMY=24) + 5 Alice 3|849 im=314 extra persistent carriers + 4 own objects
+    en_objs = [
+        w.ExtObject(
+            id=100 + j, x=420.0 + j * 15.0, y=40.0 + (j % 4) * 10.0, vx=-8.0, vy=0.0,
+            frame=5 + j, image=500, frame_flags=0, attack_flags=0x400004, action=804,
+            hp=1, hitstop=0, direction=-1, n_attack=1, n_hurt=0, active=1,
+            attack=((int(410 + j * 15), -60, int(430 + j * 15), -20),),
+            collision_type=0, collision_limit=1,
+        )
+        for j in range(30)
+    ] + [
+        w.ExtObject(
+            id=500 + j, x=500.0 + j * 25.0, y=20.0, vx=-20.0, vy=0.0,
+            frame=1, image=314, frame_flags=0, attack_flags=0x42000E, action=849,
+            hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0, active=1,
+            collision_type=0, collision_limit=0,
+        )
+        for j in range(5)
+    ]
+    own_objs = [
+        w.ExtObject(
+            id=800 + j, x=400.0 + j * 20.0, y=30.0, vx=5.0, vy=0.0,
+            frame=3, image=100, frame_flags=0, attack_flags=0x04, action=801,
+            hp=1, hitstop=0, direction=1, n_attack=1, n_hurt=0, active=1,
+            attack=((int(390 + j * 20), -50, int(410 + j * 20), -10),),
+            collision_type=0, collision_limit=1,
+        )
+        for j in range(4)
+    ]
+    f = w.Frame(seq=1, weather=CLEAR, displayed_weather=CLEAR, weather_counter=0,
+                scene_id=5, match_state=2, current_round=0, p1_wins=0, p2_wins=0, players=(p0, p1))
+    e = w.Ext(seq=1, time=10, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ef0, ef1),
+              objects=(tuple(own_objs), tuple(en_objs)), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+    blk = make_synthetic_v14_block([f], [e])
+    ba = A14.assemble_v14(blk, [0], [0], g_opp=[0], ready=[True])
+    lv = LiveV14()
+    lv.new_segment()
+    lv.push(f, e)
+    la = lv.features(0, 0, 0, ())
+    assert int(ba["obj_e_mask"][0].sum()) == 24
+    # obj_b MUST contain ONLY the 4 own objects + 5 unselected extra carriers = 9 (NOT the 6 overflowed live bullets!)
+    assert int(ba["obj_b_mask"][0].sum()) == 9
+    assert int(la["obj_b_mask"][0].sum()) == 9
+    _assert_dicts_match(ba, [la], atol=0.0)
+
+
+def test_p1_3_p1_4_p1_5_router_v14_confirmed_profile_rollback_stall_and_no_sync_flush(tmp_path):
+    from soku_ai import policy as POL
+    from soku_ai.router import RosterRouter
+
+    # 1. P1-3: Zero synchronous flush=True inside Agent.play_match 60Hz loop
+    import inspect
+    loop_src = inspect.getsource(RA.Agent.play_match)
+    while_body = loop_src.split("while not _terminal(f)", 1)[1].split("summary = diag.summary", 1)[0]
+    assert "flush=True" not in while_body, "60Hz play_match loop must NOT perform synchronous flush=True!"
+
+    # 2. P1-5: policy.read_inference_checkpoint, make_predictor, load_policy, AND RosterRouter load V14!
+    torch.manual_seed(7)
+    actor = M14.PolicyV14(aux=False).eval()
+    critic = P14.CriticV14().eval()
+    ckpt_path = tmp_path / "char_6.pt"
+    P14.save_v14_checkpoint(
+        ckpt_path, actor, critic=critic,
+        config=dict(character=6, input_delay=2, delay=4, delay_min=2),
+    )
+    ck = POL.read_inference_checkpoint(ckpt_path)
+    assert POL.checkpoint_feature_version(ck) == 14
+    pred_pol = POL.make_predictor(ck, greedy=True)
+    assert pred_pol.feature_version == 14 and pred_pol.v14_mode is True
+    adapter, iw, ck_lp = POL.load_policy(ckpt_path)
+    assert isinstance(adapter, P14.PPOAdapterV14) and iw.shape == (9,) and ck_lp["config"]["feature_version"] == 14
+    router = RosterRouter(tmp_path, greedy=True)
+    r_pred, r_info = router.resolve(6)
+    assert r_pred.feature_version == 14 and r_info.is_specialist and r_info.char_id == 6
+
+    # 3. P1-4a: LiveV14 confirmed-only profile & pub_cards prevents speculative phantom double-counting!
+    lv = LiveV14()
+    lv.new_segment()
+    p0_base = w.Fighter(character=6, face=1, x=400.0, y=0.0, action=0, cards=(100, 200, 65535, 65535, 65535))
+    p1_idle = w.Fighter(character=10, face=-1, x=700.0, y=0.0, action=0, cards=(100, 200, 201, 65535, 65535))
+    p1_phantom_wu = w.Fighter(character=10, face=-1, x=700.0, y=0.0, action=197, cards=(201, 65535, 65535, 65535, 65535))
+    f_conf_1 = w.Frame(seq=1, weather=CLEAR, match_state=2, players=(p0_base, p1_idle))
+    f_conf_2 = w.Frame(seq=2, weather=CLEAR, match_state=2, players=(p0_base, p1_idle))
+    f_spec_phantom = w.Frame(seq=5, weather=CLEAR, match_state=2, players=(p0_base, p1_phantom_wu))
+    e_ok = w.Ext(seq=5, time=5, flags=w.EXT_OBJ_V2)
+    lv.push_confirmed(1, f_conf_1)
+    lv.push_confirmed(2, f_conf_2)
+    lv.push_confirmed(2, f_conf_2)  # duplicate confirmed frame ignored!
+    # Push multiple speculative phantom frames showing fake 197 wakeup & fake card disappearance
+    lv.push(f_spec_phantom, e_ok)
+    lv.push(f_spec_phantom, e_ok)
+    x_conf = lv.features(0, lag=3, K=0, pending=(), opp=(f_conf_2, e_ok), opp_frame=2)
+    # Confirmed opp_profile[28] (gkd_conf) MUST be 0.0 (phantom 197 never entered confirmed tracker!)
+    assert float(x_conf["opp_profile"][0, 28]) == 0.0
+    assert float(x_conf["card_global"][0, 11]) == 0.0  # op_used_total == 0.0!
+
+    # 4. P1-4b: v13_netplay_view(clamp_stall=True) clamps lag to V13_NET_LAG_CAP on spec>9 stalls
+    ag = object.__new__(RA.Agent)
+    ag.confirmed = w.ConfirmedHistory()
+    snap91 = w.ConfirmedFrame(91, w.Frame(91, CLEAR, (p0_base, p1_idle)), w.Ext(seq=91, time=91, flags=0))
+    e_stall = w.Ext(
+        seq=105, time=105, flags=w.EXT_NET | w.EXT_CONFIRMED,
+        net=w.ExtNet(local_delay=3, confirmed_frame=91, confirmed_count=1, rollbacks=1, rollback_depth=4),
+        confirmed=(snap91,),
+    )
+    ag.confirmed.push(e_stall)
+    ag.cur_ext = e_stall
+    assert ag.v13_netplay_view(None, clamp_stall=False) is None  # V13 default preserved
+    nv_clamped = ag.v13_netplay_view(None, clamp_stall=True)
+    assert nv_clamped is not None and nv_clamped["lag"] == RA.V13_NET_LAG_CAP and nv_clamped["k"] == 3 and nv_clamped["rb_depth"] == 4
+
+    # 5. P1-4c: predict_v14 rollback ring-buffer rewinds (h_fast, h_slow) on replace_last=True (no double-stepping!)
+    f_a = w.Frame(seq=10, weather=CLEAR, match_state=2, players=(p0_base, p1_idle))
+    f_b = w.Frame(seq=11, weather=CLEAR, match_state=2, players=(p0_base, p1_phantom_wu))
+    e_a = w.Ext(seq=10, time=10, flags=w.EXT_OBJ_V2)
+    e_b = w.Ext(seq=11, time=11, flags=w.EXT_OBJ_V2)
+    pred1 = POL.make_predictor(ck, greedy=True)
+    pred2 = POL.make_predictor(ck, greedy=True)
+    _, h1 = pred1(f_a, 0, None, ext=e_a, lag=0, ready=True, k=0)
+    act_clean, h1_clean = pred1(f_b, 0, h1, ext=e_b, lag=0, ready=True, k=0)
+    _, h2 = pred2(f_a, 0, None, ext=e_a, lag=0, ready=True, k=0)
+    _, h2_bad = pred2(f_a, 0, h2, ext=e_b, lag=0, ready=True, k=0)  # wrong speculative frame at t=11
+    act_rb, h2_rb = pred2(f_b, 0, h2_bad, ext=e_b, lag=0, ready=True, k=0, replace_last=True)
+    assert act_rb == act_clean
+    torch.testing.assert_close(h2_rb[0], h1_clean[0], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(h2_rb[1], h1_clean[1], atol=1e-6, rtol=1e-6)
+
+
+def test_addendum_b_live_v14_own_setup_and_card_legality_multi_frame_parity():
+    """End-to-end multi-frame LiveV14 vs assemble_v14 parity (atol=0.0) for Addendum B:
+    lag=3 delayed opponent movement, >32 own objects with Alice/Komachi/Suwako setups + inactive object,
+    guard-only 12/13 & guard-recovery 150+0x20, and verified 0.00e+00 parity across Actor & Critic."""
+    p_me_cards = (12, 13, 0, 16, 100)
+    frames, exts = [], []
+    decor = tuple(
+        w.ExtObject(
+            id=1000 + j, x=320.0 + j * 2.0, y=5.0, frame=2, image=11,
+            frame_flags=0, attack_flags=0, action=899, active=1, collision_type=0, collision_limit=0,
+        )
+        for j in range(34)
+    )
+    for t in range(8):
+        act_me = (155, 150, 197, 0, 0, 301, 410, 8)[t]
+        ff_me = (0x00, 0x20, 0x00, 0x20, 0x20, 0x00, 0x41, 0x1004)[t]
+        hs_me = 4 if t == 5 else 0
+        y_me = 75.0 if t == 4 else 0.0
+        opp_x = 920.0 - t * 65.0
+        opp_y = 40.0 if (t % 2) else 0.0
+        f = w.Frame(
+            seq=t + 1, weather=CLEAR, displayed_weather=CLEAR, weather_counter=0,
+            scene_id=5, match_state=2, current_round=0, p1_wins=0, p2_wins=0,
+            players=(
+                w.Fighter(character=12, face=1, x=320.0, y=y_me, hp=9000, spirit=900, max_spirit=1000,
+                          action=act_me, cards=p_me_cards),
+                w.Fighter(character=3, face=-1, x=opp_x, y=opp_y, hp=9000, spirit=900, max_spirit=1000,
+                          action=0, cards=(12, 13, 0, 100, 200)),
+            ),
+        )
+        own_objs = decor + (
+            w.ExtObject(id=2001, x=860.0, y=50.0, frame=5, image=223, frame_flags=1, attack_flags=0,
+                        action=827, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=2002, x=500.0, y=70.0, frame=5, image=311, frame_flags=1, attack_flags=0,
+                        action=821, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=2003, x=opp_x, y=opp_y, frame=5, image=223, frame_flags=1, attack_flags=0,
+                        action=855, active=0, collision_type=0, collision_limit=0),  # inactive -> zeroed & uncounted!
+        )
+        en_objs = (
+            w.ExtObject(id=3001, x=600.0, y=50.0, vx=-10.0, vy=0.0, frame=3, image=314, frame_flags=0,
+                        attack_flags=0x42000E, action=849, direction=-1, active=1, collision_type=0, collision_limit=0),
+        )
+        e = w.Ext(
+            seq=t + 1, time=500 + t, flags=w.EXT_OBJ_V2 | w.EXT_V14,
+            players=(
+                w.ExtFighter(frame=t + 1, frame_flags=ff_me, hitstop=hs_me, card_count=5),
+                w.ExtFighter(frame=t + 1, frame_flags=0x20, hitstop=0, card_count=5),
+            ),
+            objects=(own_objs, en_objs),
+            v14=(w.ExtPlayerV14(deck_remaining=15), w.ExtPlayerV14(deck_remaining=14)),
+        )
+        frames.append(f)
+        exts.append(e)
+
+    blk = make_synthetic_v14_block(frames, exts)
+    lag = 3
+    g_me = list(range(len(frames)))
+    g_opp = [max(0, t - lag) for t in g_me]
+    ready = [t >= lag for t in g_me]
+    ba = A14.assemble_v14(blk, g_me, [0] * len(frames), g_opp=g_opp, ready=ready)
+    bc = A14.assemble_critic_v14(blk, g_me, [0] * len(frames))
+
+    lv = LiveV14()
+    lv.new_segment()
+    la_list, lc_list = [], []
+    for t in range(len(frames)):
+        lv.push(frames[t], exts[t])
+        la_list.append(lv.features(0, lag=lag, K=0, pending=()))
+        lc_list.append(lv.critic_features(0))
+
+    _assert_dicts_match(ba, la_list, atol=0.0)
+    _assert_dicts_match(bc, lc_list, atol=0.0)
+
 

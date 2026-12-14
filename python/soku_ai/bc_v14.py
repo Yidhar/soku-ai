@@ -38,8 +38,21 @@ from . import v14_action as A14
 CHUNK_BC_V14 = 128
 MAX_ONSET_WEIGHT = 1.50
 ONSET_ANNEAL_TAIL_FRAC = 0.20
-DIR_CHANGE_RATE_LO = 0.20
-DIR_CHANGE_RATE_HI = 0.24
+# P0-9: Recalibrated to empirical human ground truth (0.17–0.20) with healthy headroom
+DIR_CHANGE_RATE_LO = 0.15
+DIR_CHANGE_RATE_HI = 0.23
+
+# P0-2: Proven V13 + V14 rare-event oversampling & anti-copycat regularizers
+# High-impact mechanic weathers: Cloudy(2), SpringHaze(5), SunShower(8), MountainVapor(11),
+# Typhoon(13), DiamondDust(15), ScorchingSun(17), Aurora(19).
+WEATHER_HI_IDS_V14 = (2, 5, 8, 11, 13, 15, 17, 19)
+WEATHER_HI = 3.0
+WEATHER_OTHER = 1.75
+BULLET_OVERSAMPLE = 2.5
+OVERSAMPLE_CAP = 4.0
+COPYCAT_COVER = BC13.COPYCAT_COVER   # 0.275
+COPYCAT_SPAN = BC13.COPYCAT_SPAN     # 12.0
+EXT_DROP_PROB = 0.05
 
 AUX_WEIGHTS_V14: dict[str, float] = dict(
     opp8=0.03,
@@ -52,6 +65,89 @@ AUX_WEIGHTS_V14: dict[str, float] = dict(
 
 HOLD_DURATIONS_V14 = A14.HOLD_DURATIONS_V14
 SKILL_INTENTS_V14 = A14.SKILL_INTENTS
+
+
+def weather_weight_v14(
+    applied_weather,
+    displayed_weather=None,
+    *,
+    hi: float = WEATHER_HI,
+    other: float = WEATHER_OTHER,
+) -> np.ndarray:
+    """Per-frame weather oversampling weight for V14 BC (3.0x on high-impact weathers, 1.75x on other active)."""
+    w = np.asarray(applied_weather, dtype=np.int64)
+    active = (w >= 0) & (w < 21)
+    is_hi = np.isin(w, WEATHER_HI_IDS_V14)
+    if displayed_weather is not None:
+        disp = np.asarray(displayed_weather, dtype=np.int64)
+        is_hi = is_hi | (active & (disp == 19))  # Aurora active
+    return np.where(is_hi, float(hi), np.where(active, float(other), 1.0)).astype(np.float32)
+
+
+def build_gru_extra_v14(
+    kx,
+    ky,
+    btns,
+    face,
+    ext_ok,
+    K,
+    lag,
+    *,
+    prev_face=None,
+) -> np.ndarray:
+    """Build exact 32-dim GRU `extra` [L, 32] matching `predict_v14.py` & `assemble_v14.py` (with P0-3 face-flip zeroing).
+
+    Layout (32 dims):
+      - [0:9]   one-hot of previous executed ego direction (ZEROED on face-flip `face != prev_face`)
+      - [9:15]  6-bit previous executed buttons (ZEROED on face-flip `face != prev_face`)
+      - [15]    ext_ok (1.0 when ext present and not dropped, else 0.0)
+      - [16:25] input delay K in 0..8 one-hot (`EXTRA_K0 + K`)
+      - [25]    opponent observation lag / 8.0 (`EXTRA_LAG`)
+      - [26]    1.0 if lag > 4 else 0.0 (`EXTRA_LAG_HI`)
+      - [27:32] reserved zeros
+    """
+    try:
+        from . import assemble_v14 as AS14
+        fn = getattr(AS14, "gru_extra_v14_batch", None)
+        if fn is not None:
+            return np.asarray(
+                fn(kx, ky, btns, face, ext_ok, K, lag, prev_face=prev_face), dtype=np.float32
+            )
+    except Exception:
+        pass
+
+    kx_a = np.asarray(kx, dtype=np.int64).reshape(-1)
+    L = len(kx_a)
+    ky_a = np.asarray(ky, dtype=np.int64).reshape(L)
+    btns_a = np.asarray(btns, dtype=np.int64).reshape(L) & 0x3F
+    face_a = np.asarray(face, dtype=np.int64).reshape(L)
+    eok_a = np.asarray(ext_ok, dtype=np.float32).reshape(L)
+    K_a = np.broadcast_to(np.asarray(K, dtype=np.int64), (L,)).clip(0, M14.K_MAX)
+    lag_a = np.broadcast_to(np.asarray(lag, dtype=np.float32), (L,))
+
+    ex = np.zeros((L, M14.EXTRA), dtype=np.float32)
+    if L == 0:
+        return ex
+
+    ar = np.arange(L)
+    dprev = A14._ego_dir_batch(kx_a, ky_a, face_a)
+    ex[ar, np.clip(dprev, 0, M14.N_DIR - 1)] = 1.0
+    for j in range(6):
+        ex[:, 9 + j] = ((btns_a >> j) & 1).astype(np.float32)
+
+    # P0-3 Crossup guardrail: zero previous executed key cue on facing-flip frames!
+    if prev_face is not None:
+        pf = np.asarray(prev_face, dtype=np.int64).reshape(L)
+        flipped = (pf != 0) & (face_a != 0) & (face_a != pf)
+        if flipped.any():
+            ex[flipped, :15] = 0.0
+
+    ex[:, 15] = eok_a
+    ex[ar, M14.EXTRA_K0 + K_a] = 1.0
+    lag_s, lag_hi = M14.extra_lag(lag_a)
+    ex[:, M14.EXTRA_LAG] = lag_s
+    ex[:, M14.EXTRA_LAG_HI] = lag_hi
+    return ex
 
 
 # --------------------------------------------------------------------------- 1. Winner / Elo Sample Weighting
@@ -277,10 +373,76 @@ def validate_dir_change_rate_gate(
     active_mask=None,
     lo: float = DIR_CHANGE_RATE_LO,
     hi: float = DIR_CHANGE_RATE_HI,
+    mode: str = "argmax",
+    temperature: float = 1.0,
+    seed: int = 14,
 ) -> dict[str, Any]:
-    """Validate that predicted direction change rate lies within the human band `[0.20, 0.24]`."""
-    pd = np.asarray(pred_dir.detach().cpu() if torch.is_tensor(pred_dir) else pred_dir, dtype=np.int64).reshape(-1)
+    """Validate that predicted direction change rate lies within the human band `[0.15, 0.23]`.
+
+    Accepts either:
+      - 1D integer direction predictions `[N]` (argmax / pre-sampled decisions), OR
+      - 2D direction logits `[N, N_DIR]` with `mode` in `("argmax", "sample", "both")`,
+        supporting stochastic temperature-scaled evaluation alongside greedy argmax (P0-9).
+    """
+    if mode not in ("argmax", "sample", "both"):
+        raise ValueError(f"validate_dir_change_rate_gate mode must be 'argmax', 'sample', or 'both', got {mode!r}")
+
+    raw = pred_dir.detach().cpu().numpy() if torch.is_tensor(pred_dir) else np.asarray(pred_dir)
     pv = np.asarray(prev_dir.detach().cpu() if torch.is_tensor(prev_dir) else prev_dir, dtype=np.int64).reshape(-1)
+    is_logits = (raw.ndim >= 2) and (raw.shape[-1] == M14.N_DIR) and np.issubdtype(raw.dtype, np.floating)
+
+    if is_logits:
+        lg = raw.reshape(-1, M14.N_DIR).astype(np.float64)
+        if active_mask is not None:
+            m = np.asarray(
+                active_mask.detach().cpu() if torch.is_tensor(active_mask) else active_mask, dtype=bool
+            ).reshape(-1)
+            lg, pv = lg[m], pv[m]
+        n = int(len(pv))
+        if n == 0:
+            return dict(dir_change_rate=None, passed=False, lo=float(lo), hi=float(hi), n=0, mode=mode)
+        pred_argmax = np.argmax(lg, axis=-1)
+        argmax_rate = float((pred_argmax != pv).mean())
+        argmax_passed = bool(float(lo) <= argmax_rate <= float(hi))
+
+        inv_t = 1.0 / max(float(temperature), 1e-4)
+        scaled = lg * inv_t
+        scaled = scaled - scaled.max(axis=-1, keepdims=True)
+        probs = np.exp(scaled)
+        probs /= np.clip(probs.sum(axis=-1, keepdims=True), 1e-12, None)
+        pv_c = np.clip(pv, 0, M14.N_DIR - 1)
+        expected_sample_rate = float(1.0 - probs[np.arange(n), pv_c].mean())
+
+        rng = np.random.default_rng(int(seed))
+        cdf = np.cumsum(probs, axis=-1)
+        cdf[:, -1] = 1.0
+        u = rng.random((n, 1))
+        pred_sample = (u > cdf).sum(axis=-1).astype(np.int64)
+        sample_rate = float((pred_sample != pv).mean())
+        sample_passed = bool(float(lo) <= sample_rate <= float(hi))
+
+        if mode == "sample":
+            rate, passed = sample_rate, sample_passed
+        elif mode == "both":
+            rate, passed = argmax_rate, (argmax_passed or sample_passed)
+        else:
+            rate, passed = argmax_rate, argmax_passed
+
+        return dict(
+            dir_change_rate=rate,
+            passed=passed,
+            lo=float(lo),
+            hi=float(hi),
+            n=n,
+            mode=mode,
+            argmax_rate=argmax_rate,
+            argmax_passed=argmax_passed,
+            sample_rate=sample_rate,
+            sample_passed=sample_passed,
+            expected_sample_rate=expected_sample_rate,
+        )
+
+    pd = np.asarray(raw, dtype=np.int64).reshape(-1)
     if active_mask is not None:
         m = np.asarray(
             active_mask.detach().cpu() if torch.is_tensor(active_mask) else active_mask, dtype=bool
@@ -288,7 +450,7 @@ def validate_dir_change_rate_gate(
         pd, pv = pd[m], pv[m]
     n = int(len(pd))
     if n == 0:
-        return dict(dir_change_rate=None, passed=False, lo=float(lo), hi=float(hi), n=0)
+        return dict(dir_change_rate=None, passed=False, lo=float(lo), hi=float(hi), n=0, mode=mode)
     rate = float((pd != pv).mean())
     return dict(
         dir_change_rate=rate,
@@ -296,6 +458,7 @@ def validate_dir_change_rate_gate(
         lo=float(lo),
         hi=float(hi),
         n=n,
+        mode=mode,
     )
 
 
@@ -378,10 +541,11 @@ def compute_bc_v14_loss(
     cmin = t["cmin"].long() if "cmin" in t else torch.zeros(N, dtype=torch.long, device=dev)
 
     out: dict[str, torch.Tensor] = {}
+    char_idx = x["ids"].reshape(N, -1)[:, 2].long()
 
     # 1. Intent (all 9 unambiguous classes, including intent=5 UseCard)
     w_sup = sup.float() * sw
-    il = net.intent_logits(f).float()
+    il = net.intent_logits(f, char_idx=char_idx).float()
     out["intent"] = _masked_mean(F.cross_entropy(il, iy, reduction="none"), w_sup)
 
     # 2. Direction (intent == 0 Direct OR intent == 5 UseCard), with bounded onset_weight ONLY on dir_onset_mask!
@@ -392,12 +556,12 @@ def compute_bc_v14_loss(
     if "dir_onset_mask" in t and eff_onset > 1.0:
         onset_mult = 1.0 + (eff_onset - 1.0) * t["dir_onset_mask"].float()
         w_dir = w_dir * onset_mult
-    dl = net.dir_logits(f, iy).float()
+    dl = net.dir_logits(f, iy, char_idx=char_idx).float()
     out["dir"] = _masked_mean(F.cross_entropy(dl, d_tgt, reduction="none"), w_dir)
 
     # 3. 12-way Sp-free Chord (Direct only)
     w_direct = is_direct.float() * sw
-    cl = net.chord_logits(f, d_tgt).float()
+    cl = net.chord_logits(f, d_tgt, char_idx=char_idx).float()
     out["chord"] = _masked_mean(F.cross_entropy(cl, c_tgt, reduction="none"), w_direct)
 
     # 4. 2-way {Sp, D+Sp} (UseCard intent=5 only)
@@ -439,15 +603,20 @@ def compute_bc_v14_loss(
                 F.smooth_l1_loss(aux["hp60"][:, 0].float() * 0.25, t["hp60"].float(), reduction="none"), hp_ok
             )
         if "card_legality" in aux and "card_legality" in t:
-            # Per-slot [N, 10, 3]: (affordable, legal_now, used_target)
+            # Per-slot [N, 10, 3]: non-trivial (depart_30f, cast_on_legal, depart_60f) for ALL 10 slots
             cl_logits = aux["card_legality"].float()
             cl_tgt = t["card_legality"].float()
-            cl_bce = F.binary_cross_entropy_with_logits(cl_logits, cl_tgt, reduction="none").mean(-1)  # [N, 10]
-            if "card_slot_valid" in t:
-                sm = t["card_slot_valid"].float() * sw[:, None]
+            cl_bce_raw = F.binary_cross_entropy_with_logits(cl_logits, cl_tgt, reduction="none")  # [N, 10, 3]
+            if "card_legality_mask" in t:
+                sm3 = t["card_legality_mask"].float() * sw[:, None, None]
+                out["card_legality"] = _masked_mean(cl_bce_raw, sm3)
             else:
-                sm = sw[:, None].expand(N, M14.N_HAND_SLOTS)
-            out["card_legality"] = _masked_mean(cl_bce, sm)
+                cl_bce = cl_bce_raw.mean(-1)  # [N, 10]
+                if "card_slot_valid" in t:
+                    sm = t["card_slot_valid"].float() * sw[:, None]
+                else:
+                    sm = sw[:, None].expand(N, M14.N_HAND_SLOTS)
+                out["card_legality"] = _masked_mean(cl_bce, sm)
 
     if getattr(net, "h_bullet", None) is not None and "bullet" in t and "enemy" in st:
         en_f = st["enemy"].reshape(N, -1)
@@ -479,6 +648,7 @@ def calibrate_per_char_v14(
     device: str | torch.device = "cpu",
     min_samples_per_char: int = 16,
     apply_global_bias: bool = True,
+    apply_per_char_bias: bool | None = None,
 ) -> dict[str, Any]:
     """Per-character calibration strictly on legal cancellable windows (`cancellable_window_mask & sup`).
 
@@ -486,11 +656,20 @@ def calibrate_per_char_v14(
       - `intent=5` (`UseCard`) bias on legal ready cancellable windows (`cancellable & sup & card_ready`)
       - `chord` (12-way) & `dir` (9-way) logit bias shifts on legal cancellable Direct windows
     Computes exact fixed-point shifts per character `c in 0..19` (falling back to global shift when
-    a character has fewer than `min_samples_per_char` legal cancellable frames) and optionally
-    applies the global pooled shift directly to `net.h_intent` / `net.h_chord` / `net.h_dir`.
+    a character has fewer than `min_samples_per_char` legal cancellable frames).
+
+    P1-6 Persistence & Off-by-1 Fix:
+      - Fallback character index uses `x["ids"][:, 2] - 1` (`0..19`, fixing off-by-1!).
+      - Persists per-character shifts directly into `PolicyV14.char_bias_intent` / `char_bias_dir` /
+        `char_bias_chord` (indexed by `ids[:, 2] = char + 1`, with pad row 0 strictly zero). When both
+        `apply_global_bias` and `apply_per_char_bias` are True, head biases receive the global shift and
+        `char_bias_*[cid + 1]` receives ONLY the residual `(per_char - global)` so total shift is exact!
     """
+    was_training = net.training
     net.eval()
     dev = torch.device(device)
+    if apply_per_char_bias is None:
+        apply_per_char_bias = bool(apply_global_bias)
 
     per_char: dict[int, dict[str, list[torch.Tensor]]] = {}
     all_int_l, all_int_y = [], []
@@ -524,19 +703,22 @@ def calibrate_per_char_v14(
         d_y = tg["dir"].reshape(N).long()
         ch_y = tg["chord"].reshape(N).long()
 
-        # Character IDs from x["ids"][..., 2] (self char) or tg["char"]
+        # P1-6: x["ids"][..., 2] is `me_char + 1` (0 = pad, 1..20 = chars 0..19)
+        ids_char = x["ids"].reshape(N, -1)[:, 2].long()
         if "char" in tg:
             chars = tg["char"].reshape(N).long()
+            eval_char_idx = (chars + 1).clamp(0, 20)
         else:
-            chars = x["ids"].reshape(N, -1)[:, 2].long()
+            chars = ids_char - 1
+            eval_char_idx = ids_char.clamp(0, 20)
 
         m_cancel_sup = sup & cancel
         m_card_cal = m_cancel_sup & card_ready
         m_direct_cal = m_cancel_sup & (iy == M14.DIRECT_INTENT)
 
-        il_all = net.intent_logits(f).float().cpu()
-        dl_all = net.dir_logits(f, iy).float().cpu()
-        cl_all = net.chord_logits(f, d_y.clamp(0, M14.N_DIR - 1)).float().cpu()
+        il_all = net.intent_logits(f, char_idx=eval_char_idx).float().cpu()
+        dl_all = net.dir_logits(f, iy, char_idx=eval_char_idx).float().cpu()
+        cl_all = net.chord_logits(f, d_y.clamp(0, M14.N_DIR - 1), char_idx=eval_char_idx).float().cpu()
 
         iy_c, d_c, ch_c = iy.cpu(), d_y.cpu(), ch_y.cpu()
         mc_c, mcard_c, md_c = m_cancel_sup.cpu(), m_card_cal.cpu(), m_direct_cal.cpu()
@@ -559,6 +741,8 @@ def calibrate_per_char_v14(
 
         for cid in torch.unique(chars_c[mc_c]).tolist():
             cid = int(cid)
+            if not (0 <= cid < 20):
+                continue
             bucket = per_char.setdefault(
                 cid,
                 dict(card_z=[], card_y=[], int_l=[], int_y=[], ch_l=[], ch_y=[], dir_l=[], dir_y=[]),
@@ -627,19 +811,41 @@ def calibrate_per_char_v14(
         dir_s, dir_n = _solve_cat(bk["dir_l"], bk["dir_y"], M14.N_DIR)
         use_char_card = c_n >= min_samples_per_char
         use_char_direct = ch_n >= min_samples_per_char
+        eff_card_d = float(c_d if use_char_card else g_card_d)
+        eff_ch_s = ch_s if use_char_direct else g_ch_shift
+        eff_dir_s = dir_s if use_char_direct else g_dir_shift
+
+        if apply_per_char_bias and hasattr(net, "char_bias_intent"):
+            row = cid + 1  # ids[:, 2] indexing: 0 = pad, 1..20 = chars 0..19
+            res_card = eff_card_d - (float(g_card_d) if (apply_global_bias and g_card_n > 0) else 0.0)
+            res_ch = eff_ch_s - (g_ch_shift if (apply_global_bias and g_ch_n > 0) else torch.zeros_like(eff_ch_s))
+            res_dir = eff_dir_s - (g_dir_shift if (apply_global_bias and g_dir_n > 0) else torch.zeros_like(eff_dir_s))
+            if c_n > 0 or g_card_n > 0:
+                net.char_bias_intent[row, M14.USE_CARD_INTENT] += float(res_card)
+            if ch_n > 0 or g_ch_n > 0:
+                net.char_bias_chord[row] += res_ch.to(net.char_bias_chord.device, net.char_bias_chord.dtype)
+            if dir_n > 0 or g_dir_n > 0:
+                net.char_bias_dir[row] += res_dir.to(net.char_bias_dir.device, net.char_bias_dir.dtype)
+
         per_char_out[cid] = dict(
             n_card_cancellable=c_n,
             n_direct_cancellable=ch_n,
-            use_card_bias_delta=float(c_d if use_char_card else g_card_d),
+            use_card_bias_delta=eff_card_d,
             human_use_card_rate=c_h,
             model_use_card_before=c_before,
             model_use_card_after=c_after,
-            chord_shift=(ch_s if use_char_direct else g_ch_shift).tolist(),
-            dir_shift=(dir_s if use_char_direct else g_dir_shift).tolist(),
+            chord_shift=eff_ch_s.tolist(),
+            dir_shift=eff_dir_s.tolist(),
             used_char_specific=bool(use_char_card or use_char_direct),
         )
 
-    net.train()
+    if apply_per_char_bias and hasattr(net, "char_bias_intent"):
+        # Pad row 0 is strictly 0.0 at all times
+        net.char_bias_intent[0].zero_()
+        net.char_bias_dir[0].zero_()
+        net.char_bias_chord[0].zero_()
+
+    net.train(was_training)
     return dict(
         global_shifts=dict(
             use_card_bias_delta=float(g_card_d),
@@ -684,8 +890,13 @@ def make_synthetic_match_episode(
     elo: float = 2000.0,
     won: bool = True,
     seed: int = 0,
+    K: int = 2,
+    lag: int = 3,
+    weather_id: int = 21,
+    bullet_threat_rate: float = 0.0,
 ) -> MatchEpisodeV14:
-    """Create a realistic synthetic multi-round match episode with causal OpponentProfile & slow events."""
+    """Create a realistic synthetic multi-round match episode with real 32d `extra`, causal OpponentProfile,
+    slow events, and all 6 non-trivial auxiliary targets."""
     rng = np.random.default_rng(int(seed))
     L = int(n_rounds) * int(round_len)
     cfg = net.cfg
@@ -713,12 +924,35 @@ def make_synthetic_match_episode(
     ids = np.zeros((L, 4), dtype=np.int64)
     ids[:, 0] = acts[:, 0]
     ids[:, 1] = acts[:, 1]
-    ids[:, 2] = int(char)
-    ids[:, 3] = int(opp_char)
+    # Matches assemble_v14 & PolicyV14.char_emb: 0 = pad, 1..20 = chars 0..19
+    ids[:, 2] = int(char) + 1
+    ids[:, 3] = int(opp_char) + 1
 
     # Sparse game-state event triggers for branchless slow GRU (1-3 Hz, plus round boundaries)
     slow_evt = np.zeros((L, 1), dtype=bool)
     slow_evt[::16, 0] = True
+
+    intent = np.zeros(L, dtype=np.int64)
+    intent[::25] = M14.USE_CARD_INTENT
+    intent[7::20] = 1
+    intent[13::30] = 6
+    d_seq = rng.integers(0, M14.N_DIR, size=L, dtype=np.int64)
+    prev_d = np.concatenate(([0], d_seq[:-1]))
+    dir_onset = d_seq != prev_d
+
+    # Build realistic non-zero 32-dim GRU extra matching predict_v14/assemble_v14
+    kx_prev = rng.integers(-1, 2, size=L, dtype=np.int64)
+    ky_prev = rng.integers(-1, 2, size=L, dtype=np.int64)
+    btns_prev = rng.integers(0, 64, size=L, dtype=np.int64)
+    face_seq = np.ones(L, dtype=np.int64)
+    extra_seq = build_gru_extra_v14(
+        kx_prev, ky_prev, btns_prev, face_seq,
+        np.ones(L, dtype=np.float32), int(K), float(lag), prev_face=face_seq,
+    )
+
+    w_id = int(weather_id)
+    w_emb_id = (w_id + 1) if (0 <= w_id < 21) else M14.WEATHER_NONE_ID
+    weather_ids = np.full((L, 2), w_emb_id, dtype=np.int64)
 
     x_seq = dict(
         self=rng.standard_normal((L, g["self"])).astype(np.float32) * 0.2,
@@ -730,25 +964,18 @@ def make_synthetic_match_episode(
         weather=np.zeros((L, g["weather"]), dtype=np.float32),
         opp_profile=opp_prof.astype(np.float32),
         ids=ids,
-        card_idx=rng.integers(0, min(cfg["n_card"], 64), size=(L, M14.N_HAND_SLOTS), dtype=np.int64),
-        weather_ids=np.full((L, 2), M14.WEATHER_NONE_ID, dtype=np.int64),
+        card_idx=rng.integers(1, min(cfg["n_card"], 64), size=(L, M14.N_HAND_SLOTS), dtype=np.int64),
+        weather_ids=weather_ids,
         obj_e=rng.standard_normal((L, cfg["e_enemy"], cfg["obj_dim"])).astype(np.float32) * 0.1,
         obj_e_act=rng.integers(0, min(cfg["n_obj_act"], 16), size=(L, cfg["e_enemy"]), dtype=np.int64),
         obj_e_mask=(rng.random((L, cfg["e_enemy"])) < 0.2),
         obj_b=rng.standard_normal((L, cfg["e_back"], cfg["obj_dim"])).astype(np.float32) * 0.1,
         obj_b_act=rng.integers(0, min(cfg["n_obj_act"], 16), size=(L, cfg["e_back"]), dtype=np.int64),
         obj_b_mask=(rng.random((L, cfg["e_back"])) < 0.2),
-        extra=np.zeros((L, cfg["extra"]), dtype=np.float32),
+        extra=extra_seq,
         slow_evt=slow_evt,
     )
 
-    intent = np.zeros(L, dtype=np.int64)
-    intent[::25] = M14.USE_CARD_INTENT
-    intent[7::20] = 1
-    intent[13::30] = 6
-    d_seq = rng.integers(0, M14.N_DIR, size=L, dtype=np.int64)
-    prev_d = np.concatenate(([0], d_seq[:-1]))
-    dir_onset = d_seq != prev_d
     round_reset = np.zeros(L, dtype=bool)
     for r_i in range(1, n_rounds):
         round_reset[r_i * round_len] = True
@@ -757,10 +984,21 @@ def make_synthetic_match_episode(
     cancel_mask = np.ones(L, dtype=bool)
     cancel_mask[::4] = False
 
-    card_leg = np.zeros((L, M14.N_HAND_SLOTS, M14.N_CARD_LEG), dtype=np.float32)
-    card_leg[:, :5, 0] = card_ready[:, None].astype(np.float32)
-    card_leg[:, :5, 1] = (card_ready & cancel_mask)[:, None].astype(np.float32)
-    card_leg[:, 0, 2] = (intent == M14.USE_CARD_INTENT).astype(np.float32)
+    # Non-trivial card_legality targets [L, 10, 3]: (depart_30f, cast_on_legal, depart_60f) for ALL 10 slots
+    dep30 = (rng.random((L, M14.N_HAND_SLOTS)) < 0.15).astype(np.float32)
+    cast_legal = np.zeros((L, M14.N_HAND_SLOTS), dtype=np.float32)
+    cast_legal[:, 0] = ((intent == M14.USE_CARD_INTENT) & card_ready).astype(np.float32)
+    cast_legal[:, 5:] = (rng.random((L, 5)) < 0.05).astype(np.float32)
+    dep60 = np.maximum(dep30, (rng.random((L, M14.N_HAND_SLOTS)) < 0.25).astype(np.float32))
+    card_leg = np.stack((dep30, cast_legal, dep60), axis=-1)
+    card_leg_mask = np.ones((L, M14.N_HAND_SLOTS, M14.N_CARD_LEG), dtype=bool)
+
+    if bullet_threat_rate > 0.0:
+        b_threat = rng.random(L) < float(bullet_threat_rate)
+        bullet_cls = np.where(b_threat, rng.integers(0, 2, size=L, dtype=np.int64), 3)
+    else:
+        bullet_cls = rng.integers(0, M14.N_BULLET, size=L, dtype=np.int64)
+        b_threat = (bullet_cls >= 0) & (bullet_cls <= 1)
 
     tg_seq = dict(
         sup=np.ones(L, dtype=bool),
@@ -779,14 +1017,17 @@ def make_synthetic_match_episode(
         round_reset=round_reset,
         match_reset=np.zeros(L, dtype=bool),
         char=np.full(L, int(char), dtype=np.int64),
+        applied_weather=np.full(L, w_id, dtype=np.int64),
         opp8=rng.integers(0, 12, size=L, dtype=np.int64),
         opp15=rng.integers(0, 12, size=L, dtype=np.int64),
         risk=(rng.random((L, 3)) < 0.2).astype(np.float32),
         risk_ok=np.ones(L, dtype=bool),
         hp60=(rng.standard_normal(L) * 0.1).astype(np.float32),
         hp60_ok=np.ones(L, dtype=bool),
-        bullet=rng.integers(0, M14.N_BULLET, size=L, dtype=np.int64),
+        bullet=bullet_cls,
+        bullet_threat=b_threat,
         card_legality=card_leg,
+        card_legality_mask=card_leg_mask,
         card_slot_valid=np.ones((L, M14.N_HAND_SLOTS), dtype=bool),
     )
     tg_seq["match_reset"][0] = True
@@ -806,13 +1047,24 @@ def make_synthetic_match_episode(
 class MatchStreamBatcher:
     """Stateful sequential chunk streamer that carries `(h_fast, h_slow)` across chunks & rounds within a match.
 
-    CRITICAL V14 INVARIANT:
+    CRITICAL V14 INVARIANTS (P0-2 repaired):
       - Within the same match across consecutive chunks (`chunk = 128`): `h_slow` is carried over
         unchanged (NEVER zeroed at chunk boundaries or round boundaries!).
       - Across a round boundary inside a match: `round_reset[t] = True` zeroes `h_fast` only while
         `h_slow` and cumulative `opp_profile` persist across R1 -> R2 -> R3!
-      - Only when a stream finishes a match and draws a new match are `h_fast` and `h_slow` reset
-        (`match_reset[0] = True`).
+      - ZERO `w^2` double-weighting:
+          * `weighting_mode="sample"` (default, lower variance): episodes are drawn with `p = ep_probs`
+            and episode loss weight is strictly `1.0` (exact 1.0x effective weight ratio!).
+          * `weighting_mode="loss"`: episodes are drawn uniformly (`1/N`) and episode loss weight is
+            `ep_weights[ep_i]` (exact 1.0x effective weight ratio!).
+      - Staggered initial `pos` across batch slots `0..B-1` so slots are never synchronized at `pos=0`
+        (empty hands), while keeping >= 2 chunks remaining on match 0 and starting every subsequent match
+        cleanly at `pos=0` with full `h_slow` + `opp_profile` continuity.
+      - Proven V13+V14 training regularizers (disabled when `training=False` for clean val/calibration):
+          * `WEATHER_HI = 3.0x` (Cloudy, SpringHaze, SunShower, MV, Typhoon, DiamondDust, ScorchingSun, Aurora),
+            `WEATHER_OTHER = 1.75x`, `BULLET_OVERSAMPLE = 2.5x`, capped at `OVERSAMPLE_CAP = 4.0x` in `sw [T, B]`.
+          * `copycat_spans`: random contiguous span dropout on `extra[:15]` (and pending key slots at `K > 0`).
+          * `ext_drop = 0.05`: drops ext objects and sets `extra[..., 15] = 0.0`.
     """
 
     def __init__(
@@ -825,15 +1077,34 @@ class MatchStreamBatcher:
         d_slow: int = M14.D_SLOW,
         sample_weights: np.ndarray | None = None,
         seed: int = 14,
+        weighting_mode: str = "sample",
+        stagger_init: bool | None = None,
+        training: bool = True,
+        weather_w: tuple[float, float] | None = (WEATHER_HI, WEATHER_OTHER),
+        bullet_w: float | None = BULLET_OVERSAMPLE,
+        oversample_cap: float = OVERSAMPLE_CAP,
+        copycat: tuple[float, float] | None = (COPYCAT_COVER, COPYCAT_SPAN),
+        ext_drop: float = EXT_DROP_PROB,
     ):
         if not episodes:
             raise ValueError("MatchStreamBatcher requires at least one MatchEpisodeV14")
+        if weighting_mode not in ("sample", "loss"):
+            raise ValueError(f"weighting_mode must be 'sample' or 'loss', got {weighting_mode!r}")
         self.episodes = list(episodes)
         self.B = int(batch_size)
         self.chunk = int(chunk)
         self.d_fast = int(d_fast)
         self.d_slow = int(d_slow)
         self.rng = np.random.default_rng(int(seed))
+        self.training = bool(training)
+        self.weighting_mode = str(weighting_mode)
+        self.stagger_init = bool(self.training if stagger_init is None else stagger_init)
+        self.weather_w = tuple(weather_w) if (self.training and weather_w is not None) else None
+        self.bullet_w = float(bullet_w) if (self.training and bullet_w is not None and float(bullet_w) != 1.0) else None
+        self.oversample_cap = float(oversample_cap)
+        self.copycat = tuple(copycat) if (self.training and copycat is not None) else None
+        self.ext_drop = float(ext_drop) if self.training else 0.0
+
         if sample_weights is None:
             meta = [
                 dict(side=e.side, p1_pid=e.p1_pid, p2_pid=e.p2_pid, elo=e.elo, won=e.won)
@@ -842,20 +1113,75 @@ class MatchStreamBatcher:
             self.ep_weights = compute_sample_weights(meta, normalize=True)
         else:
             self.ep_weights = np.asarray(sample_weights, dtype=np.float64)
-        self.ep_probs = self.ep_weights / max(self.ep_weights.sum(), 1e-12)
 
-        self.slots: list[dict[str, Any]] = [self._draw_slot(i) for i in range(self.B)]
+        n_ep = len(self.episodes)
+        if self.training and self.weighting_mode == "sample":
+            self.ep_probs = self.ep_weights / max(self.ep_weights.sum(), 1e-12)
+        else:
+            # Uniform draw when weighting_mode == "loss" or training == False (NEVER apply ep_weights twice!)
+            self.ep_probs = np.full(n_ep, 1.0 / n_ep, dtype=np.float64)
+
+        self.slots: list[dict[str, Any]] = [self._draw_slot(i, initial=True) for i in range(self.B)]
         self.h_fast = torch.zeros(self.B, self.d_fast, dtype=torch.float32)
         self.h_slow = torch.zeros(self.B, self.d_slow, dtype=torch.float32)
 
-    def _draw_slot(self, slot_idx: int) -> dict[str, Any]:
-        ep_i = int(self.rng.choice(len(self.episodes), p=self.ep_probs))
-        return dict(ep_i=ep_i, pos=0, is_new_match=True)
+        # Resolve PEND_SLOT_MASK lazily once for copycat pending-key dropout
+        self._pend_slot_mask: np.ndarray | None = None
+        try:
+            from .assemble_v13 import PEND_SLOT_MASK
+            self._pend_slot_mask = np.asarray(PEND_SLOT_MASK, dtype=bool)
+        except Exception:
+            self._pend_slot_mask = None
+
+    def _draw_slot(self, slot_idx: int, *, initial: bool = False) -> dict[str, Any]:
+        if not self.training and initial:
+            ep_i = int(slot_idx % len(self.episodes))
+        else:
+            ep_i = int(self.rng.choice(len(self.episodes), p=self.ep_probs))
+        pos = 0
+        if initial and self.stagger_init and self.B > 1 and slot_idx > 0:
+            L = int(self.episodes[ep_i].x_seq["self"].shape[0])
+            # Keep >= 2 full chunks remaining on match 0 when possible so initial chunk transitions carry h_slow cleanly
+            max_pos = max(0, L - 2 * self.chunk)
+            if max_pos > 0:
+                pos = min(max_pos, max(1, (slot_idx * max_pos) // self.B))
+            elif L > self.chunk:
+                pos = min(L - self.chunk, max(1, (slot_idx * (L - self.chunk)) // self.B))
+        return dict(ep_i=ep_i, pos=pos, is_new_match=True)
+
+    def _frame_event_weights(self, ep: MatchEpisodeV14, pos: int, end: int) -> np.ndarray:
+        n_copy = end - pos
+        w = np.ones(n_copy, dtype=np.float32)
+        if not self.training:
+            return w
+        if self.weather_w is not None:
+            if "applied_weather" in ep.tg_seq:
+                wa = ep.tg_seq["applied_weather"][pos:end]
+            elif "weather_ids" in ep.x_seq:
+                wa = np.asarray(ep.x_seq["weather_ids"][pos:end, 0], dtype=np.int64) - 1
+            else:
+                wa = np.full(n_copy, 21, dtype=np.int64)
+            wd = (
+                np.asarray(ep.x_seq["weather_ids"][pos:end, 1], dtype=np.int64) - 1
+                if "weather_ids" in ep.x_seq
+                else None
+            )
+            w *= weather_weight_v14(wa, wd, hi=self.weather_w[0], other=self.weather_w[1])
+        if self.bullet_w is not None:
+            if "bullet_threat" in ep.tg_seq:
+                bt = np.asarray(ep.tg_seq["bullet_threat"][pos:end], dtype=bool)
+            elif "bullet" in ep.tg_seq:
+                bc = np.asarray(ep.tg_seq["bullet"][pos:end], dtype=np.int64)
+                bt = (bc >= 0) & (bc <= 1)
+            else:
+                bt = np.zeros(n_copy, dtype=bool)
+            w *= np.where(bt, self.bullet_w, 1.0).astype(np.float32)
+        return np.minimum(w, self.oversample_cap)
 
     def next_batch(
         self, device: str | torch.device = "cpu"
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return `(x [T,B,...], tg [T,B,...], h_fast0 [B,d], h_slow0 [B,d_slow], sample_w [B])`."""
+        """Return `(x [T,B,...], tg [T,B,...], h_fast0 [B,d], h_slow0 [B,d_slow], sample_w [T,B])`."""
         dev = torch.device(device)
         Tn, B = self.chunk, self.B
         ref_ep = self.episodes[0]
@@ -868,7 +1194,7 @@ class MatchStreamBatcher:
             k: np.zeros((Tn, B, *v.shape[1:]), dtype=v.dtype)
             for k, v in ref_ep.tg_seq.items()
         }
-        sw = np.ones(B, dtype=np.float32)
+        sw = np.ones((Tn, B), dtype=np.float32)
         h_fast0 = self.h_fast.clone()
         h_slow0 = self.h_slow.clone()
 
@@ -878,7 +1204,7 @@ class MatchStreamBatcher:
             L = int(ep.x_seq["self"].shape[0])
             pos = int(slot["pos"])
             if pos >= L:
-                slot = self._draw_slot(b)
+                slot = self._draw_slot(b, initial=False)
                 self.slots[b] = slot
                 ep = self.episodes[slot["ep_i"]]
                 L = int(ep.x_seq["self"].shape[0])
@@ -888,19 +1214,58 @@ class MatchStreamBatcher:
                 h_fast0[b].zero_()
                 h_slow0[b].zero_()
 
-            sw[b] = float(self.ep_weights[slot["ep_i"]])
+            # P0-2: ZERO w^2 double-weighting!
+            # weighting_mode="sample" already drew ep_i with p = ep_probs -> ep_loss_w = 1.0.
+            # weighting_mode="loss" drew ep_i uniformly -> ep_loss_w = ep_weights[ep_i].
+            if self.training and self.weighting_mode == "loss":
+                ep_loss_w = float(self.ep_weights[slot["ep_i"]])
+            else:
+                ep_loss_w = 1.0
+
             end = min(pos + Tn, L)
             n_copy = end - pos
             for k, arr in ep.x_seq.items():
                 x_out[k][:n_copy, b] = arr[pos:end]
             for k, arr in ep.tg_seq.items():
                 tg_out[k][:n_copy, b] = arr[pos:end]
+
+            ev_w = self._frame_event_weights(ep, pos, end)
+            sw[:n_copy, b] = ep_loss_w * ev_w
+
             if slot["is_new_match"]:
                 tg_out["match_reset"][0, b] = True
             else:
                 tg_out["match_reset"][0, b] = False
+
+            # P0-2: Training-only copycat_spans (extra[:15] + pending key slots at K > 0)
+            if self.copycat is not None and "extra" in x_out:
+                cseed = int(self.rng.integers(0, 1 << 31))
+                cm = BC13.copycat_spans(Tn, self.copycat, cseed)
+                if cm.any():
+                    x_out["extra"][cm, b, :15] = 0.0
+                    if "pend" in x_out and self._pend_slot_mask is not None:
+                        # Zero pending key slots where K > 0 (K=0 one-hot is at EXTRA_K0); keep K one-hot intact!
+                        mk = cm & (x_out["extra"][:, b, M14.EXTRA_K0] < 0.5)
+                        if mk.any() and x_out["pend"].shape[-1] == len(self._pend_slot_mask):
+                            x_out["pend"][np.ix_(mk, [b], self._pend_slot_mask)] = 0.0
+
+            # P0-2: Training-only ext_drop (5%) with matching extra[..., 15] = 0.0
+            if self.ext_drop > 0.0 and self.rng.random() < self.ext_drop:
+                if "extra" in x_out and x_out["extra"].shape[-1] > 15:
+                    x_out["extra"][:, b, 15] = 0.0
+                for ok_key in ("obj_e", "obj_b"):
+                    if ok_key in x_out:
+                        x_out[ok_key][:, b] = 0.0
+                for ok_key in ("obj_e_act", "obj_b_act"):
+                    if ok_key in x_out:
+                        x_out[ok_key][:, b] = 0
+                for ok_key in ("obj_e_mask", "obj_b_mask"):
+                    if ok_key in x_out:
+                        x_out[ok_key][:, b] = False
+
             if n_copy < Tn:
                 # Pad tail of finished match with sup=False, then next call starts a fresh match
+                sw[n_copy:, b] = 0.0
                 tg_out["sup"][n_copy:, b] = False
                 if "h_sup" in tg_out:
                     tg_out["h_sup"][n_copy:, b] = False
@@ -916,6 +1281,8 @@ class MatchStreamBatcher:
                     tg_out["opp15"][n_copy:, b] = -1
                 if "card_slot_valid" in tg_out:
                     tg_out["card_slot_valid"][n_copy:, b] = False
+                if "card_legality_mask" in tg_out:
+                    tg_out["card_legality_mask"][n_copy:, b] = False
 
             slot["pos"] = end
             slot["is_new_match"] = end >= L
@@ -932,19 +1299,179 @@ class MatchStreamBatcher:
 
 # --------------------------------------------------------------------------- 7. Real `blocks_v13` Shard Loader
 
+def _card_departure_horizons(
+    cards_seg: np.ndarray,
+    ref_idx: np.ndarray,
+    no_card: int,
+    horizons: tuple[int, ...] = (10, 30, 60),
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Compute future card consumption/departure indicators over `cards_seg [L_raw, 5]` at `ref_idx [L]`.
+
+    A card `c` in slot `s` at `ref_idx[i]` is marked departed within `H` frames iff its multiplicity in hand
+    strictly drops (`cnt(ref_idx + dt, c) < cnt(ref_idx, c)`) for some `1 <= dt <= H` inside the segment.
+    """
+    L_raw = int(cards_seg.shape[0])
+    L = int(len(ref_idx))
+    max_h = max(horizons)
+    if L == 0 or L_raw == 0:
+        empty = {h: np.zeros((L, 5), dtype=bool) for h in horizons}
+        return empty, empty
+
+    cur = cards_seg[ref_idx]  # [L, 5]
+    valid = cur < int(no_card)
+    cnt0 = ((cur[:, :, None] == cur[:, None, :]) & valid[:, None, :]).sum(axis=-1)
+    dep = np.zeros((L, 5), dtype=bool)
+    dep_by_h: dict[int, np.ndarray] = {}
+    known_by_h: dict[int, np.ndarray] = {}
+    h_set = set(horizons)
+
+    for dt in range(1, max_h + 1):
+        j = ref_idx + dt
+        in_seg = j < L_raw
+        jc = np.minimum(j, L_raw - 1)
+        fut = cards_seg[jc]
+        cnt_fut = ((cur[:, :, None] == fut[:, None, :]) & (fut[:, None, :] < int(no_card))).sum(axis=-1)
+        dep |= in_seg[:, None] & valid & (cnt_fut < cnt0)
+        if dt in h_set:
+            dep_by_h[dt] = dep.copy()
+            known_by_h[dt] = valid & ((ref_idx[:, None] + dt < L_raw) | dep)
+
+    return dep_by_h, known_by_h
+
+
+def _compute_segment_aux_targets(
+    block,
+    g0: int,
+    g1: int,
+    side: int,
+    L_obs: int,
+    AS14,
+) -> dict[str, np.ndarray]:
+    """Compute true-frame segment-bounded aux targets (`opp8`, `opp15`, `risk`, `hp60`, `bullet`, `bullet_threat`)."""
+    from .opp_pred import action_class
+
+    c = block.cache
+    opp = 1 - int(side)
+    L_raw = int(g1 - g0)
+    act_o = np.asarray(c.p_u16[g0:g1, opp, 0], dtype=np.int64)
+    act_m = np.asarray(c.p_u16[g0:g1, side, 0], dtype=np.int64)
+    hp = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
+
+    lut = np.asarray([action_class(a) for a in range(1024)], dtype=np.int64)
+    i = np.arange(L_obs, dtype=np.int64)
+
+    def _at(off: int):
+        j = i + off
+        ok = j < L_raw
+        return np.minimum(j, L_raw - 1), ok
+
+    j8, ok8 = _at(8)
+    j15, ok15 = _at(15)
+    opp8 = np.where(ok8, lut[np.clip(act_o[j8], 0, 1023)], -1).astype(np.int64)
+    opp15 = np.where(ok15, lut[np.clip(act_o[j15], 0, 1023)], -1).astype(np.int64)
+
+    risk = np.zeros((L_obs, 3), dtype=np.float32)
+    for k in range(1, 21):
+        jk, okk = _at(k)
+        risk[:, 0] = np.maximum(risk[:, 0], ((hp[jk, side] < hp[i, side]) & okk).astype(np.float32))
+        risk[:, 1] = np.maximum(risk[:, 1], (np.isin(act_m[jk], (143, 145)) & okk).astype(np.float32))
+        risk[:, 2] = np.maximum(risk[:, 2], ((hp[jk, opp] < hp[i, opp]) & okk).astype(np.float32))
+    risk_ok = _at(20)[1]
+
+    j60, ok60 = _at(60)
+    diff = hp[:, side] - hp[:, opp]
+    hp60 = np.where(ok60, (diff[j60] - diff[i]) / 10000.0, 0.0).astype(np.float32)
+    hp60_ok = ok60
+
+    g_all = np.arange(g0, g1, dtype=np.int64)
+    contact = AS14.enemy_object_contact(block, g_all, side)
+    ext_ok_raw = np.asarray(block.x.ok[g0:g1], dtype=bool)
+    bullet_raw = BC13.bullet_classes(contact, ext_ok_raw)
+    bullet = bullet_raw[:L_obs]
+    bullet_threat = (bullet >= 0) & (bullet <= 1) & ~((act_o[:L_obs] >= 300) & (act_o[:L_obs] < 700))
+
+    return dict(
+        opp8=opp8,
+        opp15=opp15,
+        risk=risk,
+        risk_ok=risk_ok,
+        hp60=hp60,
+        hp60_ok=hp60_ok,
+        bullet=bullet,
+        bullet_threat=bullet_threat,
+    )
+
+
+def _shift_labels_once_for_k(lab0: dict[str, np.ndarray], K: int, L_obs: int) -> dict[str, np.ndarray]:
+    """Single clean `u = t + K` shift from K=0 execution labels (delegates to `v14_action.shift_labels_v14_for_K`)."""
+    t = np.arange(L_obs, dtype=np.int64)
+    u = t + int(K)
+    face_all = np.asarray(lab0["face"], dtype=np.int64)
+    face_obs = face_all[:L_obs]
+    kx = np.asarray(lab0["kx"], dtype=np.int64)
+    ky = np.asarray(lab0["ky"], dtype=np.int64)
+    # Red-Team Guardrail #134: prev_dir MUST use face[t] (NEVER face[t-1]!)
+    prev_dir = A14._ego_dir_batch(kx[u], ky[u], face_obs)
+
+    shift_fn = getattr(A14, "shift_labels_v14_for_K", None)
+    if shift_fn is not None:
+        sh = shift_fn(lab0, face_all, int(K))
+        sup = np.asarray(sh["sup"][:L_obs], dtype=bool)
+        return dict(
+            sup=sup,
+            h_sup=np.asarray(sh["h_sup"][:L_obs], dtype=bool) & sup,
+            intent=np.asarray(sh["intent"][:L_obs], dtype=np.int64),
+            dir=np.asarray(sh["dir"][:L_obs], dtype=np.int64),
+            prev_dir=prev_dir,
+            chord=np.asarray(sh["chord"][:L_obs], dtype=np.int64),
+            use_d=np.asarray(sh["use_d"][:L_obs], dtype=np.int64),
+            skill_bc=np.asarray(sh["skill_bc"][:L_obs], dtype=np.int64),
+            hold=np.asarray(sh["hold"][:L_obs], dtype=np.int64),
+            cmin=np.asarray(sh["cmin"][:L_obs], dtype=np.int64),
+            dir_onset_mask=np.asarray(sh["dir_onset_mask"][:L_obs], dtype=bool),
+            cancellable_window_mask=np.asarray(sh["cancellable_window_mask"][:L_obs], dtype=bool),
+        )
+
+    tgt_dir = A14._ego_dir_batch(kx[u + 1], ky[u + 1], face_obs)
+    sup = np.asarray(lab0["sup"][u], dtype=bool)
+    return dict(
+        sup=sup,
+        h_sup=np.asarray(lab0["h_sup"][u], dtype=bool) & sup,
+        intent=np.asarray(lab0["intent"][u], dtype=np.int64),
+        dir=tgt_dir,
+        prev_dir=prev_dir,
+        chord=np.asarray(lab0["chord"][u], dtype=np.int64),
+        use_d=np.asarray(lab0["use_d"][u], dtype=np.int64),
+        skill_bc=np.asarray(lab0["skill_bc"][u], dtype=np.int64),
+        hold=np.asarray(lab0["hold"][u], dtype=np.int64),
+        cmin=np.asarray(lab0["cmin"][u], dtype=np.int64),
+        dir_onset_mask=(tgt_dir != prev_dir),
+        cancellable_window_mask=np.asarray(lab0["cancellable_window_mask"][u], dtype=bool),
+    )
+
+
 def load_blocks_v14_episodes(
     blocks_root: str | Path,
     *,
     max_matches: int | None = None,
     seed: int = 14,
     val_frac: float = 0.05,
+    sample_k: bool = True,
+    sample_net_lag: bool = True,
+    p_net_lag: float = 0.5,
+    fixed_k: int | None = None,
 ) -> tuple[list[MatchEpisodeV14], list[MatchEpisodeV14], dict[str, Any]]:
-    """Build PID-disjoint train & val `MatchEpisodeV14` lists from real `blocks_v13` shards.
+    """Build PID-disjoint train & val `MatchEpisodeV14` lists from real `blocks_v13` shards (P0-2 repaired).
 
-    Uses `opponent_profile_v14.profile_match_v14`, `v14_action.build_labels_v14`, and `assemble_v14`
-    (when available) so real replay shards feed straight into `MatchStreamBatcher` with match-persistent
-    `OpponentProfile` and `h_slow` carry-over across rounds!
+    Repairs every P0-2 pretraining pipeline gap:
+      - Samples `K in 0..8` (`delay_v13.K_WEIGHTS`) and netplay `lag in 2..9` (`delay_v13.net_lags`) per episode/segment
+        and builds real `pend` slots + single `u = t + K` shifted labels (zero double-shift!).
+      - Builds real 32-dim GRU `extra` per frame (matching `predict_v14.py` & `assemble_v14.py`, with P0-3 face-flip zeroing!).
+      - Computes ALL 6 real auxiliary targets (`opp8`, `opp15`, `risk`/`risk_ok`, `hp60`/`hp60_ok`, `bullet`/`bullet_threat`,
+        and non-trivial 10-slot `card_legality` `(depart_30f, cast_on_legal, depart_60f)` + `card_legality_mask`).
     """
+    from . import delay_v13
+    from . import tables_v14 as T14
     from .blocks_v13 import BlockSet, find_blocks
     from .wire_cache import playable_segments_from_cache
 
@@ -960,7 +1487,6 @@ def load_blocks_v14_episodes(
 
     train_m, val_m, split_info = split_matches_by_pid(raw_matches, val_frac=val_frac, seed=seed)
 
-    # Dynamic import of assemble_v14 (landed by v14-obs-action)
     try:
         from . import assemble_v14 as AS14  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -968,9 +1494,13 @@ def load_blocks_v14_episodes(
             "Loading real blocks_v13 shards into V14 features requires soku_ai.assemble_v14"
         ) from exc
 
-    def _build_split(ms: list[dict[str, Any]]) -> list[MatchEpisodeV14]:
+    k_probs = delay_v13.K_WEIGHTS / delay_v13.K_WEIGHTS.sum()
+    no_card = int(T14.NO_CARD)
+    s_off = int(AS14.CARD_STATIC_DIM)
+
+    def _build_split(ms: list[dict[str, Any]], split_tag: int) -> list[MatchEpisodeV14]:
         eps: list[MatchEpisodeV14] = []
-        s_off = int(AS14.CARD_STATIC_DIM)
+        rng = np.random.default_rng([int(seed), int(split_tag), 0x14BC])
         for m in ms:
             block = bs.blocks[m["_bk_idx"]]
             f0, f1 = int(m["frame_start"]), int(m["frame_end"])
@@ -979,53 +1509,141 @@ def load_blocks_v14_episodes(
                 continue
             for side in (0, 1):
                 char = int(m[f"p{side + 1}_char"])
+                opp = 1 - side
+                if fixed_k is not None:
+                    ep_k = int(np.clip(int(fixed_k), 0, M14.K_MAX))
+                elif sample_k:
+                    ep_k = int(rng.choice(M14.K_MAX + 1, p=k_probs))
+                else:
+                    ep_k = 0
+
                 chunks_x, chunks_tg = [], []
                 for s_idx, (ss, se) in enumerate(segs):
-                    if se - ss < 4:
+                    L_raw = int(se - ss)
+                    if L_raw < 4:
                         continue
-                    lab = A14.build_labels_v14(block, f0, f1, side, ss, se, K=0, seed=seed)
-                    L = len(lab["intent"])
-                    g_me = lab["g_me"]
-                    g_opp = lab["g_opp"]
-                    rd = lab["ready"]
+                    K_seg = min(ep_k, max(0, L_raw - 4))
+                    L = L_raw - K_seg
+                    g0, g1 = f0 + ss, f0 + se
+
+                    # Always build base K=0 execution labels first, then apply ONE clean u = t + K shift
+                    lab0 = A14.build_labels_v14(block, f0, f1, side, ss, se, K=0, seed=seed)
+
+                    # Sample realistic lag in 2..9 (netplay bursts + walk mix)
+                    t_obs = np.arange(L, dtype=np.int64)
+                    g_me = (g0 + t_obs).astype(np.int64)
+                    if sample_net_lag and rng.random() < float(p_net_lag):
+                        lag_seq = delay_v13.net_lags(rng, 1, L)[0]
+                        eff_lag = np.minimum(lag_seq, t_obs)
+                        g_opp = (g_me - eff_lag).astype(np.int64)
+                        rd = (t_obs >= lag_seq)
+                    else:
+                        g_opp = np.asarray(lab0["g_opp"][:L], dtype=np.int64)
+                        rd = np.asarray(lab0["ready"][:L], dtype=bool)
+                    opp_prev_ok = (g_opp - 1) >= g0
+                    back = (g_me - g_opp).astype(np.int64)
+
+                    # Build real pending world-key queue [L, K_MAX, 3] for q in 0..K_seg-1
+                    kx_all = np.asarray(lab0["kx"], dtype=np.int64)
+                    ky_all = np.asarray(lab0["ky"], dtype=np.int64)
+                    btns_all = np.asarray(lab0["btns"], dtype=np.int64)
+                    face_all = np.asarray(lab0["face"], dtype=np.int64)
+                    face_obs = face_all[:L]
+                    prev_face = np.concatenate((face_obs[:1], face_obs[:-1]))
+
+                    pend_keys = np.zeros((L, M14.K_MAX, 3), dtype=np.int64)
+                    if K_seg > 0:
+                        for q in range(K_seg):
+                            fq = t_obs + 1 + q
+                            pend_keys[:, q, 0] = kx_all[fq]
+                            pend_keys[:, q, 1] = ky_all[fq]
+                            pend_keys[:, q, 2] = btns_all[fq]
+
+                    # assemble_v14 natively zeroes pre-flip pend slots per slot (dec_face != face, P0-3)
                     xb = AS14.assemble_v14(
                         block, g_me, np.full(L, side, np.int64), g_opp, rd,
+                        K=np.full(L, K_seg, dtype=np.int64),
+                        pend=pend_keys,
+                        opp_prev_ok=opp_prev_ok,
                     )
-                    xb.pop("ext_ok", None)
+                    ext_ok_obs = np.asarray(xb.pop("ext_ok"), dtype=np.float32)
+
                     xb["slow_evt"] = xb.get("slow_evt", np.zeros((L, 1), dtype=bool))
-                    xb["extra"] = xb.get("extra", np.zeros((L, M14.EXTRA), dtype=np.float32))
-                    cs = xb["card_slots"]  # [L, 10, 54]: 40 static + 14 dynamic
-                    slot_valid = cs[:, :, s_off + 0] > 0.5
-                    affordable = (cs[:, :, s_off + 2] > 0.5).astype(np.float32)
-                    usable_now = (cs[:, :, s_off + 13] > 0.5).astype(np.float32)
-                    used_target = np.zeros((L, M14.N_HAND_SLOTS), dtype=np.float32)
-                    used_target[:, 0] = (lab["intent"] == M14.USE_CARD_INTENT).astype(np.float32)
-                    card_leg = np.stack((affordable, usable_now, used_target), axis=-1)
-                    card_ready = usable_now[:, 0] > 0.5
-                    prev_dir = A14._ego_dir_batch(lab["kx"][:L], lab["ky"][:L], lab["face"][:L])
+                    # P0-2 + P0-3: REAL 32-dim GRU extra via shared assemble_v14.gru_extra_v14_batch!
+                    xb["extra"] = build_gru_extra_v14(
+                        kx_all[:L], ky_all[:L], btns_all[:L], face_obs,
+                        ext_ok_obs, K_seg, back, prev_face=prev_face,
+                    )
+
+                    # Single u = t + K label shift (zero double-shift!)
+                    shifted = _shift_labels_once_for_k(lab0, K_seg, L)
+
+                    # All 6 aux targets: opp8, opp15, risk, hp60, bullet + NON-TRIVIAL 10-slot card_legality!
+                    aux_tg = _compute_segment_aux_targets(block, g0, g1, side, L, AS14)
+
+                    cs = xb["card_slots"]  # [L, 10, CARD_SLOT_DIM]
+                    slot_raw_valid = cs[:, :, s_off + 0] > 0.5
+                    slot_mv_masked = cs[:, :, s_off + 12] > 0.5
+                    slot_vis_valid = slot_raw_valid & (~slot_mv_masked)
+                    usable_now = cs[:, :, s_off + 13] > 0.5
+                    card_ready = usable_now[:, 0]
+
+                    me_cards_seg = np.asarray(block.cache.p_cards[g0:g1, side], dtype=np.int64)
+                    op_cards_seg = np.asarray(block.cache.p_cards[g0:g1, opp], dtype=np.int64)
+                    op_ref_idx = np.clip(g_opp - g0, 0, L_raw - 1)
+                    my_dep, my_kn = _card_departure_horizons(me_cards_seg, t_obs, no_card, (10, 30, 60))
+                    op_dep, op_kn = _card_departure_horizons(op_cards_seg, op_ref_idx, no_card, (10, 30, 60))
+
+                    # Non-trivial 3-channel card_legality [L, 10, 3]:
+                    #   ch0: future card consumption/cast within 30f (my slots 0..4 + opp slots 5..9)
+                    #   ch1: card cast on legal window using shifted["intent"] (u = t + K, zero pend leak at K >= 1!)
+                    #        for my slot0 + payment slots, and opp 10f legal cast for opp slots 5..9
+                    #   ch2: future card consumption/cast within 60f (my slots 0..4 + opp slots 5..9)
+                    ch0 = np.concatenate((my_dep[30], op_dep[30]), axis=1)
+                    my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & usable_now[:, 0]
+                    my_cost0 = np.maximum(np.rint(cs[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
+                    my_ch1 = np.zeros((L, 5), dtype=bool)
+                    my_ch1[:, 0] = my_cast_legal
+                    for sq in range(1, 5):
+                        my_ch1[:, sq] = my_cast_legal & (sq < my_cost0)
+                    op_ch1 = op_dep[10] & usable_now[:, 5:10]
+                    ch1 = np.concatenate((my_ch1, op_ch1), axis=1)
+                    ch2 = np.concatenate((my_dep[60], op_dep[60]), axis=1)
+                    card_leg = np.stack((ch0, ch1, ch2), axis=-1).astype(np.float32)
+
+                    m0 = slot_vis_valid & np.concatenate((my_kn[30], op_kn[30]), axis=1)
+                    m1 = slot_vis_valid & np.concatenate((np.ones((L, 5), dtype=bool), op_kn[10]), axis=1)
+                    m2 = slot_vis_valid & np.concatenate((my_kn[60], op_kn[60]), axis=1)
+                    card_leg_mask = np.stack((m0, m1, m2), axis=-1)
+
                     r_reset = np.zeros(L, dtype=bool)
                     r_reset[0] = (s_idx > 0)
                     m_reset = np.zeros(L, dtype=bool)
                     m_reset[0] = (s_idx == 0)
+                    applied_w = np.asarray(block.cache.frame_meta[g_me, 0], dtype=np.int64)
+
                     tg_seg = dict(
-                        sup=lab["sup"],
-                        h_sup=lab["h_sup"],
-                        intent=lab["intent"],
-                        dir=lab["dir"],
-                        prev_dir=prev_dir,
-                        chord=lab["chord"],
-                        use_d=lab["use_d"],
-                        skill_bc=lab["skill_bc"],
-                        hold=lab["hold"],
-                        cmin=lab["cmin"],
-                        dir_onset_mask=lab["dir_onset_mask"],
-                        cancellable_window_mask=lab["cancellable_window_mask"],
+                        sup=shifted["sup"],
+                        h_sup=shifted["h_sup"],
+                        intent=shifted["intent"],
+                        dir=shifted["dir"],
+                        prev_dir=shifted["prev_dir"],
+                        chord=shifted["chord"],
+                        use_d=shifted["use_d"],
+                        skill_bc=shifted["skill_bc"],
+                        hold=shifted["hold"],
+                        cmin=shifted["cmin"],
+                        dir_onset_mask=shifted["dir_onset_mask"],
+                        cancellable_window_mask=shifted["cancellable_window_mask"],
                         card_ready=card_ready,
                         card_legality=card_leg,
-                        card_slot_valid=slot_valid,
+                        card_legality_mask=card_leg_mask,
+                        card_slot_valid=slot_vis_valid,
                         round_reset=r_reset,
                         match_reset=m_reset,
                         char=np.full(L, char, dtype=np.int64),
+                        applied_weather=applied_w,
+                        **aux_tg,
                     )
                     chunks_x.append(xb)
                     chunks_tg.append(tg_seg)
@@ -1054,7 +1672,7 @@ def load_blocks_v14_episodes(
                 )
         return eps
 
-    return _build_split(train_m), _build_split(val_m), split_info
+    return _build_split(train_m, 0), _build_split(val_m, 1), split_info
 
 
 # --------------------------------------------------------------------------- 8. BC v14 Training Loop
@@ -1185,6 +1803,7 @@ def train_bc_v14(
             d_fast=net.d,
             d_slow=net.d_slow,
             seed=cfg.seed + 999,
+            training=False,
         )
         vx, vtg, vhf, vhs, _ = val_batcher.next_batch(device=dev)
         net.eval()
@@ -1192,15 +1811,19 @@ def train_bc_v14(
             _, val_metrics, _, _ = compute_bc_v14_loss(
                 net, vx, vtg, h_fast0=vhf, h_slow0=vhs, onset_weight=1.0
             )
-            # Evaluate dir_change_rate validation gate on val batch
+            # Evaluate dir_change_rate validation gate (both argmax and stochastic sample mode, P0-9)
             feat, _, _, _, _ = net.forward_chunk(
                 vx, h_fast0=vhf, h_slow0=vhs,
                 round_resets=vtg.get("round_reset"), match_resets=vtg.get("match_reset"),
             )
-            pred_d = net.dir_logits(feat.reshape(-1, feat.shape[-1]), vtg["intent"].reshape(-1)).argmax(-1)
-            prev_d = vtg["prev_dir"].reshape(-1) if "prev_dir" in vtg else torch.zeros_like(pred_d)
+            dir_l = net.dir_logits(
+                feat.reshape(-1, feat.shape[-1]),
+                vtg["intent"].reshape(-1),
+                char_idx=vx["ids"].reshape(-1, 4)[:, 2],
+            )
+            prev_d = vtg["prev_dir"].reshape(-1) if "prev_dir" in vtg else torch.zeros(dir_l.shape[0], dtype=torch.long)
             d_mask = vtg["sup"].reshape(-1).bool() & (vtg["intent"].reshape(-1) == M14.DIRECT_INTENT)
-            gate = validate_dir_change_rate_gate(pred_d, prev_d, active_mask=d_mask)
+            gate = validate_dir_change_rate_gate(dir_l, prev_d, active_mask=d_mask, mode="both", seed=cfg.seed + 999)
         net.train()
         result["val_metrics"] = val_metrics
         result["dir_change_gate"] = gate

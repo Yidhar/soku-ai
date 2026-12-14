@@ -145,7 +145,7 @@ def _classify_hit_source(
     Purely causal from observable fighter state + static .pat action tags."""
     if me_act in (143, 145):
         return 5
-    if me_act == 100:
+    if me_act in (100, 102, 107):
         return 2
     if not opp_known:
         return 4
@@ -336,8 +336,8 @@ class _SideTracker:
             elif 50 <= opp_act <= 96 and opp_y > 0.0:
                 self.opp_air_hs = True
             elif self.opp_air_hs and (
-                opp_act in (97, 98, 99, 100, 102, 107)
-                or (opp_y <= 0.0 and not (50 <= opp_act <= 96))
+                opp_act in (97, 98, 99)
+                or (opp_y <= 0.0 and not (50 <= opp_act <= 96) and opp_act not in (100, 102, 107))
             ):
                 g = GAMMA_AIRTECH
                 self.at_c0 *= g
@@ -779,8 +779,8 @@ def profile_sequence_v14(
                 elif 50 <= oa <= 96 and oy_l[t] > 0.0:
                     opp_air_hs = True
                 elif opp_air_hs and (
-                    oa in (97, 98, 99, 100, 102, 107)
-                    or (oy_l[t] <= 0.0 and not (50 <= oa <= 96))
+                    oa in (97, 98, 99)
+                    or (oy_l[t] <= 0.0 and not (50 <= oa <= 96) and oa not in (100, 102, 107))
                 ):
                     g = GAMMA_AIRTECH
                     at_c0 *= g

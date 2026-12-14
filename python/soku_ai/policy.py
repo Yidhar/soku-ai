@@ -9,7 +9,7 @@ from .model import (
     HOLD_DURATIONS_LEGACY,
     HOLD_DURATIONS_V8,
     SokuActorCritic,
-    checkpoint_feature_version,
+    checkpoint_feature_version as _checkpoint_feature_version_legacy,
     checkpoint_hold_durations,
     checkpoint_infer_elo,
     checkpoint_opp_pred,
@@ -45,6 +45,13 @@ def _skill_mask(intent, skills):
     if 8 in skills:
         m = m | (intent == 8)
     return m
+
+
+def checkpoint_feature_version(ck) -> int:
+    """Return validated feature_version (3..14; accepts V14 Config C checkpoints for RosterRouter)."""
+    if (ck.get("config") or {}).get("feature_version") == 14:
+        return 14
+    return _checkpoint_feature_version_legacy(ck)
 
 
 def checkpoint_character(ck, default=0):
@@ -216,7 +223,7 @@ def read_inference_checkpoint(path):
     torch.set_num_threads(1)
     from .model_v12 import ensure_v12_rev
     ck = torch.load(path, map_location="cpu", weights_only=True)
-    if (ck.get("config") or {}).get("feature_version") == 13:     # v13: its own loader (predict_v13)
+    if (ck.get("config") or {}).get("feature_version") in (13, 14):  # v13/v14: own loaders (predict_v13 / predict_v14)
         return ck
     ck = ensure_v12_rev(ck)
     _validate_checkpoint(ck)
@@ -248,9 +255,13 @@ def _apply_button_gates(bp, d_probs, ego_d, *, btn_floor=0.0, guard_gate=0.0, fa
 def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None, greedy=False,
                    use_macro=None, aggression=1.0, *, btn_floor=None, guard_gate=None, far_a_floor=None):
     """Build the live BC/PPO predictor from an already loaded CPU checkpoint."""
-    if (ck.get("config") or {}).get("feature_version") == 13:
+    fv_raw = (ck.get("config") or {}).get("feature_version")
+    if fv_raw == 13:
         from .predict_v13 import make_predictor_v13
         return make_predictor_v13(ck, temperature=temperature, greedy=greedy)
+    if fv_raw == 14:
+        from .predict_v14 import make_predictor_v14
+        return make_predictor_v14(ck, temperature=temperature, greedy=greedy)
     cfg = ck["config"]
     version = _validate_checkpoint(ck)
     spec = InferenceSpec.from_checkpoint(
@@ -409,11 +420,16 @@ def make_predictor(ck, elo=None, style=0, temperature=None, btn_temperature=None
 
 
 def load_policy(path):
-    """(net, intent weights, checkpoint); a v13 checkpoint comes back as ppo_v13.PPOAdapterV13."""
+    """(net, intent weights, checkpoint); v13 -> PPOAdapterV13, v14 -> PPOAdapterV14."""
     ck0 = torch.load(path, map_location="cpu", weights_only=True)
-    if (ck0.get("config") or {}).get("feature_version") == 13:
+    fv0 = (ck0.get("config") or {}).get("feature_version")
+    if fv0 == 13:
         from .ppo_v13 import adapter_from_checkpoint
         return adapter_from_checkpoint(ck0), torch.ones(9), ck0
+    if fv0 == 14:
+        from .ppo_v14 import load_v14_checkpoint
+        adapter, ck_out = load_v14_checkpoint(ck0, as_adapter=True)
+        return adapter, torch.ones(9), ck_out
     return _load_policy_v12(path)
 
 

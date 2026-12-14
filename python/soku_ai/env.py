@@ -342,6 +342,14 @@ class InputDelay:
                 else:
                     self.q.pop()
 
+    def clone_state(self):
+        return (tuple(self.q), self.last)
+
+    def restore_state(self, state):
+        q_prev, last_prev = state
+        self.q = deque(q_prev)
+        self.last = last_prev
+
 
 class Macro:
     def __init__(self, *, hold_durations=HOLD_DURATIONS, interruptible=False, v8_mode=False, v14_mode=False):
@@ -352,6 +360,7 @@ class Macro:
         self.v14_mode = bool(v14_mode)
         self._in_motion = False
         self._motion_face = None
+        self._hold_face = None
         self._last_ego_dir = 0
         self._last_emitted_bit5 = False
         # Experiment switch: while on, a plain action is held for one frame only (decide every frame).
@@ -361,14 +370,39 @@ class Macro:
         """Turn single-frame decisions on/off; turning them on drops a queued hold (never a motion input)."""
         if on and not self.frame_control and self.q and not self._in_motion:
             self.q.clear()
+            self._hold_face = None
         self.frame_control = bool(on)
 
     def clear(self):
         self.q.clear()
         self._in_motion = False
         self._motion_face = None
+        self._hold_face = None
         self._last_ego_dir = 0
         self._last_emitted_bit5 = False
+
+    def clone_state(self):
+        return (
+            tuple(self.q),
+            self._in_motion,
+            self._motion_face,
+            self._hold_face,
+            self._last_ego_dir,
+            self._last_emitted_bit5,
+            self.frame_control,
+        )
+
+    def restore_state(self, state):
+        (
+            q_prev,
+            self._in_motion,
+            self._motion_face,
+            self._hold_face,
+            self._last_ego_dir,
+            self._last_emitted_bit5,
+            self.frame_control,
+        ) = state
+        self.q = deque(q_prev)
 
     def maybe_interrupt(self, prev_view, cur_view, side: int, *, ext_prev=None, ext_cur=None, K: int = 0, kn=None) -> bool:
         """Clear queued hold ticks on a fair-view reflex interrupt. NEVER interrupts a 3-frame motion input."""
@@ -381,6 +415,7 @@ class Macro:
                 )
             if hit:
                 self.q.clear()
+                self._hold_face = None
                 return True
         return False
 
@@ -405,15 +440,21 @@ class Macro:
             self.q.clear()
             self._in_motion = False
             self._motion_face = None
+        elif self.q and not self._in_motion and self._hold_face is not None and face != self._hold_face:
+            # P0-3 defense-in-depth: facing flipped mid-Direct-hold (e.g. replace_last / prev_view=None).
+            self.q.clear()
+            self._hold_face = None
         if self.q:
             key = self.q.popleft()
             if not self.q:
                 self._in_motion = False
                 self._motion_face = None
+                self._hold_face = None
             self._record_world(key, face)
             return key
         self._in_motion = False
         self._motion_face = None
+        self._hold_face = None
         if intent in MOTIONS:
             seq = list(MOTIONS[intent])
             # P1 #6: Prepend 1 neutral frame if 22/66 repeats an already-held beat-1 direction (rising-edge dash fix).
@@ -449,6 +490,7 @@ class Macro:
                 dur = 1 if self.frame_control else self.hold_durations[hold_idx]
                 for _ in range(dur - 1):
                     self.q.append(key)
+                self._hold_face = face if self.q else None
             self._record_world(key, face)
             return key
         btn_out = buttons if self.v8_mode else (32 if intent == 5 else buttons)
@@ -457,6 +499,7 @@ class Macro:
             dur = 1 if self.frame_control else self.hold_durations[hold_idx]
             for _ in range(dur - 1):
                 self.q.append(key)
+            self._hold_face = face if self.q else None
         self._record_world(key, face)
         return key
 

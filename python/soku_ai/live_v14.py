@@ -75,10 +75,12 @@ _CARD_KIND_PY = T.CARD_KIND_V14.tolist()
 _CARD_GUARD_PY = T.CARD_USABLE_IN_GUARD_V14.tolist()
 _CARD_INVUL_PY = T.CARD_INVINCIBLE_V14.tolist()
 _CARD_AIR_PY = T.CARD_HAS_AIR_ACT_V14.tolist()
+_CARD_GND_PY = T.CARD_HAS_GROUND_ACT_V14.tolist()
 _CARD_REV_PY = T.CARD_IS_REVERSAL_V14.tolist()
 _WU_SET = frozenset((97, 98, 99, 197, 198, 199))
 _SOFT_KD_SET = frozenset((97, 98))
-_HARD_KD_SET = frozenset((100, 102, 107))
+_HARD_KD_SET = frozenset((88, 89))
+_GRABBED_SET = frozenset((100, 102, 107))
 
 
 def _ensure_obj_tables(kn):
@@ -109,7 +111,8 @@ def _ensure_obj_tables(kn):
         gkeys = kn._gkeys.tolist()
         ginfo = kn._g_info.tolist()
         gcode = kn._g_code.tolist()
-        kn_fast = (dict(zip(gkeys, (tuple(row) for row in ginfo))), gcode)
+        melee_set = getattr(kn, "_obj_melee_ever_set", None)
+        kn_fast = (dict(zip(gkeys, (tuple(row) for row in ginfo))), gcode, melee_set)
         _KN_OBJ_MAPS[kn_id] = kn_fast
     return _OBJ_ACT_MAP, _ACT_MAP, _ACT_GLOBAL_P, kn_fast, _TR_V14_CACHE
 
@@ -150,6 +153,24 @@ def slot_levels_one(sk, char: int) -> list[int]:
                 if v != 0xFF and v > best:
                     best = v
         out.append(4 if best > 4 else best)
+    return out
+
+
+def _effective_skills_one(sk, v14_p):
+    """Merge +0x6C4 `skills` with +0x6A4 `skill_levels_raw` (captures Sprinkle/Flower-Cloud Lv4!), keeping 0xFF."""
+    if v14_p is None:
+        return sk
+    raw = getattr(v14_p, "skill_levels_raw", None)
+    if raw is None:
+        return sk
+    out = [0xFF] * 16
+    for i in range(16):
+        v = sk[i]
+        if v != 0xFF:
+            b = 4 if v > 4 else v
+            rv = raw[i]
+            r = (4 if rv > 4 else rv) if (0 <= rv < 0x80) else 0
+            out[i] = b if b >= r else r
     return out
 
 
@@ -197,20 +218,30 @@ class _PublicCardTracker:
             self.prev_hand[s] = cur if vis else None
         return (tuple(self.totals[0]), tuple(self.totals[1]))
 
+    def clone_state(self):
+        return (
+            list(self.prev_vis),
+            [list(h) if h is not None else None for h in self.prev_hand],
+            [list(t) for t in self.totals],
+        )
+
+    def restore_state(self, snap):
+        pv, ph, tot = snap
+        self.prev_vis = list(pv)
+        self.prev_hand = [list(h) if h is not None else None for h in ph]
+        self.totals = [list(t) for t in tot]
+        self._snap = None
+
     def replace_last(self, frame):
         if self._snap is not None:
-            pv, ph, tot = self._snap
-            self.prev_vis = list(pv)
-            self.prev_hand = [list(h) if h is not None else None for h in ph]
-            self.totals = [list(t) for t in tot]
-            self._snap = None
+            self.restore_state(self._snap)
         return self.push(frame)
 
 
 # ---- Pure-Python fighter, card, vert, and single-pass object builders -----------------------------------------
 
 def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p, objs=()) -> list[float]:
-    """Exact pure-Python twin of `assemble_v14._fighter_v14` (111 floats, ZERO CTDE fields)."""
+    """Exact pure-Python twin of `assemble_v14._fighter_v14` (116 floats, ZERO CTDE fields)."""
     sp_u = _u16(sp_raw)
     sp = 0.0 if sp_u > 1000 else float(sp_u)
     untech = float(_u16(p.untech))
@@ -238,12 +269,18 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
         _clip(_u16(p.damage) / 10000.0, 0.0, 2.0),
     ]
 
+    is_soft_kd_b = act in _SOFT_KD_SET
+    is_soft_kd = 1.0 if is_soft_kd_b else 0.0
+    is_hard_kd = 1.0 if ((act in _HARD_KD_SET) or (is_soft_kd_b and untech >= 16384.0)) else 0.0
+    is_grabbed = 1.0 if act in _GRABBED_SET else 0.0
+
     if not ok or e is None:
         # 22 ext + 8 corr + 16 lv + 16 av + 5 slots + 12 af + 3 hurt = 82 zeros
         out.extend([0.0] * 82)
-        out.append(1.0 if act in _SOFT_KD_SET else 0.0)
-        out.append(1.0 if act in _HARD_KD_SET else 0.0)
-        out.extend([0.0] * 8)  # 4 fair ExtPlayerV14 + 4 tail4_v14
+        out.append(is_soft_kd)
+        out.append(is_hard_kd)
+        out.append(is_grabbed)
+        out.extend([0.0] * 12)  # 8 fair ExtPlayerV14 + 4 tail4_v14
         return out
 
     out.extend((
@@ -254,7 +291,7 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
         e.n_hurt / 5.0,
         _clip(e.time_stop / 120.0, 0.0, 2.0),
         e.card_count / 5.0,
-        e.card_gauge / 500.0,
+        _clip(e.card_gauge / 500.0, 0.0, 1.0),
         _clip(_fin(float(e.combo_rate)), 0.0, 2.0),
         _clip(e.combo_limit / 100.0, 0.0, 3.0),
         _clip(_fin(float(e.speed_power)), 0.0, 3.0),
@@ -273,7 +310,7 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
     corr = int(e.correction)
     out.extend(float((corr >> i) & 1) for i in range(8))
 
-    sk = e.skills
+    sk = _effective_skills_one(e.skills, v14_p)
     ch = int(p.character)
     ns = 5 if ch == 4 else 4
     lim3 = 3 * ns
@@ -294,22 +331,31 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
 
     nh = e.n_hurt if e.n_hurt < 5 else 5
     if nh > 0:
+        # P0-6: normalize rotated hurt box min/max(l, r) and min/max(t, b) so hurt_h >= 0 always!
         hb = e.hurt
         b0 = hb[0]
-        hl = float(b0[0]); ht = float(b0[1]); hr = float(b0[2]); hbm = float(b0[3])
+        l0, t0, r0, bm0 = float(b0[0]), float(b0[1]), float(b0[2]), float(b0[3])
+        hl, hr = (l0, r0) if l0 <= r0 else (r0, l0)
+        ht, hbm = (t0, bm0) if t0 <= bm0 else (bm0, t0)
         for i in range(1, nh):
             bi = hb[i]
-            if bi[0] < hl: hl = float(bi[0])
-            if bi[1] < ht: ht = float(bi[1])
-            if bi[2] > hr: hr = float(bi[2])
-            if bi[3] > hbm: hbm = float(bi[3])
+            li, ti, ri, bmi = float(bi[0]), float(bi[1]), float(bi[2]), float(bi[3])
+            if li > ri:
+                li, ri = ri, li
+            if ti > bmi:
+                ti, bmi = bmi, ti
+            if li < hl: hl = li
+            if ti < ht: ht = ti
+            if ri > hr: hr = ri
+            if bmi > hbm: hbm = bmi
         out.extend(((hr - hl) / 128.0, (hbm - ht) / 128.0, (-ht - float(p.y)) / 256.0))
     else:
         out.extend((0.0, 0.0, 0.0))
 
-    # KD-type
-    out.append(1.0 if act in _SOFT_KD_SET else 0.0)
-    out.append(1.0 if act in _HARD_KD_SET else 0.0)
+    # KD-type + grabbed (P0-10)
+    out.append(is_soft_kd)
+    out.append(is_hard_kd)
+    out.append(is_grabbed)
 
     # Actor-fair ExtPlayerV14 fields (ZERO CTDE-only fields!)
     if v14_p is not None:
@@ -318,9 +364,13 @@ def fighter_row_v14(p, hp: int, sp_raw: int, face_ego: float, e, ok: bool, v14_p
             _clip(float(v14_p.confusion_timer) / 300.0, 0.0, 2.0),
             _clip(_fin(float(v14_p.magic_potion_timer)) / 600.0, 0.0, 2.0),
             _clip(float(v14_p.stopwatch_timer) / 300.0, 0.0, 2.0),
+            1.0 if getattr(v14_p, "charged_attack", 0) else 0.0,
+            _clip(float(getattr(v14_p, "red_hp", 0)) / 10000.0, 0.0, 1.0),
+            _clip(_fin(float(getattr(v14_p, "flight_speed", 0.0))) / 20.0, -2.0, 2.0),
+            _clip(_fin(float(getattr(v14_p, "flight_angle", 0.0))) / 180.0, -2.0, 2.0),
         ))
     else:
-        out.extend((0.0, 0.0, 0.0, 0.0))
+        out.extend((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
 
     # tail4_v14
     out.extend(T4.live_v14(ch, e, objs))
@@ -337,14 +387,15 @@ def _hand_slots_one(
     w_vis: int,
     mv_active: bool,
     known: bool,
+    v14_p=None,
 ):
-    """Build (5 rows of length CARD_SLOT_DIM=54, 5 card_idx ints) for one fighter in pure Python."""
+    """Build (5 rows of length CARD_SLOT_DIM=76, 5 card_idx ints) for one fighter in pure Python."""
     if not known:
         return ([_ZERO_CARD_SLOT] * 5, [0, 0, 0, 0, 0])
 
     raw_valid = [int(c) < T.NO_CARD for c in cards]
     n_cards = sum(raw_valid)
-    sk = e.skills if (ext_ok and e is not None) else None
+    sk = _effective_skills_one(e.skills, v14_p) if (ext_ok and e is not None) else None
     slvs = slot_levels_one(sk, char) if sk is not None else (0, 0, 0, 0, 0)
     ns = 5 if char == 4 else 4
     ch_clip = 0 if char < 0 else (19 if char > 19 else char)
@@ -352,6 +403,8 @@ def _hand_slots_one(
 
     in_block = 150 <= act <= 166
     in_wu = act in _WU_SET
+    in_shot_cancel = 400 <= act <= 499
+    in_jump_start = 6 <= act <= 8
     if ext_ok and e is not None:
         can_act = (int(e.frame_flags) & 0x20) != 0
         in_hs_atk = (300 <= act <= 599) and (int(e.hitstop) > 0)
@@ -361,6 +414,7 @@ def _hand_slots_one(
     airborne = y > 0.0
     is_cloudy = (w_vis == CLOUDY)
     card_costs_ext = e.card_cost if (ext_ok and e is not None) else None
+    gnd_py = _CARD_GND_PY
 
     rows = []
     cidx_out = [0, 0, 0, 0, 0]
@@ -417,16 +471,25 @@ def _hand_slots_one(
 
         m_oh = motion_ch[slot_i if slot_i < 5 else 4] if is_skill else _ZERO_MOTION5
 
+        guard_ok = bool(_CARD_GUARD_PY[ci])
+        invul_or_rev = bool(_CARD_INVUL_PY[ci]) or bool(_CARD_REV_PY[ci])
+        air_ok = (kind_i == 1) or bool(_CARD_AIR_PY[ci])
+        ground_ok = (kind_i == 1) or bool(gnd_py[ci])
+        guard_only = guard_ok and (not ground_ok) and (not air_ok)
+
         usable = 0.0
         if aff:
             if in_block:
-                if _CARD_GUARD_PY[ci]:
+                if guard_ok or (can_act and (air_ok if airborne else ground_ok)):
                     usable = 1.0
             elif in_wu:
-                if _CARD_INVUL_PY[ci] or _CARD_REV_PY[ci]:
+                if invul_or_rev and (not guard_only) and ground_ok:
                     usable = 1.0
-            elif can_act or in_hs_atk:
-                if (not airborne) or (kind_i != 2) or _CARD_AIR_PY[ci]:
+            elif can_act or in_hs_atk or in_shot_cancel:
+                if air_ok if airborne else ground_ok:
+                    usable = 1.0
+            elif in_jump_start:
+                if air_ok:
                     usable = 1.0
 
         rows.append([
@@ -449,13 +512,19 @@ def _hurt_extent_one(e, ok: bool, y: float):
     if ok and e is not None and e.n_hurt > 0:
         nh = e.n_hurt if e.n_hurt < 5 else 5
         hb = e.hurt
-        top = -float(hb[0][1])
-        bot = -float(hb[0][3])
+        t0, b0 = float(hb[0][1]), float(hb[0][3])
+        if t0 > b0:
+            t0, b0 = b0, t0
+        top = -t0
+        bot = -b0
         for i in range(1, nh):
-            t_i = -float(hb[i][1])
-            b_i = -float(hb[i][3])
-            if t_i > top: top = t_i
-            if b_i < bot: bot = b_i
+            ti, bi = float(hb[i][1]), float(hb[i][3])
+            if ti > bi:
+                ti, bi = bi, ti
+            wt = -ti
+            wb = -bi
+            if wt > top: top = wt
+            if wb < bot: bot = wb
         return top, bot, 0.5 * (top + bot), True
     top = y + A.STAND_BOX_H
     return top, y, 0.5 * (top + y), False
@@ -505,6 +574,8 @@ def _object_section_one(
     me_vx: float,
     me_vy: float,
     face: float,
+    opp_x: float,
+    opp_y: float,
     f_now,
     f_old,
     e_now,
@@ -515,9 +586,10 @@ def _object_section_one(
     radar_only: bool = False,
 ):
     """Ultra-fast single-pass pure-Python object encoder matching `assemble_v14.object_section_v14` bit-for-bit."""
-    obj_act_map, act_map, act_gp, (kn_gmap, kn_codes), (tr, tr_rkeys) = _ensure_obj_tables(kn)
+    obj_act_map, act_map, act_gp, (kn_gmap, kn_codes, kn_melee_set), (tr, tr_rkeys) = _ensure_obj_tables(kn)
     opp = 1 - side
     py_body = me_y + _BODY_DY
+    opp_y_body = opp_y + _BODY_DY
     inv_x = 1.0 / _X
 
     # Radar accumulator (32 floats = 8 cells x (edge, eta, guard_req, count))
@@ -536,6 +608,7 @@ def _object_section_one(
         # Scale empty radar (edge -> 0, eta -> 0, guard -> 0, count -> 0)
         return (
             [0.0] * 32,
+            [0.0, 0.0, 0.0, 0.0, 0.0],
             np.zeros((1, A.E_ENEMY, A.OBJ_DIM), dtype=np.float32),
             np.zeros((1, A.E_ENEMY), dtype=np.int64),
             np.zeros((1, A.E_ENEMY), dtype=bool),
@@ -546,7 +619,7 @@ def _object_section_one(
 
     # Single pass across (own_objs, en_objs)
     toks = []
-    meta_rows = []  # (idx, own_bool, active_int, na, nh, hp, ff, af, ochar, oact, oimg, ofr, ct, lim, live, kn2, kn3, act_dorm, edge, oact_id)
+    meta_rows = []  # (idx, own_bool, active_int, na, nh, hp, ff, af, ochar, oact, oimg, ofr, ct, lim, live, kn2, kn3, act_dorm, edge, oact_id, odist, odist_sort)
     trig_cands = []  # (idx, oside, rawv12_tuple, ox, oy)
     hypot = math.hypot
     log1p = math.log1p
@@ -560,6 +633,7 @@ def _object_section_one(
     spec_near = _SPEC_NEAR
     spec_above = _SPEC_ABOVE
     inv_128 = 1.0 / 128.0
+    inv_250 = 1.0 / 250.0
     inv_32 = 1.0 / 32.0
     inv_60 = 1.0 / 60.0
     inv_30 = 1.0 / 30.0
@@ -665,20 +739,40 @@ def _object_section_one(
                 dist_g = hypot(g_dx, ddy)
                 if dist_g < 1.0: dist_g = 1.0
                 g_clos = -(g_dx * (vx_ego - me_vx) + ddy * (ovy - me_vy)) / dist_g if sgn != 0.0 else 0.0
-                g_eta = 0.0 if g_edge <= 0.0 else (g_edge / g_clos if g_clos > 1.0 else eta_none)
                 g_w = abs(fbr - fbl)
                 g_h = abs(fbb - fbt)
             else:
                 g_dx = g_dy = g_w = g_h = g_edge = g_clos = 0.0
-                g_eta = eta_none
 
+            # P0-4: exact Soku engine multi-hit live_threat rule
             oaf = eo.attack_flags & 0xFFFFFFFF
-            live = (
-                (not is_own)
-                and (active_i != 0)
-                and boxed
-                and (coll < 0 or lim > 0 or coll == 0 or ((oaf >> 22) & 1) == 0)
-            )
+            if (not is_own) and (active_i != 0) and boxed and (oaf != 0):
+                if coll < 0 or lim > 0 or coll == 0:
+                    live = True
+                elif (oaf & 0x20000) != 0:
+                    if coll == 1 or coll == 2 or coll == 7:
+                        live = True
+                    elif coll == 6 and (oaf & 0x10000) == 0:
+                        live = True
+                    else:
+                        live = False
+                else:
+                    live = False
+            else:
+                live = False
+
+            # P2-1: smooth V14 geo_eta (unify closing > 0.0 + edge/12.0 on live walls within 0 < edge < 240 & closing <= 1.0)
+            if boxed:
+                if g_edge <= 0.0:
+                    g_eta = 0.0
+                elif live and g_edge < 240.0 and g_clos <= 1.0:
+                    g_eta = g_edge / 12.0
+                elif g_clos > 0.0:
+                    g_eta = g_edge / g_clos
+                else:
+                    g_eta = eta_none
+            else:
+                g_eta = eta_none
 
             if live:
                 if g_edge < spec_near:
@@ -689,7 +783,15 @@ def _object_section_one(
                     sec = 2 if g_dx >= 0.0 else 3
                 cell = 2 * sec + (0 if ((oaf >> 22) & 1) else 1)
                 ro = cell * 4
-                greq = float(((oaf >> 1) & 1) ^ ((oaf >> 2) & 1))
+                # P2-2: guard_requirement_v14 (unblockable bit4 -> 2.0, guardCrush bit19 -> 1.5, hi/lo -> 1.0, mid -> 0.0)
+                if (oaf >> 4) & 1:
+                    greq = 2.0
+                elif (oaf >> 19) & 1:
+                    greq = 1.5
+                elif ((oaf >> 1) & 1) ^ ((oaf >> 2) & 1):
+                    greq = 1.0
+                else:
+                    greq = 0.0
                 if greq > radar[ro + 2]:
                     radar[ro + 2] = greq
                 if radar[ro + 3] == 0.0 or g_edge < radar[ro]:
@@ -827,6 +929,27 @@ def _object_section_one(
             v = eo.projectile_hits * inv_8
             ph_s = 0.0 if v < 0.0 else (2.0 if v > 2.0 else v)
 
+            melee_ever = 1.0 if (kn_melee_set is not None and (ochar, oact) in kn_melee_set) else 0.0
+
+            # Addendum B: 4-dim causal opponent-relative geometry (zeroed when ~opp_known or active==0)
+            if opp_known and active_i:
+                odx_raw = ox - opp_x
+                ody_raw = oy - opp_y_body
+                odist = hypot(odx_raw, ody_raw)
+                v = odx_raw * face * inv_x
+                og0 = 0.0 if v != v else (-2.0 if v < -2.0 else (2.0 if v > 2.0 else v))
+                v = ody_raw * inv_1000
+                og1 = 0.0 if v != v else (-2.0 if v < -2.0 else (2.0 if v > 2.0 else v))
+                v = odist * inv_x
+                og2 = 0.0 if v != v else (0.0 if v < 0.0 else (2.0 if v > 2.0 else v))
+                v = 1.0 - odist * inv_250
+                og3 = 0.0 if v != v else (0.0 if v < 0.0 else (1.0 if v > 1.0 else v))
+                odist_sort = odist if (isfinite(odist) and odist < 9999.0) else 9999.0
+            else:
+                odist = 0.0
+                odist_sort = 9999.0
+                og0 = og1 = og2 = og3 = 0.0
+
             tok = (
                 0.0 if is_own else 1.0,
                 float(active_i),
@@ -859,6 +982,8 @@ def _object_section_one(
                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,  # trig (8d): default kind='none' (col 51 = 1.0)
                 r0, r1, r2, r3, r4,
                 ax0, ax1,
+                melee_ever,
+                og0, og1, og2, og3,
             )
 
             idx = len(toks)
@@ -869,6 +994,7 @@ def _object_section_one(
                 idx, is_own, active_i, na, nh, ohp, off, oaf,
                 ochar, oact, oimg, ofr, coll, lim,
                 live, kn2, kn3, a_dorm, edge_dist, oact_id,
+                odist, odist_sort,
             ))
 
             if ((ochar << 16) | oact) in tr_rkeys:
@@ -888,6 +1014,7 @@ def _object_section_one(
     if radar_only:
         return (
             radar,
+            [0.0, 0.0, 0.0, 0.0, 0.0],
             np.zeros((1, A.E_ENEMY, A.OBJ_DIM), dtype=np.float32),
             np.zeros((1, A.E_ENEMY), dtype=np.int64),
             np.zeros((1, A.E_ENEMY), dtype=bool),
@@ -898,6 +1025,7 @@ def _object_section_one(
 
     # Evaluate trigger_rules_v14 ONLY on the few candidate objects whose (char, action) has a rule!
     trig_armed_set = set()
+    trig_eta_set = set()
     if trig_cands:
         F = np.zeros((2, FC_DIM), dtype=np.int64)
         Fxy = np.zeros((2, 2), dtype=np.float64)
@@ -944,20 +1072,30 @@ def _object_section_one(
             )
             if armed > 0.5:
                 trig_armed_set.add(idx)
+            if t_eta > 0.0:
+                trig_eta_set.add(idx)
 
-    # Partition into PE (legacy threats + v14_all persistent carriers) and PB (downweighted decorative particles)
+    # Partition into PE (legacy threats + trig_eta>0 + v14_all persistent carriers) and PB (own-setup tier 0 + non-decor + decor)
     pe_legacy = []
     pe_extra = []
     pb_cands = []
+    own_setup_one = PPE.own_setup_one
+    own_setup_cnt = 0
+    own_setup_near_cnt = 0
+    best_os_dist = 1e30
+    best_os_dx = 0.0
+    best_os_dy = 0.0
+    best_os_near = 0.0
 
     for row in meta_rows:
         (
             idx, is_own, active_i, na, nh, ohp, off, oaf,
             ochar, oact, oimg, ofr, coll, lim,
             live, kn2, kn3, a_dorm, edge_dist, oact_id,
+            odist, odist_sort,
         ) = row
-        t_arm = idx in trig_armed_set
-        old_thr = (not is_own) and (live or a_dorm > 0.5 or kn2 > 0.5 or t_arm)
+        t_hot = (idx in trig_armed_set) or ((idx in trig_eta_set) and (active_i != 0))
+        old_thr = (not is_own) and (live or a_dorm > 0.5 or kn2 > 0.5 or t_hot)
         if old_thr:
             pe_legacy.append((edge_dist, idx, oact_id))
             continue
@@ -969,29 +1107,58 @@ def _object_section_one(
             pe_extra.append((edge_dist, idx, oact_id))
             continue
         if active_i:
-            is_setup = (na > 0) or (nh > 0) or (ohp > 0) or (kn2 > 0.5) or (kn3 > 0.5) or (a_dorm > 0.5) or t_arm
-            if is_own and is_setup:
-                tier = 0.0
+            is_setup = (na > 0) or (nh > 0) or (ohp > 0) or (kn2 > 0.5) or (kn3 > 0.5) or (a_dorm > 0.5) or t_hot
+            is_own_setup = is_own and (
+                is_setup
+                or own_setup_one(
+                    True, active_i, na, coll, lim, ochar, oact, oimg, "v14_all",
+                    frame=ofr, ff=off, af=oaf, hurt=nh,
+                )
+            )
+            edge_sort = edge_dist if (isfinite(edge_dist) and edge_dist < 9999.0) else 9999.0
+            if is_own_setup:
+                own_setup_cnt += 1
+                if opp_known:
+                    if isfinite(odist) and odist < 250.0:
+                        own_setup_near_cnt += 1
+                    if odist_sort < best_os_dist:
+                        best_os_dist = odist_sort
+                        tk_best = toks[idx]
+                        best_os_dx = tk_best[65]
+                        best_os_dy = tk_best[66]
+                        best_os_near = tk_best[68]
+                pb_cands.append((odist_sort if opp_known else edge_sort, idx, oact_id))
             elif is_setup or (is_own and (oaf != 0 or off != 0)):
-                tier = 10000.0
+                pb_cands.append((10000.0 + edge_sort, idx, oact_id))
             else:
-                tier = 20000.0
-            pb_cands.append((tier + edge_dist, idx, oact_id))
+                pb_cands.append((20000.0 + edge_sort, idx, oact_id))
+
+    own_sum = [
+        (8 if own_setup_cnt > 8 else own_setup_cnt) * 0.125,
+        ((4 if own_setup_near_cnt > 4 else own_setup_near_cnt) * 0.25) if opp_known else 0.0,
+        best_os_dx if (opp_known and own_setup_cnt > 0) else 0.0,
+        best_os_dy if (opp_known and own_setup_cnt > 0) else 0.0,
+        best_os_near if (opp_known and own_setup_cnt > 0) else 0.0,
+    ]
 
     # PE: legacy first (sorted by edge), then extra carriers (sorted by edge), up to E_ENEMY=24;
-    # unselected extra carriers fall back to PB (matching persistent_pe.admit exactly!)
+    # P1-2: ONLY unselected EXTRA carriers fall back to PB (overflowed legacy threats stay excluded, matching assemble_v14!)
     pe_legacy.sort(key=lambda x: (x[0], x[1]))
     pe_extra.sort(key=lambda x: (x[0], x[1]))
     pe_all = pe_legacy + pe_extra
     pe_sel = pe_all[: A.E_ENEMY]
     if len(pe_all) > A.E_ENEMY:
-        for edge_dist, idx, oact_id in pe_all[A.E_ENEMY :]:
-            # Unselected extra carrier enters PB (unboxed active enemy object)
+        extra_start = A.E_ENEMY - len(pe_legacy)
+        if extra_start < 0:
+            extra_start = 0
+        for edge_dist, idx, oact_id in pe_extra[extra_start:]:
             r = meta_rows[idx]
             if r[2]:  # active_i
-                is_setup = (r[3] > 0) or (r[4] > 0) or (r[5] > 0) or (r[15] > 0.5) or (r[16] > 0.5) or (r[17] > 0.5) or (idx in trig_armed_set)
+                t_hot = (idx in trig_armed_set) or (idx in trig_eta_set)
+                is_setup = (r[3] > 0) or (r[4] > 0) or (r[5] > 0) or (r[15] > 0.5) or (r[16] > 0.5) or (r[17] > 0.5) or t_hot
+                edge_sort = edge_dist if (isfinite(edge_dist) and edge_dist < 9999.0) else 9999.0
                 tier = 10000.0 if is_setup else 20000.0
-                pb_cands.append((tier + edge_dist, idx, oact_id))
+                pb_cands.append((tier + edge_sort, idx, oact_id))
 
     pb_cands.sort(key=lambda x: (x[0], x[1]))
     pb_sel = pb_cands[: A.E_BACK]
@@ -1014,7 +1181,7 @@ def _object_section_one(
         obj_b_act[0, :n_b] = [oact_id for _, _, oact_id in pb_sel]
         obj_b_mask[0, :n_b] = True
 
-    return radar, obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask
+    return radar, own_sum, obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask
 
 
 def _ctde_priv_one(v14_p) -> list[float]:
@@ -1060,6 +1227,9 @@ class LiveV14:
         _ensure_obj_tables(self._kn)
         self.profile = LiveOpponentProfileV14()
         self.pub_cards = _PublicCardTracker()
+        # P1-4: Confirmed-only BO3-persistent trackers fed strictly by Kind-7 snapshots (`push_confirmed`)
+        self._conf_profile = LiveOpponentProfileV14()
+        self._conf_pub_cards = _PublicCardTracker()
         self.reset()
 
     def reset(self):
@@ -1068,22 +1238,65 @@ class LiveV14:
         self._prev_match_frame = None
         self.profile.reset()
         self.pub_cards.reset()
+        self._conf_profile.reset()
+        self._conf_pub_cards.reset()
+        self._confirmed_mode = False
+        self._last_confirmed_frame = -1
+        self._conf_by_frame = {}
+        self._conf_order = deque()
         self.new_segment()
 
     def new_segment(self):
         """New round within a BO3 match: clears lag deque ONLY (OpponentProfileV14 & public card tracker persist!)."""
-        self.seg = deque(maxlen=self.max_lag + 2)
+        self.seg = deque(maxlen=max(self.max_lag, A.K_MAX) + 2)
         self.seg_first = None
+        self._last_confirmed_frame = -1
+        self._conf_by_frame = {}
+        self._conf_order = deque()
+
+    def push_confirmed(self, frame_no: int, frame):
+        """P1-4: Monotonically feed a confirmed Kind-7 snapshot into confirmed-only profile & pub-card trackers.
+        Never rolled back and never double-counted on speculative giuroll frames."""
+        fno = int(frame_no)
+        if fno <= self._last_confirmed_frame:
+            return
+        self._last_confirmed_frame = fno
+        self._confirmed_mode = True
+        prof_pair = self._conf_profile.push(frame)
+        pub_pair = self._conf_pub_cards.push(frame)
+        self._conf_by_frame[fno] = (prof_pair, pub_pair)
+        self._conf_order.append(fno)
+        while len(self._conf_order) > 64:
+            old_k = self._conf_order.popleft()
+            self._conf_by_frame.pop(old_k, None)
 
     def push(self, frame, ext):
         self.t += 1
+        pre_prof = (self.profile._sides[0].clone_state(), self.profile._sides[1].clone_state())
+        pre_pub = self.pub_cards.clone_state()
         prof_pair = self.profile.push(frame)
         pub_pair = self.pub_cards.push(frame)
-        item = (frame, ext, prof_pair, pub_pair, self._prev_match_frame)
+        ft = int(ext.time) if ext is not None else int(frame.seq)
+        item = (frame, ext, prof_pair, pub_pair, self._prev_match_frame, ft, pre_prof, pre_pub)
         self._prev_match_frame = frame
         if self.seg_first is None:
             self.seg_first = item
         self.seg.append(item)
+
+    def rewind_to(self, frame_time: int):
+        """P1-4: Pop speculative entries with `entry_time >= frame_time` and restore pre-frame profile/pub state."""
+        ft = int(frame_time)
+        popped = None
+        while self.seg and self.seg[-1][5] >= ft:
+            popped = self.seg.pop()
+            if self.seg_first is popped:
+                self.seg_first = self.seg[0] if self.seg else None
+        if popped is not None:
+            self._prev_match_frame = popped[4]
+            self.profile._sides[0].restore_state(popped[6][0])
+            self.profile._sides[1].restore_state(popped[6][1])
+            self.profile._prev_snapshot = None
+            self.pub_cards.restore_state(popped[7])
 
     def replace_last(self, frame, ext):
         """Rollback-safe replace of the newest frame (restores pre-last profile/card state and re-applies `frame`)."""
@@ -1091,9 +1304,15 @@ class LiveV14:
             return self.push(frame, ext)
         old_item = self.seg[-1]
         prev_f = old_item[4]
-        prof_pair = self.profile.replace_last(frame)
-        pub_pair = self.pub_cards.replace_last(frame)
-        new_item = (frame, ext, prof_pair, pub_pair, prev_f)
+        pre_prof = old_item[6]
+        pre_pub = old_item[7]
+        self.profile._sides[0].restore_state(pre_prof[0])
+        self.profile._sides[1].restore_state(pre_prof[1])
+        self.pub_cards.restore_state(pre_pub)
+        prof_pair = self.profile.push(frame)
+        pub_pair = self.pub_cards.push(frame)
+        ft = int(ext.time) if ext is not None else int(frame.seq)
+        new_item = (frame, ext, prof_pair, pub_pair, prev_f, ft, pre_prof, pre_pub)
         self._prev_match_frame = frame
         self.seg[-1] = new_item
         if self.seg_first is old_item:
@@ -1140,8 +1359,9 @@ class LiveV14:
             e_now.players[side] if ext_me else None, ext_me, v14_me, me_objs,
         )
         if opp_known:
+            # P1-7: strict causal opponent HUD (hp/spirit/hits from delayed op_p, matching assemble_v14!)
             op_row = fighter_row_v14(
-                op_p, op_p_now.hp, op_p_now.spirit, ofc * face,
+                op_p, op_p.hp, op_p.spirit, ofc * face,
                 e_old.players[opp] if ext_op else None, ext_op, v14_op, op_objs,
             )
         else:
@@ -1204,7 +1424,7 @@ class LiveV14:
 
         msp_u = _u16(me_p.spirit)
         msp = 0.0 if msp_u > 1000 else float(msp_u)
-        osp_u = _u16(op_p_now.spirit)
+        osp_u = _u16(op_p.spirit)
         osp = 0.0 if osp_u > 1000 else float(osp_u)
         me_blocking = 150 <= me_act <= 166
         opp_blocking = 150 <= op_act <= 166
@@ -1240,7 +1460,7 @@ class LiveV14:
                 1.0 if osp < 200.0 else 0.0,
                 1.0 if (osp < 250.0 and opp_blocking) else 0.0,
                 _clip(_u16(me_p.hits) / 30.0, 0.0, 2.0),
-                _clip(_u16(op_p_now.hits) / 30.0, 0.0, 2.0),
+                _clip(_u16(op_p.hits) / 30.0, 0.0, 2.0),
                 my_crush,
                 sun_danger,
                 _clip(me_w / 2.0, 0.0, 1.0),
@@ -1280,13 +1500,13 @@ class LiveV14:
         else:
             fb_s = _ZERO_FIGHTER_BOX
 
-        # Single-pass Objects + Threat Radar
+        # Single-pass Objects + Threat Radar + 5-dim Causal Own-Setup Summary
         own_v2 = bool(e_now.flags & EXT_OBJ_V2) if ext_me else False
         en_v2 = bool(e_old.flags & EXT_OBJ_V2) if ext_op else False
-        radar_s, obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask = _object_section_one(
+        radar_s, own_sum, obj_e, obj_e_act, obj_e_mask, obj_b, obj_b_act, obj_b_mask = _object_section_one(
             me_objs, own_v2, me_char,
             op_objs, en_v2, op_char,
-            side, mx, my, mvx, mvy, face,
+            side, mx, my, mvx, mvy, face, ox, oy,
             f, fo, e_now, e_old, opp_known, self._kn,
             radar_only=stems_only,
         )
@@ -1297,7 +1517,7 @@ class LiveV14:
         oh = _hurt_extent_one(e_old.players[opp] if ext_op else None, ext_op, oy)
         vert = _vert_features_one(my, oy, ovy, ovy_prev, prev_op_f is not None, lag_eff, mh, oh, both, kk)
 
-        rel_arr = np.array([rel_base + fb_s + radar_s + vert], dtype=np.float32)
+        rel_arr = np.array([rel_base + fb_s + radar_s + vert + own_sum], dtype=np.float32)
 
         # Structured Cards (dual-hand MV masking + delayed op_cards!)
         mv_on_me = (weather == MOUNTAIN_VAPOR) if mv_mask else False
@@ -1305,19 +1525,19 @@ class LiveV14:
 
         me_slots, ci_me = _hand_slots_one(
             me_p.cards, me_char, e_now.players[side] if ext_me else None, ext_me,
-            me_act, my, w_vis, mv_on_me, True,
+            me_act, my, w_vis, mv_on_me, True, v14_p=v14_me,
         )
         op_slots, ci_op = _hand_slots_one(
             op_p.cards, op_char, e_old.players[opp] if ext_op else None, ext_op,
-            op_act, oy, w_vis, mv_on_op, opp_known,
+            op_act, oy, w_vis, mv_on_op, opp_known, v14_p=v14_op,
         )
         card_slots_arr = np.array([me_slots + op_slots], dtype=np.float32)
         card_idx_arr = np.array([ci_me + ci_op], dtype=np.int64)
 
-        # Card global [1, 16]
+        # Card global [1, 16] (P0-10: clip card_gauge / 500.0 to [0.0, 1.0])
         if ext_me:
             ep_me = e_now.players[side]
-            my_cg = ep_me.card_gauge / 500.0
+            my_cg = _clip(ep_me.card_gauge / 500.0, 0.0, 1.0)
             my_cc = float(ep_me.card_count)
             my_cg_rem = 1.0 - my_cg
             my_full = 1.0 if my_cc >= 5.0 else 0.0
@@ -1325,7 +1545,7 @@ class LiveV14:
             my_cg = my_cc = my_cg_rem = my_full = 0.0
         if ext_op:
             ep_op = e_old.players[opp]
-            op_cg = ep_op.card_gauge / 500.0
+            op_cg = _clip(ep_op.card_gauge / 500.0, 0.0, 1.0)
             op_cc = float(ep_op.card_count)
             op_cg_rem = 1.0 - op_cg
             op_full = 1.0 if op_cc >= 5.0 else 0.0
@@ -1389,7 +1609,24 @@ class LiveV14:
             if kc > 0 and pending:
                 ego_i = -1 if face < 0.0 else 1
                 lim_p = kc if kc < len(pending) else len(pending)
+                seg_len = len(self.seg)
+                cur_ms2 = (int(f.match_state) == 2)
+                cur_rk = (int(f.current_round), int(f.p1_wins), int(f.p2_wins))
                 for j in range(lim_p):
+                    # P0-3: zero pre-flip pending slots (decided kc - j frames ago under opposite facing in same round)
+                    age = kc - j
+                    if age < seg_len:
+                        dec_f = self.seg[-1 - age][0]
+                        same_seg = (
+                            (int(dec_f.match_state) == 2) == cur_ms2
+                            and int(dec_f.current_round) == cur_rk[0]
+                            and int(dec_f.p1_wins) == cur_rk[1]
+                            and int(dec_f.p2_wins) == cur_rk[2]
+                        )
+                        if same_seg:
+                            dec_ego = -1 if dec_f.players[side].face < 0 else 1
+                            if dec_ego != ego_i:
+                                continue
                     kx, ky, b = pending[j]
                     ex = int(kx) * ego_i
                     ex = -1 if ex < -1 else (1 if ex > 1 else ex)
@@ -1445,6 +1682,7 @@ class LiveV14:
         opp=None,
         stems_only: bool = False,
         opp_prev=None,
+        opp_frame=None,
     ):
         """Actor-fair single-frame V14 features (ZERO CTDE leakage, dual-hand MV mask, delayed op_cards)."""
         now = self.seg[-1]
@@ -1454,7 +1692,22 @@ class LiveV14:
         if confirmed:
             ready = True
             ref = self.seg[-1 - min(lag, len(self.seg) - 1)]
-            old = (opp[0], opp[1], ref[2], ref[3], opp_prev)
+            if self._confirmed_mode:
+                # P1-4: Use confirmed-only Kind-7 profile & public card counters (zero speculative double-counting!)
+                of_key = (
+                    int(opp_frame)
+                    if opp_frame is not None
+                    else (int(opp[1].time) if opp[1] is not None else int(opp[0].seq))
+                )
+                c_pair = self._conf_by_frame.get(of_key)
+                if c_pair is not None:
+                    c_prof, c_pub = c_pair
+                else:
+                    c_prof = (self._conf_profile.as_tuple(0), self._conf_profile.as_tuple(1))
+                    c_pub = (tuple(self._conf_pub_cards.totals[0]), tuple(self._conf_pub_cards.totals[1]))
+                old = (opp[0], opp[1], c_prof, c_pub, opp_prev)
+            else:
+                old = (opp[0], opp[1], ref[2], ref[3], opp_prev)
             prev_op_f = opp_prev
             lag_eff = lag
         else:

@@ -158,17 +158,17 @@ U_DIM_V14 = N_INTENT + N_DIR + N_CHORD + N_USE_D + N_SKILL_BC + N_HOLD
 
 # Fallback observation dimensions matching assemble_v14 (overridden dynamically by assemble_v14 / tables_v14).
 DEFAULT_GROUP_DIMS = dict(
-    self=178,
-    opp=179,
-    rel=73,
+    self=182,
+    opp=183,
+    rel=78,
     pend=129,
     weather=47,
     opp_profile=48,
 )
-DEFAULT_CARD_SLOT_DIM = 54
+DEFAULT_CARD_SLOT_DIM = 76
 DEFAULT_CARD_GLOBAL_DIM = 16
 DEFAULT_OPP_PROFILE_DIM = 48
-DEFAULT_OBJ_DIM = 64
+DEFAULT_OBJ_DIM = 69
 DEFAULT_E_ENEMY = 24
 DEFAULT_E_BACK = 32
 
@@ -545,6 +545,12 @@ class PolicyV14(nn.Module):
         self.register_buffer("_use_d_lut", torch.tensor(USE_D_BITS, dtype=torch.long), persistent=False)
         self.register_buffer("_skill_bc_lut", torch.tensor(SKILL_BC_BITS, dtype=torch.long), persistent=False)
 
+        # Persistent per-character calibration bias buffers (P1-6):
+        # Indexed by `ids[:, 2]` (0 = pad -> strictly 0 bias; 1..20 = chars 0..19).
+        self.register_buffer("char_bias_intent", torch.zeros(21, N_INTENT, dtype=torch.float32))
+        self.register_buffer("char_bias_dir", torch.zeros(21, N_DIR, dtype=torch.float32))
+        self.register_buffer("char_bias_chord", torch.zeros(21, N_CHORD, dtype=torch.float32))
+
         # Optional cached weather_ref buffer (activated explicitly via freeze_weather_ref / LiveStepV14)
         self.register_buffer("_weather_ref_buf", torch.empty(0), persistent=False)
         self._weather_ref_cached = False
@@ -792,18 +798,32 @@ class PolicyV14(nn.Module):
 
     # ---- Action Heads (ALL conditioned on skip via feat = cat(core [320], skip [64])) ----
 
-    def intent_logits(self, feat):
-        return self.h_intent(feat)
+    @staticmethod
+    def _char_bias(buf: torch.Tensor, char_idx, like: torch.Tensor) -> torch.Tensor:
+        cid = char_idx.long().clamp(0, buf.shape[0] - 1)
+        return F.embedding(cid, buf).to(like.dtype)
 
-    def dir_logits(self, feat, intent=None):
+    def intent_logits(self, feat, char_idx=None):
+        out = self.h_intent(feat)
+        if char_idx is not None:
+            out = out + self._char_bias(self.char_bias_intent, char_idx, out)
+        return out
+
+    def dir_logits(self, feat, intent=None, char_idx=None):
         if intent is None:
             is_card = feat.new_zeros((*feat.shape[:-1], 1))
         else:
             is_card = (intent == USE_CARD_INTENT).to(feat.dtype).unsqueeze(-1)
-        return self.h_dir(torch.cat((feat, is_card), -1))
+        out = self.h_dir(torch.cat((feat, is_card), -1))
+        if char_idx is not None:
+            out = out + self._char_bias(self.char_bias_dir, char_idx, out)
+        return out
 
-    def chord_logits(self, feat, d):
-        return self.h_chord(torch.cat((feat, _onehot(d, N_DIR, feat.dtype)), -1))
+    def chord_logits(self, feat, d, char_idx=None):
+        out = self.h_chord(torch.cat((feat, _onehot(d, N_DIR, feat.dtype)), -1))
+        if char_idx is not None:
+            out = out + self._char_bias(self.char_bias_chord, char_idx, out)
+        return out
 
     def use_d_logits(self, feat, d):
         return self.h_use_d(torch.cat((feat, _onehot(d, N_DIR, feat.dtype)), -1))
@@ -814,7 +834,7 @@ class PolicyV14(nn.Module):
     def hold_logits(self, feat, d, chord):
         return self.h_hold(torch.cat((feat, _onehot(d, N_DIR, feat.dtype), _onehot(chord, N_CHORD, feat.dtype)), -1))
 
-    def ar_heads(self, feat, intent, d, chord):
+    def ar_heads(self, feat, intent, d, chord, char_idx=None):
         """Teacher-forced V14Heads(intent, dir, chord, use_d, skill_bc, hold) along stored action prefix."""
         intent_l = intent.long()
         d_l = d.long()
@@ -823,9 +843,9 @@ class PolicyV14(nn.Module):
         d_eff = torch.where(needs_dir, d_l.clamp(0, N_DIR - 1), torch.zeros_like(d_l))
         c_eff = torch.where(intent_l == DIRECT_INTENT, chord_l.clamp(0, N_CHORD - 1), torch.zeros_like(chord_l))
         return V14Heads(
-            intent=self.intent_logits(feat),
-            dir=self.dir_logits(feat, intent_l),
-            chord=self.chord_logits(feat, d_eff),
+            intent=self.intent_logits(feat, char_idx=char_idx),
+            dir=self.dir_logits(feat, intent_l, char_idx=char_idx),
+            chord=self.chord_logits(feat, d_eff, char_idx=char_idx),
             use_d=self.use_d_logits(feat, d_eff),
             skill_bc=self.skill_bc_logits(feat, intent_l),
             hold=self.hold_logits(feat, d_eff, c_eff),
@@ -862,17 +882,17 @@ class PolicyV14(nn.Module):
     # ---- Unified Sampling ----
 
     @torch.no_grad()
-    def sample(self, feat, temperature=1.0, *, greedy=False, rng_u=None, generator=None):
+    def sample(self, feat, temperature=1.0, *, greedy=False, rng_u=None, generator=None, char_idx=None):
         """Sample V14 action using the unified temperature-scaled categorical sampler shared with LiveStepV14."""
         if rng_u is None:
             rng_u = torch.rand(feat.shape[0], U_DIM_V14, device=feat.device, generator=generator)
         temp = torch.as_tensor(float(temperature), dtype=torch.float32, device=feat.device)
-        return gumbel_sample_v14(self, feat, rng_u, temp, greedy=greedy)
+        return gumbel_sample_v14(self, feat, rng_u, temp, greedy=greedy, char_idx=char_idx)
 
 
 # ---- Unified Temperature-Scaled Categorical Sampling ----------------------------------------------------------
 
-def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False):
+def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=None):
     """Unified temperature-scaled categorical sampling shared by PolicyV14, LiveStepV14, and PPOAdapterV14.
 
     Every single head (intent, dir, chord, use_d, skill_bc, hold) is categorical and scaled identically by
@@ -884,6 +904,7 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False):
       rng_u:       [B, U_DIM_V14=38] uniform random draws in (0, 1)
       temperature: scalar tensor or float > 0 (ignored when greedy=True)
       greedy:      bool (Python static flag; argmax without Gumbel noise when True)
+      char_idx:    optional [B] int64 character embedding index (`ids[:, 2]`, 0=pad, 1..20=chars 0..19)
 
     Returns 7-tuple of int64 [B] tensors:
       (intent, d, chord, use_d, skill_bc, hold, bits)
@@ -894,11 +915,11 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False):
       - intent in 6,7:    0
     """
     if greedy:
-        il = net.intent_logits(feat).float()
+        il = net.intent_logits(feat, char_idx=char_idx).float()
         intent = il.argmax(-1)
-        dl = net.dir_logits(feat, intent).float()
+        dl = net.dir_logits(feat, intent, char_idx=char_idx).float()
         d_raw = dl.argmax(-1)
-        cl = net.chord_logits(feat, d_raw).float()
+        cl = net.chord_logits(feat, d_raw, char_idx=char_idx).float()
         chord_raw = cl.argmax(-1)
         ul = net.use_d_logits(feat, d_raw).float()
         use_d_raw = ul.argmax(-1)
@@ -911,15 +932,15 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False):
         inv_t = 1.0 / torch.as_tensor(temperature, dtype=torch.float32, device=feat.device).clamp(min=1e-4)
 
         o = 0
-        il = net.intent_logits(feat).float() * inv_t
+        il = net.intent_logits(feat, char_idx=char_idx).float() * inv_t
         intent = (il + g[:, o:o + N_INTENT]).argmax(-1)
         o += N_INTENT
 
-        dl = net.dir_logits(feat, intent).float() * inv_t
+        dl = net.dir_logits(feat, intent, char_idx=char_idx).float() * inv_t
         d_raw = (dl + g[:, o:o + N_DIR]).argmax(-1)
         o += N_DIR
 
-        cl = net.chord_logits(feat, d_raw).float() * inv_t
+        cl = net.chord_logits(feat, d_raw, char_idx=char_idx).float() * inv_t
         chord_raw = (cl + g[:, o:o + N_CHORD]).argmax(-1)
         o += N_CHORD
 
@@ -1103,17 +1124,35 @@ class _LiveActorCoreV14(nn.Module):
         self.register_buffer("_use_d_lut", net._use_d_lut.clone(), persistent=False)
         self.register_buffer("_skill_bc_lut", net._skill_bc_lut.clone(), persistent=False)
 
+        # Fused per-character calibration bias table [21, 9+9+12=30] for single-lookup live overhead (~0.001ms)
+        with torch.no_grad():
+            cb_i = net.char_bias_intent.detach().float().clone()
+            cb_d = net.char_bias_dir.detach().float().clone()
+            cb_c = net.char_bias_chord.detach().float().clone()
+            cb_i[0].zero_()
+            cb_d[0].zero_()
+            cb_c[0].zero_()
+            cb_all = torch.cat((cb_i, cb_d, cb_c), dim=-1).contiguous()
+        self.register_buffer("char_bias_all", cb_all, persistent=False)
+
         with torch.no_grad():
             like = next(net.parameters())
             wref = net.compute_weather_ref(like).detach().clone()
         self.register_buffer("weather_ref_buf", wref, persistent=False)
 
-    def sample_fused(self, feat, rng_u, temperature, *, greedy=False):
+    def sample_fused(self, feat, rng_u, temperature, *, greedy=False, char_idx=None):
         """Fused 1-GEMM head evaluation + unified temperature-scaled categorical sampling (exact match to gumbel_sample_v14)."""
         packed = self.heads_feat(feat)
         il, dl_base, hc_base, hu_base, hs_base, hh_base = packed.split(
             (N_INTENT, N_DIR, 128, 64, 64, 128), dim=-1
         )
+        if char_idx is not None:
+            cb = F.embedding(char_idx.long().clamp(0, 20), self.char_bias_all).to(il.dtype)
+            cb_i, cb_d, cb_c = cb.split((N_INTENT, N_DIR, N_CHORD), dim=-1)
+            il = il + cb_i
+            dl_base = dl_base + cb_d
+        else:
+            cb_c = None
 
         if greedy:
             intent = il.float().argmax(-1)
@@ -1121,6 +1160,8 @@ class _LiveActorCoreV14(nn.Module):
             dl = dl_base + is_card.to(dl_base.dtype).unsqueeze(-1) * self.h_dir_card_w
             d_raw = dl.float().argmax(-1)
             cl = self.h_chord_out(F.silu(hc_base + F.embedding(d_raw, self.h_chord_d_w)))
+            if cb_c is not None:
+                cl = cl + cb_c
             chord_raw = cl.float().argmax(-1)
             ul = self.h_use_d_out(F.silu(hu_base + F.embedding(d_raw, self.h_use_d_d_w)))
             use_d_raw = ul.float().argmax(-1)
@@ -1144,6 +1185,8 @@ class _LiveActorCoreV14(nn.Module):
             o += N_DIR
 
             cl = self.h_chord_out(F.silu(hc_base + F.embedding(d_raw, self.h_chord_d_w)))
+            if cb_c is not None:
+                cl = cl + cb_c
             chord_raw = (cl.float() * inv_t + g[:, o:o + N_CHORD]).argmax(-1)
             o += N_CHORD
 
@@ -1306,7 +1349,7 @@ class LiveStepV14(nn.Module):
             h_fast, h_slow, temperature, rng_u = args[-4:]
             x = dict(zip(LIVE_KEYS_V14, vals))
         feat, h_fast_next, h_slow_next = self.actor.forward_feat(x, h_fast, h_slow)
-        action = self.actor.sample_fused(feat, rng_u, temperature, greedy=self.greedy)
+        action = self.actor.sample_fused(feat, rng_u, temperature, greedy=self.greedy, char_idx=x["ids"][:, 2])
         return action, h_fast_next, h_slow_next
 
 

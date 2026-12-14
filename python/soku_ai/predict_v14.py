@@ -16,11 +16,13 @@ Key V14 live guarantees:
 """
 from __future__ import annotations
 
+from collections import deque
 import os
 
 import numpy as np
 import torch
 
+from . import assemble_v14 as A14
 from . import model_v14 as M
 from . import ppo_v14 as P14
 from .env import DIR
@@ -29,6 +31,10 @@ from .v14_action import HOLD_DURATIONS_V14, decode_v14_action
 
 FEATURE_VERSION_V14 = 14
 _DIR_TO_IDX = {d: i for i, d in enumerate(DIR)}
+
+# Single source of truth for 32-dim GRU extra (with P0-3 crossup face-flip zeroing)
+gru_extra_v14 = A14.gru_extra_v14
+gru_extra_v14_batch = A14.gru_extra_v14_batch
 
 
 def is_v14(ck) -> bool:
@@ -91,6 +97,7 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
 
     lives = {}
     last_h_slow = {}
+    rb_hist = {}  # side -> deque[(frame_time, h_fast_in, h_slow_in)] for P1-4 rollback rewind
     step_box = {}
 
     if os.environ.get("SOKU_V14_LAZY_TRACE", "0") != "1":
@@ -117,9 +124,17 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
         opp=None,
         replace_last: bool = False,
         opp_prev=None,
+        opp_frame=None,
+        confirmed_frames=None,
+        rollback_depth: int = 0,
+        rewind_to=None,
         reset_match: bool = False,
     ):
         lv = lives.get(side)
+        hist_q = rb_hist.get(side)
+        if hist_q is None:
+            hist_q = rb_hist[side] = deque(maxlen=16)
+
         if h is None:
             is_new_match = (
                 bool(reset_match)
@@ -134,21 +149,63 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
                 if h_slow is None:
                     h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
             lv.new_segment()
+            hist_q.clear()
             h_fast = torch.zeros(1, net.d, dtype=torch.float32)
         elif isinstance(h, tuple) and len(h) == 2:
             h_fast, h_slow = h
-            if lv is None:
+            if bool(reset_match) or lv is None:
                 lv = lives[side] = LiveV14(kv)
                 lv.new_segment()
+                hist_q.clear()
+                if bool(reset_match):
+                    h_fast = torch.zeros(1, net.d, dtype=torch.float32)
+                    h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
             if h_fast is None:
                 lv.new_segment()
+                hist_q.clear()
                 h_fast = torch.zeros(1, net.d, dtype=torch.float32)
             if h_slow is None:
                 h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
         else:
             raise ValueError("V14 hidden state `h` must be None or (h_fast, h_slow)")
 
-        if replace_last:
+        cur_t = int(ext.time) if ext is not None else int(f.seq)
+
+        # P1-4: Rewind hidden states cleanly on replace_last / explicit rewind_to / silent rollback_depth >= 1.
+        if replace_last and hist_q:
+            _, h_fast, h_slow = hist_q.pop()
+        elif rewind_to is not None and hist_q:
+            rt = int(rewind_to)
+            rewound = None
+            while hist_q and hist_q[-1][0] >= rt:
+                rewound = hist_q.pop()
+            if rewound is not None:
+                _, h_fast, h_slow = rewound
+        elif int(rollback_depth or 0) > 0 and hist_q:
+            target_t = cur_t - int(rollback_depth)
+            picked = hist_q[0]
+            for item in hist_q:
+                if item[0] <= target_t:
+                    picked = item
+                else:
+                    break
+            _, h_fast, h_slow = picked
+
+        # Record pre-step hidden states in rollback ring buffer BEFORE advancing GRU.
+        hist_q.append((cur_t, h_fast, h_slow))
+
+        # P1-4: Feed confirmed Kind-7 snapshots into LiveV14's confirmed-only profile & public card trackers.
+        if confirmed_frames:
+            for cf in confirmed_frames:
+                if hasattr(cf, "frame") and hasattr(cf, "state"):
+                    lv.push_confirmed(int(cf.frame), cf.state)
+                else:
+                    lv.push_confirmed(int(cf[0]), cf[1])
+
+        if rewind_to is not None:
+            lv.rewind_to(int(rewind_to))
+            lv.push(f, ext)
+        elif replace_last:
             lv.replace_last(f, ext)
         else:
             lv.push(f, ext)
@@ -157,25 +214,17 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
         Kf = K if k is None else min(max(int(k), 0), M.K_MAX)
         pend = tuple(pending or ())[-Kf:] if Kf else ()
         if opp is not None:
-            x = lv.features(side, lag_i, Kf, pend, opp=opp, opp_prev=opp_prev)
+            x = lv.features(side, lag_i, Kf, pend, opp=opp, opp_prev=opp_prev, opp_frame=opp_frame)
             lag_in = lag_i
         else:
             eff_lag = len(lv.seg) if (ready is not None and not ready) else lag_i
             x = lv.features(side, eff_lag, Kf, pend)
             lag_in = min(lag_i, max(len(lv.seg) - 1, 0))
 
-        # Populate preallocated extra [1, 32]
+        # Populate preallocated extra [1, 32] via shared gru_extra_v14 (with P0-3 crossup face-flip zeroing!)
         p = f.players[side]
-        extra_buf.fill(0.0)
-        extra_buf[0, _ego_dir_one(p.kx, p.ky, p.face)] = 1.0
-        b_ex = int(p.buttons) & 0x3F
-        for j in range(6):
-            if (b_ex >> j) & 1:
-                extra_buf[0, 9 + j] = 1.0
-        extra_buf[0, 15] = float(x["ext_ok"][0])
-        extra_buf[0, M.EXTRA_K0 + Kf] = 1.0
-        extra_buf[0, M.EXTRA_LAG] = float(lag_in) / M.LAG_SCALE
-        extra_buf[0, M.EXTRA_LAG_HI] = 1.0 if lag_in > 4 else 0.0
+        prev_face = int(lv.seg[-2][0].players[side].face) if len(lv.seg) >= 2 else None
+        A14.gru_extra_v14(f, side, float(x["ext_ok"][0]), Kf, lag=lag_in, prev_face=prev_face, out=extra_buf)
 
         vals = [
             extra_t if key == "extra" else torch.from_numpy(x[key])

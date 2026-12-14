@@ -177,8 +177,9 @@ bool installPoll(S::KeymapManager& manager){
  return true;
 }
 template<class T> T rd(const BYTE* base,size_t offset){T v;memcpy(&v,base+offset,sizeof v);return v;}
-// Compile-time offset proofs against SokuLib::CharacterManager / ObjectManager (1.10a layout).
+// Compile-time offset proofs against SokuLib::CharacterManager / ObjectManager / v2::Player (1.10a layout).
 static_assert(offsetof(S::ObjectManager,superarmorDamageTaken)==0x188);
+static_assert(offsetof(S::CharacterManager,groundDashCount)==0x49A);
 static_assert(offsetof(S::CharacterManager,nextTimeStop)==0x4A6);
 static_assert(offsetof(S::CharacterManager,timeStop)==0x4A8);
 static_assert(offsetof(S::CharacterManager,meleeInvulTimer)==0x51C);
@@ -189,8 +190,30 @@ static_assert(offsetof(S::CharacterManager,hand)+offsetof(S::HandContainer,handC
 static_assert(offsetof(S::CharacterManager,skillLevels)==0x6A4);
 static_assert(offsetof(S::CharacterManager,skillMap)==0x6C4);
 static_assert(offsetof(S::CharacterManager,keyMap)==0x754);
+static_assert(sizeof(S::KeyInput)==0x28); // Player.hpp:139 assumed 0x20 -> 2x KeyInput causes +0x10 shift after +0x754
+static_assert(offsetof(S::CharacterManager,chargedAttack)==0x7F4);
+static_assert(offsetof(S::CharacterManager,damageLimited)==0x7F7);
+static_assert(offsetof(S::CharacterManager,tenguFans)==0x834);
 static_assert(offsetof(S::CharacterManager,magicPotionTimeLeft)==0x848);
 static_assert(offsetof(S::CharacterManager,dragonStarTimeLeft)==0x84E);
+// Cross-check SokuLib::v2::Player offsets (pre-0x754 exact; post-0x754 shifted by +0x10 due to KeyInput bug).
+static_assert(offsetof(S::v2::Player,redHP)==0x498);
+static_assert(offsetof(S::v2::Player,groundDashCount)==0x49A);
+static_assert(offsetof(S::v2::Player,spellStopCounter)==0x4A6);
+static_assert(offsetof(S::v2::Player,skillCancelCount)==0x4C8);
+static_assert(offsetof(S::v2::Player,hasSpotlight)==0x4CD);
+static_assert(offsetof(S::v2::Player,riverMistCounter)==0x4D4);
+static_assert(offsetof(S::v2::Player,grazeTimer)==0x522);
+static_assert(offsetof(S::v2::Player,confusionDebuffTimer)==0x524);
+static_assert(offsetof(S::v2::Player,riverMistAdditionalSpeed)==0x74C);
+static_assert(offsetof(S::v2::Player,flightTimer)-0x10==0x7D6);
+static_assert(offsetof(S::v2::Player,flightSpeed)-0x10==0x7DC);
+static_assert(offsetof(S::v2::Player,flightAngle)-0x10==0x7E0);
+static_assert(offsetof(S::v2::Player,chargedAttack)-0x10==0x7F4);
+static_assert(offsetof(S::v2::Player,skillCancelsUsed)-0x10==0x800);
+static_assert(offsetof(S::v2::Player,magicPotionTimeLeft)-0x10==0x848);
+static_assert(offsetof(S::v2::Player,stopwatchTimeLeft)-0x10==0x84C);
+static_assert(offsetof(S::v2::Player,dragonStarTimeLeft)-0x10==0x84E);
 
 struct Packet {Header h;Frame f;Obj objects[128];};
 void capture(Packet& p,S::CharacterManager& c,int s){
@@ -277,9 +300,13 @@ void extPlayerV14(ExtPlayerV14& v,S::CharacterManager& c){
  v.handCardUsed=u8(usedSz<0?0:(usedSz>255?255:usedSz));
  v.hasSpotlight=rd<u8>(o,0x4CD)!=0?1:0;
  v.confusionTimer=rd<i16>(o,0x524);
- v.magicPotionTimer=rd<u32>(o,0x848); // float magicPotionTimeLeft raw bits
+ v.magicPotionTimer=rd<u32>(o,0x848); // float magicPotionTimeLeft raw bits (frames, starts 360.0f)
  v.stopwatchTimer=rd<i16>(o,0x84C);
  memcpy(v.skillLevelsRaw,o+0x6A4,sizeof v.skillLevelsRaw);
+ v.chargedAttack=rd<u8>(o,0x7F4)!=0?1:0; // guard-crush 6A/3A telegraph
+ v.redHp=rd<i16>(o,0x498);               // HUD recoverable red HP
+ v.flightSpeed=rd<u32>(o,0x7DC);         // float flightSpeed raw bits (px/frame)
+ v.flightAngle=rd<u32>(o,0x7E0);         // float flightAngle raw bits (degrees -180..+180)
  // CTDE Critic-only fields (ZERO Actor access; training/SMDP-only)
  v.meleeInvulTimer=rd<i16>(o,0x51C);
  v.grabInvulTimer=rd<i16>(o,0x51E);

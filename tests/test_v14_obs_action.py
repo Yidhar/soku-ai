@@ -38,9 +38,11 @@ from soku_ai.v14_action import (
     USE_D_BITS,
     bits_to_chord,
     build_labels_v14_arrays,
+    cancellable_window_mask_batch,
     decode_v14_action,
     interrupt_v14_reasons,
     label_intents_v14,
+    shift_labels_v14_for_K,
     should_interrupt_v14,
     should_interrupt_v14_batch,
     wakeup_remaining_frames_one,
@@ -100,12 +102,18 @@ def make_synthetic_v14_block(frames: list[w.Frame], exts: list[w.Ext | None]):
     p_tail_len = np.zeros((F, 2), dtype=np.uint8)
 
     # EXT_V14 fields (Actor-fair + CTDE-only)
+    v14_ok = np.zeros(F, dtype=bool)
     p_deck_remaining = np.zeros((F, 2), dtype=np.uint8)
     p_hand_card_used = np.zeros((F, 2), dtype=np.uint8)
     p_has_spotlight = np.zeros((F, 2), dtype=np.uint8)
     p_confusion_timer = np.zeros((F, 2), dtype=np.int16)
     p_magic_potion_timer = np.zeros((F, 2), dtype=np.float32)
     p_stopwatch_timer = np.zeros((F, 2), dtype=np.int16)
+    p_skill_levels_raw = np.zeros((F, 2, 16), dtype=np.uint8)
+    p_charged_attack = np.zeros((F, 2), dtype=np.uint8)
+    p_red_hp = np.zeros((F, 2), dtype=np.int16)
+    p_flight_speed = np.zeros((F, 2), dtype=np.float32)
+    p_flight_angle = np.zeros((F, 2), dtype=np.float32)
     p_melee_invul_timer = np.zeros((F, 2), dtype=np.int16)
     p_grab_invul_timer = np.zeros((F, 2), dtype=np.int16)
     p_projectile_invul_timer = np.zeros((F, 2), dtype=np.int16)
@@ -183,6 +191,7 @@ def make_synthetic_v14_block(frames: list[w.Frame], exts: list[w.Ext | None]):
             p_tail[t, s] = np.frombuffer(ep.tail, dtype=np.uint8)
             p_tail_len[t, s] = ep.tail_len
             if ex.v14 is not None:
+                v14_ok[t] = True
                 v14 = ex.v14[s]
                 p_deck_remaining[t, s] = v14.deck_remaining
                 p_hand_card_used[t, s] = v14.hand_card_used
@@ -190,6 +199,11 @@ def make_synthetic_v14_block(frames: list[w.Frame], exts: list[w.Ext | None]):
                 p_confusion_timer[t, s] = v14.confusion_timer
                 p_magic_potion_timer[t, s] = v14.magic_potion_timer
                 p_stopwatch_timer[t, s] = v14.stopwatch_timer
+                p_skill_levels_raw[t, s] = np.frombuffer(v14.skill_levels_raw, dtype=np.uint8)
+                p_charged_attack[t, s] = v14.charged_attack
+                p_red_hp[t, s] = v14.red_hp
+                p_flight_speed[t, s] = v14.flight_speed
+                p_flight_angle[t, s] = v14.flight_angle
                 p_melee_invul_timer[t, s] = v14.melee_invul_timer
                 p_grab_invul_timer[t, s] = v14.grab_invul_timer
                 p_projectile_invul_timer[t, s] = v14.projectile_invul_timer
@@ -237,9 +251,12 @@ def make_synthetic_v14_block(frames: list[w.Frame], exts: list[w.Ext | None]):
         p_frame_flags=p_frame_flags, p_attack_flags=p_attack_flags,
         p_hurt=p_hurt, p_attack=p_attack, p_attack_rot=p_attack_rot, p_attack_rot_box=p_attack_rot_box,
         p_card_cost=p_card_cost, p_tail=p_tail, p_tail_len=p_tail_len,
+        v14_ok=v14_ok, has_v14=bool(v14_ok.any()),
         p_deck_remaining=p_deck_remaining, p_hand_card_used=p_hand_card_used,
         p_has_spotlight=p_has_spotlight, p_confusion_timer=p_confusion_timer,
         p_magic_potion_timer=p_magic_potion_timer, p_stopwatch_timer=p_stopwatch_timer,
+        p_skill_levels_raw=p_skill_levels_raw, p_charged_attack=p_charged_attack,
+        p_red_hp=p_red_hp, p_flight_speed=p_flight_speed, p_flight_angle=p_flight_angle,
         p_melee_invul_timer=p_melee_invul_timer, p_grab_invul_timer=p_grab_invul_timer,
         p_projectile_invul_timer=p_projectile_invul_timer, p_superarmor_damage_taken=p_superarmor_damage_taken,
         p_skill_cancel_count=p_skill_cancel_count, p_skill_cancels_used=p_skill_cancels_used,
@@ -353,28 +370,19 @@ def test_broadened_66_44_dash_matcher_for_air_dashes():
 
 # ---- 2. Fair Actor-Local Single-Edge Interrupts -----------------------------------------------------------
 
-def test_should_interrupt_v14_three_edges_and_batch_parity():
+def test_should_interrupt_v14_five_edges_and_batch_parity():
     kn = knowledge()
-    wu_char, wu_act, wu_seq = None, None, None
-    for key, r in kn._row_of_key.items():
-        ch = (key >> 48) & 0xFFFF
-        ac = (key >> 32) & 0xFFFF
-        sq = (key >> 16) & 0xFFFF
-        if ch == 0 and ac in (197, 198, 199, 97, 98, 99) and r[P_LOOP] == 0 and r[P_TOTAL] >= 12:
-            if kn.wakeup_remaining_frames(ch, ac, sq, key & 0xFFFF, 0) >= 12:
-                wu_char, wu_act, wu_seq = ch, ac, sq
-                break
-    assert wu_act is not None
-    # Walk every non-looping sequence of this wakeup animation to cover trailing seq chains too
+    # Pick a char=0 wakeup action (197/198/199) that has BOTH non-final seq(s) AND a final non-looping seq >= 12f
+    wu_char, wu_act = 0, 197
+    final_seq = kn._wakeup_final_seq[(wu_char, wu_act)]
+    assert final_seq > 0  # Reimu 197 has seq 0, 1(loop), 2(final)
     all_seq_rows = sorted(
-        [( (key >> 16) & 0xFFFF, key & 0xFFFF, r) for key, r in kn._row_of_key.items()
-         if (key >> 32) == ((wu_char << 16) | wu_act) and r[P_LOOP] == 0],
+        [((key >> 16) & 0xFFFF, key & 0xFFFF, r) for key, r in kn._row_of_key.items()
+         if (key >> 32) == ((wu_char << 16) | wu_act)],
         key=lambda kv: (kv[0], kv[2][P_OFF]),
     )
     timeline = []
     for sq, ps, r in all_seq_rows:
-        if sq < wu_seq:
-            continue
         for sb in range(int(r[P_DUR])):
             timeline.append((sq, ps, sb))
 
@@ -382,37 +390,63 @@ def test_should_interrupt_v14_three_edges_and_batch_parity():
     f0 = w.Fighter(character=0, action=300)
     f1 = w.Fighter(character=0, action=300)
     e0, e1 = w.ExtFighter(frame_flags=0x00, hitstop=0), w.ExtFighter(frame_flags=0x20, hitstop=0)
-    assert interrupt_v14_reasons(f0, f1, e0, e1, 2, kn) == (True, False, False)
+    assert interrupt_v14_reasons(f0, f1, e0, e1, 2, kn) == (True, False, False, False, False)
     assert should_interrupt_v14(f1, f1, e1, e1, 2, kn) is False
 
     # 2. self_hitstop_end
     fb = w.Fighter(character=0, action=155)
-    assert interrupt_v14_reasons(fb, fb, w.ExtFighter(hitstop=4), w.ExtFighter(hitstop=3), 2, kn) == (False, True, False)
-    assert interrupt_v14_reasons(fb, fb, w.ExtFighter(hitstop=3), w.ExtFighter(hitstop=2), 2, kn) == (False, False, False)
+    assert interrupt_v14_reasons(fb, fb, w.ExtFighter(hitstop=4), w.ExtFighter(hitstop=3), 2, kn) == (False, True, False, False, False)
+    assert interrupt_v14_reasons(fb, fb, w.ExtFighter(hitstop=3), w.ExtFighter(hitstop=2), 2, kn) == (False, False, False, False, False)
     fa = w.Fighter(character=0, action=305)
-    assert interrupt_v14_reasons(fa, fa, w.ExtFighter(hitstop=1), w.ExtFighter(hitstop=0), 0, kn) == (False, True, False)
+    assert interrupt_v14_reasons(fa, fa, w.ExtFighter(hitstop=1), w.ExtFighter(hitstop=0), 0, kn) == (False, True, False, False, False)
     fi = w.Fighter(character=0, action=0)
     assert should_interrupt_v14(fi, fi, w.ExtFighter(hitstop=4), w.ExtFighter(hitstop=3), 2, kn) is False
 
-    # 3. self_wakeup_buffer_edge: fires strictly once at rem == K + 2
+    # 3. self_wakeup_buffer_edge: fires strictly ONCE on final non-looping seq of 197/198/199 (0 fires on 97/98 or non-final seqs!)
+    # Verify ZERO fires on KD action 97 across all its sequences
+    kd97_rows = sorted(
+        [((key >> 16) & 0xFFFF, key & 0xFFFF, r) for key, r in kn._row_of_key.items()
+         if (key >> 32) == ((wu_char << 16) | 97)],
+        key=lambda kv: (kv[0], kv[2][P_OFF]),
+    )
+    prev_f, prev_e = w.Fighter(character=wu_char, action=0), w.ExtFighter()
+    for sq, ps, r in kd97_rows:
+        for sb in range(int(r[P_DUR])):
+            cur_f = w.Fighter(character=wu_char, action=97, sequence=sq, pose=ps, sub=sb)
+            assert interrupt_v14_reasons(prev_f, cur_f, prev_e, prev_e, 2, kn).wakeup_buffer_edge is False
+            prev_f = cur_f
+
     for K in (0, 2, 4):
         fires = []
-        prev_f, prev_e = w.Fighter(character=wu_char, action=0), w.ExtFighter(frame_flags=0, hitstop=0)
+        prev_f, prev_e = w.Fighter(character=wu_char, action=97), w.ExtFighter(frame_flags=0, hitstop=0)
         for idx, (sq, ps, sb) in enumerate(timeline):
             cur_f = w.Fighter(character=wu_char, action=wu_act, sequence=sq, pose=ps, sub=sb)
             cur_e = w.ExtFighter(frame_flags=0, hitstop=0)
             r = interrupt_v14_reasons(prev_f, cur_f, prev_e, cur_e, K, kn)
-            if r[2]:
-                fires.append((idx, wakeup_remaining_frames_one(kn, wu_char, wu_act, sq, ps, sb)))
+            if r.wakeup_buffer_edge:
+                fires.append((sq, wakeup_remaining_frames_one(kn, wu_char, wu_act, sq, ps, sb)))
             prev_f, prev_e = cur_f, cur_e
-        assert len(fires) == 1 and fires[0][1] == K + 2
+        assert len(fires) == 1 and fires[0] == (final_seq, K + 2), f"K={K}: expected single final-seq fire, got {fires}"
 
-    # Batch == scalar parity
-    L = len(timeline) + 6
-    actions = np.array([300, 300, 155, 155, 155, 0] + [wu_act] * len(timeline), dtype=np.int64)
-    seqs = np.array([0] * 6 + [sq for sq, _, _ in timeline], dtype=np.int64)
-    poses = np.array([0] * 6 + [ps for _, ps, _ in timeline], dtype=np.int64)
-    subs = np.array([0] * 6 + [sb for _, _, sb in timeline], dtype=np.int64)
+    # 4. landing_act_10_enter
+    f_air = w.Fighter(character=0, action=9)
+    f_land = w.Fighter(character=0, action=10)
+    assert interrupt_v14_reasons(f_air, f_land, None, None, 0, kn) == (False, False, False, True, False)
+    assert interrupt_v14_reasons(f_land, f_land, None, None, 0, kn) == (False, False, False, False, False)
+
+    # 5. hitstun_entry_50_96
+    f_neu = w.Fighter(character=0, action=0)
+    f_hit = w.Fighter(character=0, action=65)
+    f_hit2 = w.Fighter(character=0, action=70)
+    assert interrupt_v14_reasons(f_neu, f_hit, None, None, 0, kn) == (False, False, False, False, True)
+    assert interrupt_v14_reasons(f_hit, f_hit2, None, None, 0, kn) == (False, False, False, False, False)
+
+    # Batch == scalar parity across all 5 edges
+    L = len(timeline) + 9
+    actions = np.array([300, 300, 155, 155, 155, 9, 10, 65, 0] + [wu_act] * len(timeline), dtype=np.int64)
+    seqs = np.array([0] * 9 + [sq for sq, _, _ in timeline], dtype=np.int64)
+    poses = np.array([0] * 9 + [ps for _, ps, _ in timeline], dtype=np.int64)
+    subs = np.array([0] * 9 + [sb for _, _, sb in timeline], dtype=np.int64)
     ffs = np.zeros(L, dtype=np.int64); ffs[1] = 0x20
     hs = np.zeros(L, dtype=np.int64); hs[2], hs[3], hs[4] = 5, 3, 2
     ef = np.zeros(L, dtype=np.int64)
@@ -594,7 +628,7 @@ def test_assemble_v14_mv_dual_hand_mask_delayed_op_cards_and_zero_ctde_leakage()
             river_mist_counter=-30, river_mist_speed=-2.0, spell_stop_counter=0,
         ),
     )
-    ep0 = w.ExtFighter(frame=5, frame_flags=0x20, card_count=3, card_gauge=200, skills=bytes([4, 2, 0, 1] + [0xFF] * 12))
+    ep0 = w.ExtFighter(frame=5, frame_flags=0x00, card_count=3, card_gauge=200, skills=bytes([4, 2, 0, 1] + [0xFF] * 12))
     ep1 = w.ExtFighter(frame=10, frame_flags=0x20, card_count=4, card_gauge=350, skills=bytes([1, 1, 1, 1] + [0xFF] * 12))
     cards_me = (100, 101, 200, 12, 65535)  # slot0=100(at lv4 cap!), slot1=101(upgrade lv2->3), slot2=spell, slot3=12(cost 0)
     cards_op_early = (100, 200, 13, 65535, 65535)
@@ -773,3 +807,456 @@ def test_delayed_ext_delays_v14_extension_fields():
     assert d_ready.v14[0].deck_remaining == 18 and d_ready.v14[1].deck_remaining == 19
     d_warm = delayed_ext(e1, None, side=0, ready=False)
     assert d_warm.v14[0].deck_remaining == 18 and d_warm.v14[1].deck_remaining == 0
+
+
+# ---- 6. V14 Audit Fixes: P0-3, P0-6, P0-8, P0-9, P0-10, P1-7, P2-1, P2-2, P2-4 ---------------------------
+
+def test_p0_3_crossup_extra_pend_macro_hold_and_guardrail_134():
+    # 1. gru_extra_v14 zeroes extra[:15] on face flip while keeping extra[15:] intact; batch == scalar parity
+    f_flip = w.Frame(seq=2, weather=21, players=(
+        w.Fighter(character=0, face=-1, kx=-1, ky=0, buttons=0x09),
+        w.Fighter(character=1, face=1),
+    ))
+    ex_no_flip = A14.gru_extra_v14(f_flip, 0, ext_ok=1.0, K=3, lag=6, prev_face=-1)
+    ex_flipped = A14.gru_extra_v14(f_flip, 0, ext_ok=1.0, K=3, lag=6, prev_face=1)
+    assert ex_no_flip[0, :9].sum() == 1.0 and ex_no_flip[0, 9] == 1.0 and ex_no_flip[0, 12] == 1.0
+    assert np.all(ex_flipped[0, :15] == 0.0)
+    assert ex_flipped[0, 15] == 1.0 and ex_flipped[0, A14.EXTRA_K0 + 3] == 1.0
+    assert ex_flipped[0, A14.EXTRA_LAG] == pytest.approx(6.0 / 8.0) and ex_flipped[0, A14.EXTRA_LAG_HI] == 1.0
+    batch_ex = A14.gru_extra_v14_batch([-1, -1], [0, 0], [0x09, 0x09], [-1, -1], [1.0, 1.0], [3, 3], [6, 6], [-1, 1])
+    np.testing.assert_array_equal(batch_ex[0], ex_no_flip[0])
+    np.testing.assert_array_equal(batch_ex[1], ex_flipped[0])
+
+    # 2. Pre-flip pend slots zeroed on crossup, post-flip slots preserved
+    frames = [
+        w.Frame(seq=t + 1, weather=21, match_state=2, players=(
+            w.Fighter(character=0, face=(1 if t < 3 else -1), x=400.0),
+            w.Fighter(character=1, face=(-1 if t < 3 else 1), x=500.0),
+        ))
+        for t in range(5)
+    ]
+    exts = [w.Ext(seq=t + 1, time=10 + t, flags=w.EXT_OBJ_V2) for t in range(5)]
+    blk = make_synthetic_v14_block(frames, exts)
+    pend = np.zeros((2, 8, 3), dtype=np.int64)
+    pend[:, 0] = (-1, 0, 0x01)
+    pend[:, 1] = (-1, 0, 0x02)
+    # At g_me=3 (flip frame): K=2 -> both j=0 (decided t=1, face=+1) and j=1 (decided t=2, face=+1) are pre-flip -> zeroed!
+    # At g_me=4 (1f post-flip): K=2 -> j=0 (decided t=2, face=+1) zeroed, j=1 (decided t=3, face=-1) kept!
+    xa = A14.assemble_v14(blk, [3, 4], [0, 0], g_opp=[3, 4], ready=[True, True], K=[2, 2], pend=pend)
+    c0, c1 = A14.pend_slot_col(0), A14.pend_slot_col(1)
+    assert xa["pend"][0, A14.pend_k_col(2)] == 1.0
+    assert np.all(xa["pend"][0, c0:c0 + 15] == 0.0) and np.all(xa["pend"][0, c1:c1 + 15] == 0.0)
+    assert np.all(xa["pend"][1, c0:c0 + 15] == 0.0) and xa["pend"][1, c1:c1 + 15].sum() > 0.0
+
+    # 3. Macro.tick Direct hold aborts on face flip (_hold_face defense-in-depth)
+    m = Macro(hold_durations=(1, 2, 3, 4), interruptible=True, v14_mode=True)
+    assert m.tick((4, 0, INTENT_DIRECT, 3), face=1) == (-1, 0, 0) and len(m.q) == 3
+    # Facing flips +1 -> -1 without calling maybe_interrupt -> Direct hold MUST abort and emit new action!
+    assert m.tick((5, 0x01, INTENT_DIRECT, 0), face=-1) == (1, 0, 0x01) and len(m.q) == 0
+
+    # 4. Guardrail #134: dir_onset_mask keeps face[t] (un-reacted crossup holding old world-back is NOT 3x onset!)
+    act = [0, 0, 0, 0]
+    kx = [-1, -1, -1, 1]  # t=1 face flips +1 -> -1; at t=1->2 human still holds kx=-1 (un-reacted!), at t=2->3 reacts kx=+1
+    ky = [0, 0, 0, 0]
+    btns = [0, 0, 0, 0]
+    face = [1, -1, -1, -1]
+    lbl = build_labels_v14_arrays(act, [0]*4, [0]*4, [0]*4, kx, ky, btns, face, char=0)
+    assert bool(lbl["dir_onset_mask"][1]) is False  # un-reacted mistake at t=1 (kx[1]==kx[2]==-1 under face[1]==-1)
+    assert bool(lbl["dir_onset_mask"][2]) is True   # real reaction at t=2 (kx[2]=-1 -> kx[3]=+1 under face[2]==-1)
+
+
+def test_p0_6_rotated_hurt_boxes_normalized_no_negative_height_or_vert_inversion():
+    from soku_ai.features_v13 import geometry as GEO
+    # Inverted screen hurt box (top=-10 > bottom=-120 AND left=450 > right=370)
+    ep_rot = w.ExtFighter(
+        n_hurt=1, hurt=((450, -10, 370, -120), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
+        n_attack=1, attack=((380, -100, 440, -20), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
+    )
+    f = w.Frame(seq=1, weather=21, match_state=2, players=(
+        w.Fighter(character=0, face=1, x=410.0, y=50.0, action=214),
+        w.Fighter(character=1, face=-1, x=420.0, y=50.0, action=301),
+    ))
+    e = w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2, players=(ep_rot, ep_rot))
+    blk = make_synthetic_v14_block([f], [e])
+    xa = A14.assemble_v14(blk, [0], [0], g_opp=[0], ready=[True])
+    fcol = {n: i for i, n in enumerate(A14.FIGHTER_COLS_V14)}
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+    assert xa["self"][0, fcol["hurt_w"]] == pytest.approx(80.0 / 128.0)
+    assert xa["self"][0, fcol["hurt_h"]] == pytest.approx(110.0 / 128.0)
+    assert xa["rel"][0, rcol["v_hurt_top_d"]] > xa["rel"][0, rcol["v_hurt_bot_d"]]
+    # Fighter box overlap: boxes clearly overlap -> signed distance MUST be < 0 in both batch and scalar!
+    fb_one = GEO.fighter_box_features_one(ep_rot, ep_rot)
+    fb_bat = GEO.fighter_box_features(GEO.fighter_box_arrays([ep_rot]), GEO.fighter_box_arrays([ep_rot]))[0]
+    assert fb_one[2] < 0.0 and fb_one[5] < 0.0
+    np.testing.assert_allclose(fb_bat, fb_one, atol=1e-9)
+
+
+def test_p0_8_usable_now_and_cancellable_window_shot_jump_and_suwako_207():
+    # Suwako (char=19) air-only spell 207: grounded usable_now==0, airborne usable_now==1;
+    # Shot attack 410 (hitstop=0, ff=0x41) and jump startup 8 (ff=0x1004) both legal!
+    ep_shot = w.ExtFighter(frame_flags=0x41, hitstop=0, card_count=5, card_gauge=0)
+    ep_jmp = w.ExtFighter(frame_flags=0x1004, hitstop=0, card_count=5, card_gauge=0)
+    ep_idle = w.ExtFighter(frame_flags=0x20, hitstop=0, card_count=5, card_gauge=0)
+    # Suwako cards: 207 (air-only spell), 200 (ground spell), 100 (skill)
+    frames = [
+        w.Frame(seq=1, weather=21, match_state=2, players=(
+            w.Fighter(character=19, face=1, y=0.0, action=0, cards=(207, 200, 100, 100, 100)),
+            w.Fighter(character=0, face=-1),
+        )),
+        w.Frame(seq=2, weather=21, match_state=2, players=(
+            w.Fighter(character=19, face=1, y=80.0, action=0, cards=(207, 200, 100, 100, 100)),
+            w.Fighter(character=0, face=-1),
+        )),
+        w.Frame(seq=3, weather=21, match_state=2, players=(
+            w.Fighter(character=19, face=1, y=0.0, action=410, cards=(207, 200, 100, 100, 100)),
+            w.Fighter(character=0, face=-1),
+        )),
+        w.Frame(seq=4, weather=21, match_state=2, players=(
+            w.Fighter(character=19, face=1, y=0.0, action=8, cards=(207, 200, 100, 100, 100)),
+            w.Fighter(character=0, face=-1),
+        )),
+    ]
+    exts = [
+        w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2, players=(ep_idle, ep_idle)),
+        w.Ext(seq=2, time=2, flags=w.EXT_OBJ_V2, players=(ep_idle, ep_idle)),
+        w.Ext(seq=3, time=3, flags=w.EXT_OBJ_V2, players=(ep_shot, ep_idle)),
+        w.Ext(seq=4, time=4, flags=w.EXT_OBJ_V2, players=(ep_jmp, ep_idle)),
+    ]
+    blk = make_synthetic_v14_block(frames, exts)
+    xa = A14.assemble_v14(blk, [0, 1, 2, 3], [0, 0, 0, 0], g_opp=[0, 1, 2, 3], ready=[True] * 4)
+    ucol = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("usable_now")
+    assert xa["card_slots"][0, 0, ucol] == 0.0  # Suwako 207 grounded -> NOT usable!
+    assert xa["card_slots"][1, 0, ucol] == 1.0  # Suwako 207 airborne -> usable!
+    assert xa["card_slots"][2, 1, ucol] == 1.0 and xa["card_slots"][2, 2, ucol] == 1.0  # 410 shot cancel legal!
+    assert xa["card_slots"][2, 0, ucol] == 0.0  # Suwako 207 still air-only on grounded 410!
+    assert xa["card_slots"][3, 0, ucol] == 1.0  # Jump-startup act=8 allows air-legal Suwako 207!
+    cm = cancellable_window_mask_batch([0, 70, 410, 8], [0x20, 0x00, 0x41, 0x1004], [0, 0, 0, 0], [True] * 4)
+    assert cm.tolist() == [True, False, True, True]
+
+
+def test_p0_9_shift_labels_v14_for_K_alignment_and_double_shift_guard():
+    L = 12
+    act = np.zeros(L + 1, dtype=np.int64)
+    seq = np.zeros(L + 1, dtype=np.int64)
+    pose = np.zeros(L + 1, dtype=np.int64)
+    sub = np.zeros(L + 1, dtype=np.int64)
+    kx = np.zeros(L + 1, dtype=np.int64)
+    ky = np.zeros(L + 1, dtype=np.int64)
+    btns = np.zeros(L + 1, dtype=np.int64)
+    face = np.array([1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1], dtype=np.int64)
+    kx[7] = 1; btns[7] = BIT_D | BIT_SP  # execution frame u=6 (face[6]=-1, decision at t=3 had face[3]=+1!)
+    act[6] = 10  # landing interrupt at execution frame u=6
+
+    lab0 = build_labels_v14_arrays(act, seq, pose, sub, kx, ky, btns, face, char=0, K=0)
+    lab3_a = shift_labels_v14_for_K(lab0, face, 3)
+    lab3_b = build_labels_v14_arrays(act, seq, pose, sub, kx, ky, btns, face, char=0, K=3)
+    for k in ("intent", "dir", "chord", "use_d", "skill_bc", "hold", "sup", "h_sup", "intr", "intr_v14_self"):
+        np.testing.assert_array_equal(lab3_a[k], lab3_b[k], err_msg=f"K=3 mismatch on {k}")
+    # Decision t=3 targets execution u=6: intent=UseCard, intr shifted identically, dir projected with face[3]=+1!
+    assert lab3_a["intent"][3] == INTENT_USE_CARD and lab3_a["intr"][3] == lab0["intr"][6]
+    wd, _, _, _ = decode_v14_action(lab3_a["intent"][3], lab3_a["dir"][3], 0, lab3_a["use_d"][3], 0, 0, int(face[3]))
+    assert DIR[wd] == (1, 0)  # matches kx[7]=+1 world key!
+    # Tail t >= L - 3 masked out
+    assert not lab3_a["sup"][L - 3 :].any() and not lab3_a["h_sup"][L - 3 :].any()
+    # Guard against accidental double-shifting
+    with pytest.raises(ValueError, match="already shifted"):
+        shift_labels_v14_for_K(lab3_a, face, 2)
+
+
+def test_p0_10_p1_7_p2_1_p2_2_p2_4_features_and_causal_opp_hud():
+    from soku_ai import rewards as REW
+
+    # Rewards P0-10 grab vs knockdown
+    assert REW.is_grabbed(100) and REW.is_grabbed(102) and REW.is_grabbed(107)
+    assert REW.is_hitstun_chaseable(102) and REW.is_hitstun_chaseable(107)
+    assert not REW.is_knockdown(102) and not REW.is_knockdown(100) and REW.is_knockdown(97)
+
+    # Sprinkle skill_levels_raw (+0x6A4) -> Lv4 cap; card_gauge=530 clipped to 1.0; new ExtPlayerV14 fields;
+    # P1-7 causal opp HUD; P2-1 smooth stationary wall geo_eta; P2-2 guard_requirement_v14!
+    v14_p0 = w.ExtPlayerV14(
+        deck_remaining=12, hand_card_used=3,
+        skill_levels_raw=bytes([4, 4, 1, 0] + [0] * 12),  # slot 1 boosted base 2 -> eff 4 (Sprinkle!)
+        charged_attack=1, red_hp=6500, flight_speed=12.0, flight_angle=-90.0,
+    )
+    ep0 = w.ExtFighter(frame_flags=0x20, card_count=4, card_gauge=530, skills=bytes([2, 2, 0, 1] + [0xFF] * 12))
+    ep1 = w.ExtFighter(frame_flags=0x20, card_count=3, card_gauge=520, skills=bytes([1, 1, 1, 1] + [0xFF] * 12))
+    wall_obj = w.ExtObject(
+        id=7001, x=520.0, y=40.0, vx=0.0, vy=0.0, frame=5, image=100,
+        frame_flags=0, attack_flags=0x10,  # bit4 = unblockable!
+        action=849, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0,
+        active=1, attack=((500, -100, 540, -20),), collision_type=0, collision_limit=1,
+    )
+    crush_obj = w.ExtObject(
+        id=7002, x=200.0, y=40.0, vx=0.0, vy=0.0, frame=5, image=101,
+        frame_flags=0, attack_flags=0x80000,  # bit19 = guardCrush!
+        action=850, hp=0, hitstop=0, direction=1, n_attack=1, n_hurt=0,
+        active=1, attack=((180, -100, 220, -20),), collision_type=0, collision_limit=1,
+    )
+    f0 = w.Frame(seq=1, weather=21, match_state=2, players=(
+        w.Fighter(character=5, face=1, x=400.0, y=0.0, action=107, untech=0, cards=(100, 101, 200, 12, 65535)),
+        w.Fighter(character=3, face=-1, x=700.0, y=0.0, action=88, hp=9000, spirit=800, hits=1),
+    ))
+    f1 = w.Frame(seq=2, weather=21, match_state=2, players=(
+        w.Fighter(character=5, face=1, x=400.0, y=0.0, action=97, untech=16384, cards=(100, 101, 200, 12, 65535)),
+        # Opponent HUD changed drastically on frame 1 (g_me=1), MUST NOT leak when g_opp=0!
+        w.Fighter(character=3, face=-1, x=700.0, y=0.0, action=0, hp=2000, spirit=50, hits=12),
+    ))
+    e0 = w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep0, ep1),
+               objects=((), (wall_obj, crush_obj)), v14=(v14_p0, w.ExtPlayerV14()))
+    e1 = w.Ext(seq=2, time=2, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep0, ep1),
+               objects=((), (wall_obj, crush_obj)), v14=(v14_p0, w.ExtPlayerV14()))
+    blk = make_synthetic_v14_block([f0, f1], [e0, e1])
+    xa = A14.assemble_v14(blk, [0, 1], [0, 0], g_opp=[0, 0], ready=[True, True])
+    fcol = {n: i for i, n in enumerate(A14.FIGHTER_COLS_V14)}
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+
+    # Frame 0: me act=107 -> is_grabbed=1, is_hard_kd=0; opp act=88 -> is_hard_kd=1
+    assert xa["self"][0, fcol["is_grabbed"]] == 1.0 and xa["self"][0, fcol["is_hard_kd"]] == 0.0
+    assert xa["opp"][0, fcol["is_hard_kd"]] == 1.0
+    # Frame 1: me act=97 & untech=16384 -> is_soft_kd=1 AND is_hard_kd=1
+    assert xa["self"][1, fcol["is_soft_kd"]] == 1.0 and xa["self"][1, fcol["is_hard_kd"]] == 1.0
+    # New ExtPlayerV14 P2-4 fields
+    assert xa["self"][0, fcol["charged_attack"]] == 1.0
+    assert xa["self"][0, fcol["red_hp"]] == pytest.approx(0.65)
+    assert xa["self"][0, fcol["flight_speed"]] == pytest.approx(12.0 / 20.0)
+    assert xa["self"][0, fcol["flight_angle"]] == pytest.approx(-90.0 / 180.0)
+    # Sprinkle skill_levels_raw -> skill_lv0/1 == 1.0 AND card slot 0/1 at_lv4_cap == 1.0
+    at_lv4 = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("at_lv4_cap")
+    assert xa["self"][0, fcol["skill_lv0"]] == 1.0 and xa["self"][0, fcol["skill_lv1"]] == 1.0
+    assert xa["card_slots"][0, 0, at_lv4] == 1.0 and xa["card_slots"][0, 1, at_lv4] == 1.0
+    # card_gauge=530 clipped -> my_gauge == 1.0, my_gauge_rem == 0.0 (never negative!)
+    assert xa["card_global"][0, 0] == 1.0 and xa["card_global"][0, 2] == 0.0
+    assert xa["card_global"][0, 4] == 1.0 and xa["card_global"][0, 6] == 0.0
+    # P1-7 causal opp HUD: at g_me=1, g_opp=0, opp hp/spirit/hits MUST come from f0 (9000, 800, 1), NOT f1 (2000, 50, 12)!
+    assert xa["opp"][1, fcol["hp"]] == pytest.approx(0.9)
+    assert xa["opp"][1, fcol["spirit"]] == pytest.approx(0.8)
+    assert xa["rel"][1, rcol["opp_spirit_lt200"]] == 0.0
+    assert xa["rel"][1, rcol["opp_combo_hits"]] == pytest.approx(1.0 / 30.0)
+    # P2-1 smooth stationary wall geo_eta: wall_obj at edge=100px (<240, closing=0) -> eta=100/12 -> scaled > 0.8!
+    eta_col = A14.OBJ_COLS_V14.index("geo_eta")
+    melee_col = A14.OBJ_COLS_V14.index("obj_is_melee_ever")
+    assert xa["obj_e"][0, 0, eta_col] == pytest.approx(1.0 - (100.0 / 12.0) / 60.0, abs=1e-4)
+    assert xa["obj_e"][0, 0, melee_col] == 1.0  # Alice 3|849 obj_is_melee_ever == 1.0!
+    # P2-2 guard_requirement_v14: near solid cell has unblockable wall_obj (2.0); behind solid cell has crush_obj (1.5)!
+    assert xa["rel"][0, rcol["near_solid_guard_req"]] == pytest.approx(2.0)
+    assert xa["rel"][0, rcol["behind_solid_guard_req"]] == pytest.approx(1.5)
+
+
+def test_addendum_b_usable_now_guard_only_system_cards_and_guard_recovery():
+    """Addendum B + #148:
+      - CARD_STATIC_DIM==62, CARD_SLOT_DIM==76, OBJ_DIM==69, REL_DIM_V14==78.
+      - Guard-only cards (12 Yoi-goshi & 13 Feather Robe) usable_now==1 ONLY in in_block (150..166),
+        strictly 0 in in_wu (even though 13 has invincible=1!), can_act, in_hs_atk, in_shot_cancel, in_jump_start.
+      - Final actionable guard-recovery (act=150, ff=0x20) allows BOTH guard_ok (12/13) AND normal ground cards (0, 16, 100).
+      - System cards (kind==0) respect CARD_HAS_GROUND_ACT_V14 & CARD_HAS_AIR_ACT_V14 (ground-only -> 0 when airborne or jump-start).
+      - Skills (kind==1) stay ground+air usable.
+      - Suwako 207 (air-only invul spell) strictly 0 on ground wakeup 197.
+      - Exact parity across assemble_v14, LiveV14.features, and card-aware cancellable_window_mask_batch."""
+    from soku_ai.live_v14 import LiveV14
+
+    assert A14.CARD_STATIC_DIM == 62 and A14.CARD_SLOT_DIM == 76
+    assert A14.OBJ_DIM == 69 and A14.REL_DIM_V14 == 78
+    assert A14.GROUP_DIMS["card_slots"] == 76 and A14.GROUP_DIMS["obj"] == 69 and A14.GROUP_DIMS["rel"] == 78
+    assert A14.CRITIC_GROUP_DIMS["card_slots"] == 76 and A14.CRITIC_GROUP_DIMS["obj"] == 69 and A14.CRITIC_GROUP_DIMS["rel"] == 78
+
+    hand = (12, 13, 0, 16, 100)  # Yoi-goshi, Feather Robe, Spirit Strike Orb, Frozen Frog, Skill 100
+    # 8 contexts: (act, ff, hs, y, expected_usable_5)
+    ctxs = [
+        (155, 0x00,   0,  0.0, [1.0, 1.0, 0.0, 0.0, 0.0]),  # 0: true blockstun -> ONLY guard_ok (12, 13)
+        (150, 0x20,   0,  0.0, [1.0, 1.0, 1.0, 1.0, 1.0]),  # 1: final guard recovery (#148) -> guard_ok | normal_ok
+        (197, 0x00,   0,  0.0, [0.0, 0.0, 1.0, 0.0, 0.0]),  # 2: ground wakeup -> 12/13 strictly 0 (even 13 invul!), 0=1
+        (0,   0x20,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 3: grounded neutral -> 12/13 strictly 0, sys/skill=1
+        (0,   0x20,   0, 80.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 4: airborne neutral -> sys air=0, skill air=1
+        (301, 0x00,   5,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 5: grounded hitstop cancel -> 12/13=0, sys/skill=1
+        (410, 0x41,   0,  0.0, [0.0, 0.0, 1.0, 1.0, 1.0]),  # 6: grounded shot cancel -> 12/13=0, sys/skill=1
+        (8,   0x1004, 0,  0.0, [0.0, 0.0, 0.0, 0.0, 1.0]),  # 7: jump startup -> air_ok only -> skill=1, sys=0
+    ]
+    frames, exts = [], []
+    for i, (act, ff, hs, y, _) in enumerate(ctxs):
+        frames.append(w.Frame(seq=i + 1, weather=21, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=y, action=act, cards=hand),
+            w.Fighter(character=19, face=-1, x=700.0, y=0.0, action=197, cards=(207, 13, 0, 100, 100)),
+        )))
+        exts.append(w.Ext(
+            seq=i + 1, time=i + 1, flags=w.EXT_OBJ_V2 | w.EXT_V14,
+            players=(
+                w.ExtFighter(frame_flags=ff, hitstop=hs, card_count=5, card_gauge=0),
+                w.ExtFighter(frame_flags=0x00, hitstop=0, card_count=5, card_gauge=0),
+            ),
+            v14=(w.ExtPlayerV14(), w.ExtPlayerV14()),
+        ))
+
+    blk = make_synthetic_v14_block(frames, exts)
+    idx = list(range(len(ctxs)))
+    xa = A14.assemble_v14(blk, idx, [0] * len(ctxs), g_opp=idx, ready=[True] * len(ctxs))
+    ucol = A14.CARD_STATIC_DIM + A14.CARD_DYN_COLS.index("usable_now")
+
+    lv = LiveV14()
+    lv.new_segment()
+    for i, (act, ff, hs, y, exp) in enumerate(ctxs):
+        lv.push(frames[i], exts[i])
+        xl = lv.features(0, lag=0, K=0, pending=())
+        got_b = xa["card_slots"][i, :5, ucol].tolist()
+        got_l = xl["card_slots"][0, :5, ucol].tolist()
+        assert got_b == exp, f"ctx {i} (act={act},ff={hex(ff)},y={y}): batch {got_b} != {exp}"
+        assert got_l == exp, f"ctx {i} (act={act},ff={hex(ff)},y={y}): live {got_l} != {exp}"
+        np.testing.assert_allclose(xl["card_slots"][0], xa["card_slots"][i], atol=0.0)
+        # Card-aware cancellable_window_mask_batch parity for every card in hand!
+        cm = cancellable_window_mask_batch(
+            [act] * 5, [ff] * 5, [hs] * 5, [True] * 5, char=[5] * 5, card_id=list(hand), y=[y] * 5,
+        )
+        assert cm.astype(float).tolist() == exp, f"ctx {i} card-aware cancel mask mismatch"
+
+    # Suwako (char=19) air-only invul spell 207 & guard-only 13 strictly 0 on ground wakeup 197, while 0 (Spirit Strike) is 1!
+    assert xa["card_slots"][0, 5, ucol] == 0.0  # opp slot0 = Suwako 207 on ground wakeup 197 -> 0.0!
+    assert xa["card_slots"][0, 6, ucol] == 0.0  # opp slot1 = Feather Robe 13 on ground wakeup 197 -> 0.0!
+    assert xa["card_slots"][0, 7, ucol] == 1.0  # opp slot2 = Spirit Strike Orb 0 on ground wakeup 197 -> 1.0!
+
+
+def test_addendum_b_opp_rel_obj_geometry_own_setup_pb_summary_and_zero_ctde_leakage():
+    """Addendum B:
+      - 4-dim causal opp-relative object geometry (OBJ_DIM=69): exact values, zero on ~opp_known & active==0,
+        strictly uses delayed g_opp in Actor vs lag=0 in Critic (zero future/CTDE leakage).
+      - PB own-setup admission (PPE.own_setup_mask/one) puts Alice (3|805,817,858), Komachi (12|827,855,821,861),
+        Suwako (19|805,811) into PB tier 0 ahead of >32 decorative own particles, sorted by dist_to_opp when opp_known.
+      - 5-dim causal Own-Setup Summary in `rel` (REL_DIM_V14=78): own_setup_count works even when ~opp_known;
+        opp-relative counts & nearest dx/dy/near strictly gated on opp_known & delayed g_opp in Actor.
+      - Exact 0.00e+00 parity between assemble_v14 and LiveV14.features (and Critic!)."""
+    import math
+    from soku_ai.features_v13 import geometry as GEO
+    from soku_ai.live_v14 import LiveV14
+
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+    ocol = {n: i for i, n in enumerate(A14.OBJ_COLS_V14)}
+    assert ocol["opp_dx_ego"] == 65 and ocol["opp_dy"] == 66 and ocol["opp_dist"] == 67 and ocol["opp_near"] == 68
+    assert rcol["own_setup_count"] == 73 and rcol["nearest_own_setup_opp_near"] == 77
+
+    # 35 decorative own particles (action=899, na=0, nh=0, hp=0, ff=0, af=0) placed right on top of self (small edge!)
+    decor = [
+        w.ExtObject(
+            id=100 + j, x=300.0 + j * 1.0, y=10.0, vx=0.0, vy=0.0, frame=3, image=10,
+            frame_flags=0, attack_flags=0, action=899, hp=0, hitstop=0, direction=1,
+            n_attack=0, n_hurt=0, active=1, collision_type=0, collision_limit=0,
+        )
+        for j in range(35)
+    ]
+    # 3 Alice own carriers at different distances to delayed opp (x=900, y=0) vs lag=0 opp (x=420, y=0):
+    #   far_doll  at x=350 (closest to self x=300, closest to lag=0 opp x=420, FAR from delayed opp x=900!)
+    #   mid_blast at x=700 (200px from delayed opp -> within 250px!)
+    #   near_mark at x=860, y=80 (closest to delayed opp x=900, y_body=50 -> odist=50px!)
+    #   dead_doll active=0 at x=900 (MUST NOT count in own_setup_count, opp_geo MUST be 0!)
+    alice_objs = tuple(decor) + (
+        w.ExtObject(id=501, x=350.0, y=50.0, vx=0.0, vy=0.0, frame=5, image=308, frame_flags=0,
+                    attack_flags=0x42000E, action=805, hp=0, hitstop=0, direction=1,
+                    n_attack=0, n_hurt=0, active=1, collision_type=0, collision_limit=0),
+        w.ExtObject(id=502, x=700.0, y=50.0, vx=0.0, vy=0.0, frame=5, image=337, frame_flags=0,
+                    attack_flags=0, action=817, hp=0, hitstop=0, direction=1,
+                    n_attack=0, n_hurt=0, active=1, collision_type=0, collision_limit=1),
+        w.ExtObject(id=503, x=860.0, y=80.0, vx=0.0, vy=0.0, frame=5, image=314, frame_flags=0,
+                    attack_flags=0, action=858, hp=0, hitstop=0, direction=1,
+                    n_attack=0, n_hurt=0, active=1, collision_type=0, collision_limit=0),
+        w.ExtObject(id=504, x=900.0, y=50.0, vx=0.0, vy=0.0, frame=5, image=314, frame_flags=0,
+                    attack_flags=0, action=858, hp=0, hitstop=0, direction=1,
+                    n_attack=0, n_hurt=0, active=0, collision_type=0, collision_limit=0),
+    )
+    ep = w.ExtFighter(frame=5, frame_flags=0x20, card_count=3)
+    # Frame 0: opp at x=900, y=0; Frame 1: opp teleports to x=420, y=0 (tests delayed g_opp=0 vs lag=0 Critic!)
+    f0 = w.Frame(seq=1, weather=21, match_state=2, players=(
+        w.Fighter(character=3, face=1, x=300.0, y=0.0, action=0),
+        w.Fighter(character=0, face=-1, x=900.0, y=0.0, action=0),
+    ))
+    f1 = w.Frame(seq=2, weather=21, match_state=2, players=(
+        w.Fighter(character=3, face=1, x=300.0, y=0.0, action=0),
+        w.Fighter(character=0, face=-1, x=420.0, y=0.0, action=0),
+    ))
+    e0 = w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep),
+               objects=(alice_objs, ()), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+    e1 = w.Ext(seq=2, time=2, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep),
+               objects=(alice_objs, ()), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+    blk = make_synthetic_v14_block([f0, f1], [e0, e1])
+
+    # Case 1: Actor at g_me=1, g_opp=0, ready=True -> MUST use delayed opp (x=900, y=0), NOT lag=0 (x=420)!
+    xa = A14.assemble_v14(blk, [1], [0], g_opp=[0], ready=[True])
+    # Case 2: Actor at g_me=1, ready=False (~opp_known) -> own_setup_count == 3/8, opp-rel fields strictly 0.0!
+    xa_unk = A14.assemble_v14(blk, [1], [0], g_opp=[0], ready=[False])
+    # Case 3: Critic at g_me=1 (lag=0) -> sees lag=0 opp (x=420, y=0), so far_doll (x=350) is now nearest!
+    xc = A14.assemble_critic_v14(blk, [1], [0])
+
+    # LiveV14 parity for all 3 cases
+    lv = LiveV14()
+    lv.new_segment()
+    lv.push(f0, e0)
+    lv.push(f1, e1)
+    la = lv.features(0, lag=1, K=0, pending=())
+    la_unk = lv.features(0, lag=5, K=0, pending=())  # len(seg)=2 <= 5 -> ready=False!
+    lc = lv.critic_features(0)
+    for k in xa:
+        if k == "slow_evt":
+            continue
+        np.testing.assert_allclose(la[k], xa[k], atol=0.0, err_msg=f"Actor parity mismatch on {k}")
+        np.testing.assert_allclose(la_unk[k], xa_unk[k], atol=0.0, err_msg=f"~opp_known parity mismatch on {k}")
+    for k in xc:
+        np.testing.assert_allclose(lc[k], xc[k], atol=0.0, err_msg=f"Critic parity mismatch on {k}")
+
+    # Verify Actor delayed g_opp=0 (x=900, y=0, body_y=50):
+    #   PB slot 0 MUST be near_mark (860, 80 -> odist=50), slot 1 = mid_blast (700, 50 -> odist=200), slot 2 = far_doll (350, 50 -> odist=550)!
+    od0 = math.hypot(860.0 - 900.0, 80.0 - (0.0 + GEO.BODY_DY))
+    od1 = math.hypot(700.0 - 900.0, 50.0 - (0.0 + GEO.BODY_DY))
+    od2 = math.hypot(350.0 - 900.0, 50.0 - (0.0 + GEO.BODY_DY))
+    assert xa["obj_b"][0, 0, ocol["opp_dist"]] == pytest.approx(od0 / A14.X_MAX, abs=1e-5)
+    assert xa["obj_b"][0, 1, ocol["opp_dist"]] == pytest.approx(od1 / A14.X_MAX, abs=1e-5)
+    assert xa["obj_b"][0, 2, ocol["opp_dist"]] == pytest.approx(od2 / A14.X_MAX, abs=1e-5)
+    assert xa["obj_b"][0, 0, ocol["opp_dx_ego"]] == pytest.approx((860.0 - 900.0) / A14.X_MAX, abs=1e-5)
+    assert xa["obj_b"][0, 0, ocol["opp_dy"]] == pytest.approx((80.0 - GEO.BODY_DY) / 1000.0, abs=1e-5)
+    assert xa["obj_b"][0, 0, ocol["opp_near"]] == pytest.approx(1.0 - od0 / 250.0, abs=1e-5)
+    # 5-dim own-setup summary in Actor `rel`: count=3/8, near_count=2/4 (od0=50 & od1=200 < 250), nearest=near_mark!
+    assert xa["rel"][0, rcol["own_setup_count"]] == pytest.approx(3.0 / 8.0)
+    assert xa["rel"][0, rcol["own_setup_near_opp_count"]] == pytest.approx(2.0 / 4.0)
+    assert xa["rel"][0, rcol["nearest_own_setup_opp_dx"]] == pytest.approx((860.0 - 900.0) / A14.X_MAX, abs=1e-5)
+    assert xa["rel"][0, rcol["nearest_own_setup_opp_dy"]] == pytest.approx((80.0 - GEO.BODY_DY) / 1000.0, abs=1e-5)
+    assert xa["rel"][0, rcol["nearest_own_setup_opp_near"]] == pytest.approx(1.0 - od0 / 250.0, abs=1e-5)
+
+    # Verify ~opp_known: own_setup_count == 3/8 STILL available, ALL opp-relative obj cols & summary cols strictly 0.0!
+    assert xa_unk["rel"][0, rcol["own_setup_count"]] == pytest.approx(3.0 / 8.0)
+    assert xa_unk["rel"][0, rcol["own_setup_near_opp_count"]] == 0.0
+    assert xa_unk["rel"][0, rcol["nearest_own_setup_opp_dx"]] == 0.0
+    assert xa_unk["rel"][0, rcol["nearest_own_setup_opp_dy"]] == 0.0
+    assert xa_unk["rel"][0, rcol["nearest_own_setup_opp_near"]] == 0.0
+    assert np.all(xa_unk["obj_b"][0, :, 65:69] == 0.0)
+
+    # Verify Critic lag=0 sees x=420 -> far_doll (x=350, y=50) is now slot 0 & nearest!
+    od_c = math.hypot(350.0 - 420.0, 50.0 - (0.0 + GEO.BODY_DY))
+    assert xc["rel"][0, rcol["own_setup_near_opp_count"]] == pytest.approx(1.0 / 4.0)
+    assert xc["rel"][0, rcol["nearest_own_setup_opp_dx"]] == pytest.approx((350.0 - 420.0) / A14.X_MAX, abs=1e-5)
+    assert xc["obj_b"][0, 0, ocol["opp_dist"]] == pytest.approx(od_c / A14.X_MAX, abs=1e-5)
+
+    # Verify Komachi (12|827,855,821,861) & Suwako (19|805,811) own carriers also enter PB tier 0 + count!
+    for ch, objs_c, exp_cnt in (
+        (12, (
+            w.ExtObject(id=601, x=750.0, y=50.0, frame=5, image=223, frame_flags=1, attack_flags=0, action=827, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=602, x=800.0, y=50.0, frame=5, image=223, frame_flags=1, attack_flags=0, action=855, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=603, x=820.0, y=50.0, frame=5, image=311, frame_flags=1, attack_flags=0, action=821, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=604, x=840.0, y=50.0, frame=5, image=311, frame_flags=1, attack_flags=0, action=861, active=1, collision_type=0, collision_limit=0),
+        ), 4),
+        (19, (
+            w.ExtObject(id=701, x=780.0, y=50.0, frame=5, image=642, frame_flags=0, attack_flags=0x41000F, action=805, active=1, collision_type=0, collision_limit=0),
+            w.ExtObject(id=702, x=860.0, y=50.0, frame=5, image=154, frame_flags=1, attack_flags=0, action=811, active=1, collision_type=0, collision_limit=0),
+        ), 2),
+    ):
+        fc = w.Frame(seq=1, weather=21, match_state=2, players=(
+            w.Fighter(character=ch, face=1, x=300.0, y=0.0, action=0),
+            w.Fighter(character=0, face=-1, x=900.0, y=0.0, action=0),
+        ))
+        ec = w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ep, ep),
+                   objects=(tuple(decor) + objs_c, ()), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+        bc = make_synthetic_v14_block([fc], [ec])
+        xb = A14.assemble_v14(bc, [0], [0], g_opp=[0], ready=[True])
+        lvc = LiveV14(); lvc.new_segment(); lvc.push(fc, ec)
+        xlc = lvc.features(0, lag=0, K=0, pending=())
+        assert xb["rel"][0, rcol["own_setup_count"]] == pytest.approx(exp_cnt / 8.0)
+        assert xb["rel"][0, rcol["own_setup_near_opp_count"]] == pytest.approx(exp_cnt / 4.0)
+        # All exp_cnt setups MUST survive in PB slots 0..exp_cnt-1 despite 35 decorative objects!
+        assert np.all(xb["obj_b"][0, :exp_cnt, ocol["opp_near"]] > 0.0)
+        for k in xb:
+            np.testing.assert_allclose(xlc[k], xb[k], atol=0.0, err_msg=f"char={ch} live parity mismatch on {k}")
+

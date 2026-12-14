@@ -53,16 +53,16 @@ class Frame:
 # packet has time F is the state at the start of frame F, the same instant a snapshot of frame F holds. When giuroll
 # raises its delay during a rollback, a frame packet can repeat the previous packet's time with a corrected state.
 # ExtHead.flags bit 4 (EXT_V14 = 0x10): appended at the end of the kind-6 payload (after object records, and after
-# ExtNet / ExtConfirmed when present), two fixed-size ExtPlayerV14 records [P1, P2] (51 bytes each, 102 bytes total).
-# Carries V14 Actor-fair HUD/visual/skill fields plus CTDE Critic-only internal timers (clearly separated; Actor must
-# NEVER read CTDE-only fields). Older packets without EXT_V14 decode with Ext.v14 = None.
+# ExtNet / ExtConfirmed when present), two fixed-size ExtPlayerV14 records [P1, P2] (62 bytes each, 124 bytes total).
+# Carries V14 Actor-fair HUD/visual/skill/flight/charge fields plus CTDE Critic-only internal timers (clearly
+# separated; Actor must NEVER read CTDE-only fields). Older packets without EXT_V14 decode with Ext.v14 = None.
 EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 256, 0x01, 0x02
 EXT_CONFIRMED, EXT_TRUNCATED, EXT_V14, CONFIRMED_KIND = 0x04, 0x08, 0x10, 7
 EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14 = map(Struct, (
     "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i", "<4BH2B", "<IB",
-    "<3Bhfh16s3hiB5Bhfh"))
+    "<3Bhfh16sBh2f3hiB5Bhfh"))
 assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14)] == [
-    16, 528, 48, 56, 16, 8, 5, 51]
+    16, 528, 48, 56, 16, 8, 5, 62]
 EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
 EXT_MAX = (EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size)
            + EXT_NETB.size + EXT_CONFB.size + 2*EXT_PLAYER_V14.size)
@@ -143,10 +143,15 @@ class ExtPlayerV14:
     deck_remaining:int=0                  # +0x5C0 u8: deckInfo.deck.size (0..20 HUD count ONLY, NEVER undrawn card IDs)
     hand_card_used:int=0                  # +0x60C u8: hand.handCardUsed (used/discarded count)
     has_spotlight:int=0                   # +0x4CD u8: Calm weather spotlight visual indicator (0/1)
-    confusion_timer:int=0                 # +0x524 i16: confusionDebuffTimer (visual confusion state)
-    magic_potion_timer:float=0.0          # +0x848 f32: magicPotionTimeLeft (float in SokuLib Player.hpp:186)
-    stopwatch_timer:int=0                 # +0x84C i16: stopwatchTimeLeft
-    skill_levels_raw:bytes=bytes(16)      # +0x6A4 u8[16]: effectiveSkillLevel (distinct from +0x6C4 skills)
+    confusion_timer:int=0                 # +0x524 i16: confusionDebuffTimer (frames; visual confusion state)
+    magic_potion_timer:float=0.0          # +0x848 f32: magicPotionTimeLeft (frames; verified th123.exe 0x4864d7/0x488ce0:
+                                          #             starts at 360.0f on use, decrements by 1.0f/frame while adding +10 spirit/frame)
+    stopwatch_timer:int=0                 # +0x84C i16: stopwatchTimeLeft (frames; verified th123.exe 0x485fe9: starts at 50)
+    skill_levels_raw:bytes=bytes(16)      # +0x6A4 u8[16]: effectiveSkillLevel (distinct from +0x6C4 skills; includes Spring Haze Lv4!)
+    charged_attack:int=0                  # +0x7F4 u8: chargedAttack (0/1; guard-crush 6A/3A charge telegraph)
+    red_hp:int=0                          # +0x498 i16: redHP (0..10000; HUD recoverable red HP)
+    flight_speed:float=0.0                # +0x7DC f32: flightSpeed (px/frame; true +0x7DC bypassing Player.hpp +0x10 bug)
+    flight_angle:float=0.0                # +0x7E0 f32: flightAngle (DEGREES -180..+180; verified th123.exe 0x48a615; true +0x7E0)
     # --- CTDE Critic-only fields (ZERO Actor access; training/SMDP-only!) ---
     melee_invul_timer:int=0               # +0x51C i16: CTDE-only
     grab_invul_timer:int=0                # +0x51E i16: CTDE-only
@@ -161,6 +166,7 @@ class ExtPlayerV14:
 EXT_V14_ACTOR_FAIR_FIELDS = (
     "deck_remaining", "hand_card_used", "has_spotlight", "confusion_timer",
     "magic_potion_timer", "stopwatch_timer", "skill_levels_raw",
+    "charged_attack", "red_hp", "flight_speed", "flight_angle",
 )
 EXT_V14_CTDE_ONLY_FIELDS = (
     "melee_invul_timer", "grab_invul_timer", "projectile_invul_timer",
@@ -227,6 +233,7 @@ def encode_ext(e):
             data.extend(EXT_PLAYER_V14.pack(
                 p14.deck_remaining, p14.hand_card_used, p14.has_spotlight, p14.confusion_timer,
                 p14.magic_potion_timer, p14.stopwatch_timer, p14.skill_levels_raw,
+                p14.charged_attack, p14.red_hp, p14.flight_speed, p14.flight_angle,
                 p14.melee_invul_timer, p14.grab_invul_timer, p14.projectile_invul_timer,
                 p14.superarmor_damage_taken, p14.skill_cancel_count, *p14.skill_cancels_used,
                 p14.river_mist_counter, p14.river_mist_speed, p14.spell_stop_counter))
@@ -268,7 +275,7 @@ def decode_ext(seq,data):
         p14s=[]
         for _ in range(2):
             v=EXT_PLAYER_V14.unpack_from(data,pos); pos+=EXT_PLAYER_V14.size
-            p14s.append(ExtPlayerV14(*v[:12], v[12:17], *v[17:]))
+            p14s.append(ExtPlayerV14(*v[:16], v[16:21], *v[21:]))
         v14=tuple(p14s)
     if pos!=len(data): raise ValueError("ext object span")
     return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1),net,(),v14)
