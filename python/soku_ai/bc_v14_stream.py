@@ -317,44 +317,54 @@ class RollingBlockRing:
 # --------------------------------------------------------------------------- 3. Episode Assembly (with stores_v14)
 
 def _stores_labels(block: Block, seed: int) -> dict[str, Any] | None:
-    cached = getattr(block, "_stores_v14_lab", None)
-    if cached is not None:
-        return cached or None
+    if getattr(block, "_stores_v14_lab", None) is False:
+        return None
+    cache = getattr(block, "_stores_v14_lab_cache", None)
+    if not isinstance(cache, dict):
+        cache = {}
+        try:
+            block._stores_v14_lab_cache = cache
+        except Exception:
+            pass
+    cache_key = (AS14.STORES_V14_VERSION, int(seed))
+    if cache_key in cache:
+        return cache[cache_key] or None
+
     root = getattr(block, "root", None)
     if root is None:
-        block._stores_v14_lab = False
+        cache[cache_key] = False
         return None
     sdir = Path(root) / "stores_v14"
     meta_p = sdir / "stores_v14.json"
     ldir = sdir / f"labels_k0_seed{int(seed)}"
     if not meta_p.is_file() or not ldir.is_dir():
-        block._stores_v14_lab = False
+        cache[cache_key] = False
         return None
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
         if not meta.get("complete") or meta.get("version") != AS14.STORES_V14_VERSION:
-            block._stores_v14_lab = False
+            cache[cache_key] = False
             return None
         meta_seed = meta.get("seed")
         if meta_seed is not None and int(meta_seed) != int(seed):
-            block._stores_v14_lab = False
+            cache[cache_key] = False
             return None
         out: dict[str, Any] = {}
         for k in _LAB_KEYS + ("combo_mask", "combo_continue", "combo_finish", "combo_return", "oki_value", "oki_ok", "cancel_branch"):
             fp = ldir / f"{k}.npy"
             if not fp.is_file():
-                block._stores_v14_lab = False
+                cache[cache_key] = False
                 return None
             out[k] = np.load(fp, mmap_mode="r")
         bp = sdir / "bullet_cls_v14.npy"
         if not bp.is_file():
-            block._stores_v14_lab = False
+            cache[cache_key] = False
             return None
         out["bullet_cls"] = np.load(bp, mmap_mode="r")
-        block._stores_v14_lab = out
+        cache[cache_key] = out
         return out
     except Exception:
-        block._stores_v14_lab = False
+        cache[cache_key] = False
         return None
 
 

@@ -715,3 +715,95 @@ def test_v14_combo_ko_boundary_and_stale_stores_invalidation(tmp_path: Path):
     )
     assert ep0 is not None
     assert int(ep0.tg_seq["combo_finish"][40]) == 0
+
+
+def test_v14_stores_labels_multi_seed_isolation(tmp_path: Path):
+    """Switching seed on the same Block instance (both hit->miss and miss->hit) must never leak labels or poison cache."""
+    import soku_ai.bc_v14_stream as ST14
+    from soku_ai.blocks_v13 import Block
+    from scripts.build_v14_stores import build_stores_for_block
+
+    bdir = _make_on_disk_v14_block(tmp_path / "seed_iso_blk")
+    build_stores_for_block(bdir, seed=14, workers=1)
+
+    # Direction 1: hit (seed=14) -> miss (seed=29) on ONE Block instance
+    blk1 = Block(bdir, mmap=False)
+    st14 = ST14._stores_labels(blk1, 14)
+    st29 = ST14._stores_labels(blk1, 29)
+    assert st14 is not None
+    assert st29 is None
+
+    ep_cached_off = ST14.assemble_episode_v14(
+        blk1, blk1.matches[0], 0, rng=np.random.default_rng(29), seed=29,
+        sample_k=False, sample_net_lag=False, use_stores=False,
+    )
+    ep_on_miss = ST14.assemble_episode_v14(
+        blk1, blk1.matches[0], 0, rng=np.random.default_rng(29), seed=29,
+        sample_k=False, sample_net_lag=False, use_stores=True,
+    )
+    assert ep_cached_off is not None and ep_on_miss is not None
+    for k in ("sup", "intent", "dir", "combo_finish", "opp8"):
+        np.testing.assert_array_equal(ep_on_miss.tg_seq[k], ep_cached_off.tg_seq[k])
+
+    # Direction 2: miss (seed=29) -> hit (seed=14) must NOT poison subsequent seed=14 lookup
+    blk2 = Block(bdir, mmap=False)
+    assert ST14._stores_labels(blk2, 29) is None
+    st14_after = ST14._stores_labels(blk2, 14)
+    assert st14_after is not None
+    assert "intent" in st14_after and "combo_finish" in st14_after
+
+
+def test_v14_weather_override_mv_hand_mask_live_parity(tmp_path: Path):
+    """assemble_v14(..., weather_override=...) and LiveV14.features() must agree on Mountain Vapor own/opp masking."""
+    import soku_ai.assemble_v14 as AS14
+    from soku_ai.blocks_v13 import Block
+    from soku_ai.live_v14 import LiveV14
+    from soku_ai.weather_table import AURORA, CLEAR, MOUNTAIN_VAPOR
+    from tests.test_v14_live import _real_block_frame_to_wire
+
+    bdir = _make_on_disk_v14_block(tmp_path / "mv_ovr_blk")
+    blk = Block(bdir, mmap=False)
+    blk.cache.p_i8[:, 0, 1] = 0
+    blk.cache.p_cards[:, 0] = [206, 102, 103, 104, 105]  # Reimu cost-4 spell 206 -> visible card_idx > 0 when unmasked
+    blk.x.p_card_cost[:, 0, 0] = 4
+    np.save(bdir / "p_i8.npy", blk.cache.p_i8, allow_pickle=False)
+    np.save(bdir / "p_cards.npy", blk.cache.p_cards, allow_pickle=False)
+    np.save(bdir / "ext_p_card_cost.npy", blk.x.p_card_cost, allow_pickle=False)
+    blk = Block(bdir, mmap=False)
+
+    s_off = int(AS14.CARD_STATIC_DIM)
+    g = 30
+    scenarios = [
+        (CLEAR, MOUNTAIN_VAPOR, MOUNTAIN_VAPOR, 500, True),  # Raw Clear -> override MV
+        (MOUNTAIN_VAPOR, CLEAR, CLEAR, 0, False),           # Raw MV -> override Clear
+        (CLEAR, MOUNTAIN_VAPOR, AURORA, 500, True),         # Raw Clear -> override true MV masked under Aurora HUD
+    ]
+    for raw_w, ov_w, ov_disp, ov_cnt, exp_mv in scenarios:
+        blk.cache.frame_meta[g, 0] = raw_w
+        blk.cache.frame_meta[g, 1] = raw_w
+        blk.cache.frame_meta[g, 2] = 500 if raw_w == MOUNTAIN_VAPOR else 0
+        xb = AS14.assemble_v14(
+            blk, np.array([g], np.int64), np.array([0], np.int64),
+            np.array([g], np.int64), np.array([True]),
+            weather_override=(ov_w, ov_disp, ov_cnt),
+        )
+        import dataclasses as _dc
+        f_g, e_g = _real_block_frame_to_wire(blk, g)
+        f_ovr = _dc.replace(f_g, weather=ov_w, displayed_weather=ov_disp, weather_counter=ov_cnt)
+        lv = LiveV14()
+        lv.new_segment()
+        lv.push(f_ovr, e_g)
+        lx = lv.features(0, 0, 0, ())
+
+        b_cid0 = int(xb["card_idx"][0, 0])
+        l_cid0 = int(lx["card_idx"][0, 0])
+        b_mv0 = float(xb["card_slots"][0, 0, s_off + 12])
+        l_mv0 = float(lx["card_slots"][0, 0, s_off + 12])
+        b_cost0 = float(xb["card_slots"][0, 0, s_off + 1])
+        l_cost0 = float(lx["card_slots"][0, 0, s_off + 1])
+
+        assert b_cid0 == l_cid0, f"{raw_w}->{ov_w}/{ov_disp}: {b_cid0} vs {l_cid0}"
+        assert b_mv0 == l_mv0 == (1.0 if exp_mv else 0.0)
+        assert b_cost0 == pytest.approx(l_cost0)
+        assert (b_cid0 == 0) is exp_mv
+        assert (b_cost0 == 0.0) if exp_mv else (b_cost0 == pytest.approx(4.0 / 5.0))

@@ -1041,6 +1041,7 @@ def card_costs_at_v14(
     *,
     ext_ok=None,
     w_for_cloudy=None,
+    weather_actual=None,
     aurora_mask: bool = AURORA_MASK,
     mv_mask: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1054,9 +1055,12 @@ def card_costs_at_v14(
     meta = np.asarray(c.frame_meta[ga], dtype=np.int64)
     if w_for_cloudy is None:
         _, w_cl, mv_raw = _visible_weather_v14(meta, aurora_mask=aurora_mask)
+        if weather_actual is not None:
+            mv_raw = np.asarray(weather_actual, dtype=np.int64) == MOUNTAIN_VAPOR
     else:
         w_cl = np.asarray(w_for_cloudy, dtype=np.int64)
-        mv_raw = meta[:, 0] == MOUNTAIN_VAPOR
+        w_act = meta[:, 0] if weather_actual is None else np.asarray(weather_actual, dtype=np.int64)
+        mv_raw = w_act == MOUNTAIN_VAPOR
     mv_act = mv_raw if mv_mask else np.zeros(len(ga), dtype=bool)
 
     ci_raw = T.card_index(chars[:, None], cards)
@@ -1843,10 +1847,12 @@ def _assemble_core(
     me_char = np.asarray(c.p_i8[g_me, sides, 1], np.int64)
     op_char = np.asarray(c.p_i8[g_opp, opp, 1], np.int64)
     me_costs, me_cards, mv_on_me = card_costs_at_v14(
-        block, g_me, sides, ext_ok=ext_me, w_for_cloudy=w_vis, aurora_mask=aurora_mask, mv_mask=mv_mask,
+        block, g_me, sides, ext_ok=ext_me, w_for_cloudy=w_vis, weather_actual=weather,
+        aurora_mask=aurora_mask, mv_mask=mv_mask,
     )
     op_costs, op_cards, _ = card_costs_at_v14(
-        block, g_opp, opp, ext_ok=ext_op, w_for_cloudy=w_vis, aurora_mask=aurora_mask, mv_mask=mv_mask,
+        block, g_opp, opp, ext_ok=ext_op, w_for_cloudy=w_vis, weather_actual=op_weather_delayed,
+        aurora_mask=aurora_mask, mv_mask=mv_mask,
     )
     mv_on_op = ((weather == MOUNTAIN_VAPOR) | (op_weather_delayed == MOUNTAIN_VAPOR)) if mv_mask else np.zeros(N, dtype=bool)
 
