@@ -108,3 +108,111 @@ def weather_block(weather, displayed, counter_feat, me_cost_feat, me_count_feat,
         out[:, c0 + 2 * k] = np.where(has, np.clip(eff / 5.0, 0.0, 1.0), 0.0) * mask
         out[:, c0 + 2 * k + 1] = (has & (eff <= count)) * mask
     return out
+
+
+# ---- V14 extensions (backward-compatible additions; V13 EFFECT_TABLE / EFFECTS remain untouched) --------
+
+SPRING_HAZE = 5
+SUN_SHOWER = 8
+TEMPEST = 10
+MOUNTAIN_VAPOR = 11
+RIVER_MIST = 12
+TYPHOON = 13
+
+# Split V13's `other_effect` into 4 distinct mechanics:
+#   w=1  Drizzle       -> drizzle_spell_up   (spell card damage up)
+#   w=7  Snow          -> snow_gauge_drain   (taking hits drains card gauge)
+#   w=17 Scorching Sun -> scorching_high_atk (attack power up at high altitude / heat)
+#   w=19 Aurora / w=20 Twilight -> aurora_unknown (masked Aurora or unmodelled Twilight)
+EFFECTS_V14 = EFFECTS[:-1] + (
+    "drizzle_spell_up",
+    "snow_gauge_drain",
+    "scorching_high_atk",
+    "aurora_unknown",
+)
+
+_BY_WEATHER_V14 = {
+    **{k: v for k, v in _BY_WEATHER.items() if k not in (1, 7, 17, 19, 20)},
+    1: ("drizzle_spell_up",),
+    7: ("snow_gauge_drain",),
+    17: ("scorching_high_atk",),
+    19: ("aurora_unknown",),
+    20: ("aurora_unknown",),
+}
+
+EFFECT_TABLE_V14 = np.zeros((N_WEATHERS + 1, len(EFFECTS_V14)), dtype=np.float32)  # row 22: out of range
+for _w, _names in _BY_WEATHER_V14.items():
+    for _n in _names:
+        EFFECT_TABLE_V14[_w, EFFECTS_V14.index(_n)] = 1.0
+_EFFECT_TABLE_V14_PY = [tuple(float(v) for v in row) for row in EFFECT_TABLE_V14.tolist()]
+_ZERO_EFF_V14 = (0.0,) * len(EFFECTS_V14)
+
+# Per-weather true max active countdown verified empirically on 24M frames of 1.10a replays:
+#   Spring Haze (5) / Tempest (10): 500
+#   Sun Shower (8) / River Mist (12) / Typhoon (13): 750
+#   All other weathers + forecast rise: 999
+WEATHER_MAX_COUNTER = np.full(N_WEATHERS + 1, 999.0, dtype=np.float32)
+WEATHER_MAX_COUNTER[SPRING_HAZE] = 500.0
+WEATHER_MAX_COUNTER[TEMPEST] = 500.0
+WEATHER_MAX_COUNTER[SUN_SHOWER] = 750.0
+WEATHER_MAX_COUNTER[RIVER_MIST] = 750.0
+WEATHER_MAX_COUNTER[TYPHOON] = 750.0
+_MAX_COUNTER_PY = tuple(float(v) for v in WEATHER_MAX_COUNTER.tolist())
+
+STATE_COLS_V14 = ("active", "forecast", "displayed_differs", "remaining", "progress")
+WEATHER_COLS_V14 = STATE_COLS_V14 + EFFECTS_V14 + tuple(f"forecast_{e}" for e in EFFECTS_V14)
+WEATHER_DIM_V14 = len(WEATHER_COLS_V14)  # 5 + 21 + 21 = 47
+
+
+def weather_features_v14(weather, displayed, counter, aurora_mask: bool = True):
+    """float32 [N, WEATHER_DIM_V14]: V14 weather state + active EFFECTS_V14 + forecast EFFECTS_V14.
+    `aurora_mask=True` (Actor-fair): masks active copied weather to AURORA (19) and uses AURORA's max counter
+    (999) so zero hidden copied-weather signal leaks through either effects or remaining-time divisor.
+    `aurora_mask=False` (CTDE Critic): exposes true active weather and its true max counter."""
+    w = np.asarray(weather, dtype=np.int64).reshape(-1)
+    d = np.asarray(displayed, dtype=np.int64).reshape(-1)
+    c = np.asarray(counter, dtype=np.float64).reshape(-1)
+    active = (w >= 0) & (w < CLEAR)
+    forecast = ~active & (d >= 0) & (d < CLEAR)
+    w_vis = np.where(active & (d == AURORA), AURORA, w) if aurora_mask else w
+    w_clip = np.clip(w_vis, 0, N_WEATHERS)
+    d_clip = np.clip(d, 0, N_WEATHERS)
+    denom = WEATHER_MAX_COUNTER[w_clip].astype(np.float64)
+    n_eff = len(EFFECTS_V14)
+    out = np.zeros((len(w), WEATHER_DIM_V14), dtype=np.float32)
+    out[:, 0] = active
+    out[:, 1] = forecast
+    out[:, 2] = active & (d != w_vis)
+    out[:, 3] = np.where(active, np.clip(c / denom, 0.0, 1.0), 0.0)
+    out[:, 4] = np.where(forecast, np.clip(c / 999.0, 0.0, 1.0), 0.0)
+    out[:, 5:5 + n_eff] = np.where(active[:, None], EFFECT_TABLE_V14[w_clip], 0.0)
+    out[:, 5 + n_eff:] = np.where(forecast[:, None], EFFECT_TABLE_V14[d_clip], 0.0)
+    return out
+
+
+def weather_features_v14_one(weather: int, displayed: int, counter: float, aurora_mask: bool = True) -> tuple[float, ...]:
+    """Plain-Python scalar twin of `weather_features_v14` (exact parity for live_v14)."""
+    active = 0 <= weather < CLEAR
+    forecast = (not active) and (0 <= displayed < CLEAR)
+    w_vis = AURORA if (aurora_mask and active and displayed == AURORA) else weather
+    w_clip = 0 if w_vis < 0 else (N_WEATHERS if w_vis > N_WEATHERS else w_vis)
+    d_clip = 0 if displayed < 0 else (N_WEATHERS if displayed > N_WEATHERS else displayed)
+    rem = 0.0
+    if active:
+        r = float(counter) / _MAX_COUNTER_PY[w_clip]
+        rem = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+    prog = 0.0
+    if forecast:
+        p = float(counter) / 999.0
+        prog = 0.0 if p < 0.0 else (1.0 if p > 1.0 else p)
+    eff_a = _EFFECT_TABLE_V14_PY[w_clip] if active else _ZERO_EFF_V14
+    eff_f = _EFFECT_TABLE_V14_PY[d_clip] if forecast else _ZERO_EFF_V14
+    return (
+        1.0 if active else 0.0,
+        1.0 if forecast else 0.0,
+        1.0 if (active and displayed != w_vis) else 0.0,
+        rem,
+        prog,
+        *eff_a,
+        *eff_f,
+    )

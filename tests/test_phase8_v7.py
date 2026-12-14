@@ -36,7 +36,7 @@ def test_card_cost_table_covers_all_20_chars_and_pro_decks():
             assert 1 <= cost <= 5
             assert card_cost(ch, cid) == cost
     for sys_id in SYSTEM_CARD_IDS:
-        assert card_cost(0, sys_id) == 1
+        assert card_cost(0, sys_id) == (0 if sys_id == 12 else 1)
     assert card_cost(5, 100) == 1
     assert card_cost(5, 65535) == 0
 

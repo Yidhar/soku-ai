@@ -38,7 +38,17 @@ from pathlib import Path
 import numpy as np
 
 TRIGGERS_VERSION = "object_triggers_v1"
+TRIGGERS_VERSION_V14 = "object_triggers_v14"
 TRIGGERS_FILE = "object_triggers_v1.json"
+# V14 trigger overrides applied in-memory when `v14=True` (leaves object_triggers_v1.json / V12-V13 untouched):
+#   10|847 (Reisen illusion clone): copies Reisen's frame data & image every frame, so its hitbox is live
+#   whenever Reisen is in an attack/skill/spell action (300..699), regardless of which sprite image it mirrors.
+V14_OVERRIDES = {
+    "10|847": {
+        "phases": {"0": {"s": "O", "acts": [[300, 699]]}},
+        "default": {"s": "O", "acts": [[300, 699]]},
+    },
+}
 TRIG_DIM = 3
 TRIGGER_NAMES = ("armed", "trigger_eta", "trigger_kind")
 ETA_FRAMES = 60.0
@@ -79,13 +89,17 @@ def _in(a, lo, hi):
 
 
 class TriggerRules:
-    def __init__(self, path=None, kn=None):
+    def __init__(self, path=None, kn=None, v14: bool = False):
         from .game_knowledge import P_IMAGE, P_LOOP, P_OFF, P_SEQ_ATK, P_TOTAL, knowledge
         p = Path(path) if path is not None else Path(__file__).with_name(TRIGGERS_FILE)
         with open(p, encoding="utf-8") as fh:
             raw = json.load(fh)
-        self.version = raw["version"]
+        self.version = TRIGGERS_VERSION_V14 if v14 else raw["version"]
         self.table = raw["table"]
+        if v14:
+            for k, patch in V14_OVERRIDES.items():
+                if k in self.table:
+                    self.table[k] = {**self.table[k], **patch}
         kn = knowledge() if kn is None else kn
         self.kn = kn
         # -- phase table ---------------------------------------------------------------------------------
@@ -472,14 +486,23 @@ class TriggerRules:
 
 
 _SHARED = None
+_SHARED_V14 = None
 
 
 def trigger_rules() -> TriggerRules:
-    """The shipped table, loaded once per process."""
+    """The shipped v1 table, loaded once per process (V12/V13 compatible)."""
     global _SHARED
     if _SHARED is None:
         _SHARED = TriggerRules()
     return _SHARED
+
+
+def trigger_rules_v14() -> TriggerRules:
+    """The V14 trigger rules table (with fixed Reisen 10|847 phantom window), loaded once per process."""
+    global _SHARED_V14
+    if _SHARED_V14 is None:
+        _SHARED_V14 = TriggerRules(v14=True)
+    return _SHARED_V14
 
 
 # -- fighter context ------------------------------------------------------------------------------------

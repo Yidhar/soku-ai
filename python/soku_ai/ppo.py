@@ -221,10 +221,63 @@ def _as_fp32(x):
     return x
 
 
+def _rare_action_terms_split(heads, prior, intent, *, card_bits_scale=1.0, skill_scale=0.0, up_scale=0.0,
+                             card_ready=None):
+    """Per-head rare-action reverse-KL terms: (extra_dir, extra_btn, extra_intent, rates).
+
+    Decouples each rare-action protection term into its own head slot:
+      - up_scale        -> direction slot (0)
+      - card_bits_scale -> button slot    (1), optionally gated by `card_ready`
+      - skill_scale     -> intent slot    (2)
+    Never coupled to defensive kl_threat_scale or cross-multiplied by another head's scale.
+    """
+    from .policy import (
+        CARD_BITS,
+        UP_DIRS,
+        _bern_rkl,
+        _bin_kl_logspace,
+        _intent_tables,
+        _keep,
+        _marginal_logs,
+    )
+    d, b, i, _ = heads
+    pd, pb, pi, _ = prior
+    valid, _, skills = _intent_tables(i.shape[-1])
+    idx = torch.tensor(valid, device=i.device, dtype=torch.long)
+    sk = [valid.index(s) for s in skills if s in valid]
+    m0 = intent == 0
+    m_card = m0 & card_ready if card_ready is not None else m0
+    z = torch.zeros(d.shape[0], dtype=torch.float32, device=d.device)
+
+    kl_card = _bern_rkl(b[..., list(CARD_BITS)].float(), pb[..., list(CARD_BITS)].float())
+    extra_btn = (card_bits_scale - 1.0) * _keep(m_card, kl_card) if card_bits_scale != 1.0 else z
+
+    ls, lns = _marginal_logs(i.index_select(-1, idx).float(), sk)
+    qs, qns = _marginal_logs(pi.index_select(-1, idx).float(), sk)
+    extra_intent = skill_scale * _bin_kl_logspace(qs, qns, ls, lns) if skill_scale else z
+
+    lu, lnu = _marginal_logs(d.float(), UP_DIRS)
+    qu, qnu = _marginal_logs(pd.float(), UP_DIRS)
+    extra_dir = up_scale * _keep(m0, _bin_kl_logspace(qu, qnu, lu, lnu)) if up_scale else z
+
+    with torch.no_grad():
+        n0 = m0.float().sum().clamp_min(1.0)
+        pb_pi, pb_q = torch.sigmoid(b.float()), torch.sigmoid(pb.float())
+        rates = dict(
+            bit4_pi=float((pb_pi[..., 4] * m0).sum() / n0), bit4_anchor=float((pb_q[..., 4] * m0).sum() / n0),
+            bit5_pi=float((pb_pi[..., 5] * m0).sum() / n0), bit5_anchor=float((pb_q[..., 5] * m0).sum() / n0),
+            skill_pi=float(ls.exp().mean()), skill_anchor=float(qs.exp().mean()),
+            up_pi=float((lu.exp() * m0).sum() / n0), up_anchor=float((qu.exp() * m0).sum() / n0),
+            n=int(d.shape[0]), n_direct=int(m0.sum()),
+        )
+    return extra_dir, extra_btn, extra_intent, rates
+
+
 def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=False, threat=None, kl_threat_scale=1.0,
                   rare=None, reverse_kl=0.0, rev_out=None, reverse_kl_intent=None):
-    """rare: dict(card_bits_scale, skill_scale, up_scale) -> policy.rare_action_terms added to the button / intent
-    KL that enters the loss (kl_w; the reported kl_m stays the plain KL); its rates are written back into the dict."""
+    """rare: dict(card_bits_scale, skill_scale, up_scale[, card_ready]) -> per-head rare-action reverse-KL terms
+    added to their respective head slots in kl_w (up -> dir[0], card_bits -> btn[1], skill -> intent[2]; never
+    threat-coupled). Reported kl_m stays plain forward KL; rates are written back into the dict."""
     # Index BEFORE reductions. No surrogate, entropy or KL for forced macro/hold ticks.
     if not active.any():
         zero = heads[0].sum() * 0
@@ -259,14 +312,24 @@ def _policy_terms(heads, ref, actions, old, advantage, active, clip, *, v8_mode=
         if rev_out is not None:
             rev_out.update(intent=float(r_int.detach().mean()), btn=float(r_btn.detach().mean()))
     if rare is not None and len(heads) == 4:
-        from .policy import rare_action_terms
-        extra, rates = rare_action_terms(policy, prior, act_a[..., 2], card_bits_scale=rare.get("card_bits_scale", 1.0),
-                                         skill_scale=rare.get("skill_scale", 0.0), up_scale=rare.get("up_scale", 0.0))
-        if threat is not None and kl_threat_scale != 1.0:
-            extra = extra * tw[:, 0]
-        kl_w = kl_w + torch.stack((extra.new_zeros(()), extra.mean(), extra.new_zeros(()), extra.new_zeros(())))
+        cr = rare.get("card_ready")
+        if cr is not None:
+            cr = torch.as_tensor(cr, dtype=torch.bool, device=act_a.device)[active]
+        extra_dir, extra_btn, extra_intent, rates = _rare_action_terms_split(
+            policy, prior, act_a[..., 2],
+            card_bits_scale=rare.get("card_bits_scale", 1.0),
+            skill_scale=rare.get("skill_scale", 0.0),
+            up_scale=rare.get("up_scale", 0.0),
+            card_ready=cr,
+        )
+        kl_w = kl_w + torch.stack((extra_dir.mean(), extra_btn.mean(), extra_intent.mean(), extra_btn.new_zeros(())))
         rare["rates"] = rates
-        rare["extra"] = float(extra.detach().mean())
+        rare["extra"] = float((extra_dir + extra_btn + extra_intent).detach().mean())
+        rare["extra_by_head"] = dict(
+            dir=float(extra_dir.detach().mean()),
+            btn=float(extra_btn.detach().mean()),
+            intent=float(extra_intent.detach().mean()),
+        )
     if len(heads) == 3:
         z = kl_m.new_zeros(1)
         kl_m = torch.cat((kl_m, z))

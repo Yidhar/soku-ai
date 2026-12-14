@@ -389,9 +389,9 @@ function main()
     end
 end""", 5, make=world)
     rows = [p.split("\t") for p in printed]
-    # no weather: Youmu's 203 costs 5 cards, three in hand -> not usable
+    # no weather: Youmu's 203 costs 5 cards, three in hand -> not usable; Card 12 (Yoi-goshi) costs 0
     assert rows[0] == ["21", "21", "0", "203", "false", "1500", "500", "203", "12", "-1", "214", "-1",
-                       "5", "5", "1", "-1"]
+                       "5", "5", "0", "-1"]
     assert rows[1][0] == "2" and rows[1][12:14] == ["5", "4"]             # cloudy: one card cheaper
     assert rows[2][3:8] == ["-1", "false", "0", "0", "-1"] and rows[2][12] == "-1"   # mountain vapour hides hands
     assert rows[3][:2] == ["19", "19"]            # aurora: the real effect is hidden while 1000 - delay <= counter

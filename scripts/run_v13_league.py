@@ -945,8 +945,11 @@ class Learner:
             else:
                 a += ["--p1-chars", ",".join(map(str, sp["chars"]))]
             a += ["--schedule", "exploiter" if role == "main_exploiter" else "league"]
-            if role == "main_exploiter":
-                a += ["--no-exploiter-bonus"]
+        # Always pass --no-exploiter-bonus for main_exploiter (Block 1 AND Block 2+ resume):
+        # train_ppo defaults --exploiter-bonus=True and does not persist it in DEFAULTS, so omitting
+        # it on resume silently added +0.12*dealt/10000 (+21.8% damage weight) without critic warmup.
+        if role == "main_exploiter":
+            a += ["--no-exploiter-bonus"]
         # role-aware collapse rules (telemetry.turtle_rule; user decision 2026-12-12): a main exploiter stops only for
         # real idling (passive > 0.50), KL explosion, spam or hold collapse - a guard-heavy one that wins is frozen
         # into the pool instead; Mains and league exploiters: guard rate > 0.30, passive > 0.45, pooled crushes
@@ -2260,10 +2263,15 @@ class Coordinator:
                 out.append(dict(event="exploiter_frozen", learner=name, milestone=m["path"], wr=w,
                                 restart_generation=gen + 1 if restart else None))
             return out
-        cand = [e for e in pool["entries"] if e.get("owner") != name]
+        cand_all = [e for e in pool["entries"] if e.get("owner") != name]
+        # Exclude weak BC anchor entries from LX freeze evaluation (fallback only if pool has nothing else),
+        # and sample rivals strictly WITHOUT replacement so no weak rival is counted multiple times.
+        cand = [e for e in cand_all if e.get("kind") not in ("anchor", "bc", "bc_anchor") and e.get("name") != "anchor"]
+        if not cand:
+            cand = cand_all
         rng = self._task_rng("lx_sample", m["path"])
         sample = self._memo(m["path"], "lx_sample",
-                            lambda: [rng.choice(cand) for _ in range(min(c["lx_rivals"], len(cand)))])
+                            lambda: rng.sample(cand, min(c["lx_rivals"], len(cand))))
         w, n = yield from self._check_vs_g(m["path"], spec["chars"], [(e["path"], entry_chars(e)) for e in sample],
                                            c["exploiter_games"], prio)
         out = [dict(event="league_exploiter_check", learner=name, milestone=m["path"], wr=w)]

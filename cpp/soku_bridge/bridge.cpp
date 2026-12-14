@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <utility>
 #include <intrin.h>
 #include "wire.hpp"
@@ -175,15 +176,35 @@ bool installPoll(S::KeymapManager& manager){
  VirtualProtect(slot,sizeof(*slot),old,&old);
  return true;
 }
+template<class T> T rd(const BYTE* base,size_t offset){T v;memcpy(&v,base+offset,sizeof v);return v;}
+// Compile-time offset proofs against SokuLib::CharacterManager / ObjectManager (1.10a layout).
+static_assert(offsetof(S::ObjectManager,superarmorDamageTaken)==0x188);
+static_assert(offsetof(S::CharacterManager,nextTimeStop)==0x4A6);
+static_assert(offsetof(S::CharacterManager,timeStop)==0x4A8);
+static_assert(offsetof(S::CharacterManager,meleeInvulTimer)==0x51C);
+static_assert(offsetof(S::CharacterManager,grabInvulTimer)==0x51E);
+static_assert(offsetof(S::CharacterManager,projectileInvulTimer)==0x520);
+static_assert(offsetof(S::CharacterManager,deckInfo)+offsetof(S::DeckInfo,deck)+offsetof(S::Dequeue<unsigned short>,size)==0x5C0);
+static_assert(offsetof(S::CharacterManager,hand)+offsetof(S::HandContainer,handCardUsed)==0x60C);
+static_assert(offsetof(S::CharacterManager,skillLevels)==0x6A4);
+static_assert(offsetof(S::CharacterManager,skillMap)==0x6C4);
+static_assert(offsetof(S::CharacterManager,keyMap)==0x754);
+static_assert(offsetof(S::CharacterManager,magicPotionTimeLeft)==0x848);
+static_assert(offsetof(S::CharacterManager,dragonStarTimeLeft)==0x84E);
+
 struct Packet {Header h;Frame f;Obj objects[128];};
 void capture(Packet& p,S::CharacterManager& c,int s){
  auto& a=c.objectBase;auto& k=c.keyMap;
- auto& f=p.f.p[s]; f={a.position.x,a.position.y,a.speed.x,a.speed.y,i8(a.direction),c.characterIndex,u16(a.action),a.actionBlockId,a.animationCounter,a.animationSubFrame,a.hp,c.currentSpirit,c.untech,c.realLimit,c.airDashCount,reinterpret_cast<S::v2::Player&>(c).flightTimer};
+ auto* raw=reinterpret_cast<const BYTE*>(&c);
+ // V14 fix: SokuLib::v2::Player (Player.hpp:139) erroneously assumed sizeof(KeyInput)==0x20 (actual 0x28),
+ // shifting all fields after +0x754 by +0x10 and reading flightTimer at +0x7E6 (high 16 bits of a float).
+ // Read true flightTimer directly at +0x7D6 (i16) and grazeTimer directly at +0x522 (i16).
+ auto& f=p.f.p[s]; f={a.position.x,a.position.y,a.speed.x,a.speed.y,i8(a.direction),c.characterIndex,u16(a.action),a.actionBlockId,a.animationCounter,a.animationSubFrame,a.hp,c.currentSpirit,c.untech,c.realLimit,c.airDashCount,rd<i16>(raw,0x7D6)};
  for(unsigned i=0;i<5;i++)f.cards[i]=i<c.hand.size?c.hand[i].id:65535;
  f.maxSpirit=c.maxSpirit;f.spiritRegenDelay=c.spiritRegenDelay;
  f.timeWithBrokenOrb=c.timeWithBrokenOrb;f.groundDashCount=c.groundDashCount;
  f.grazeFrame=a.frameData && a.frameData->frameFlags.graze;
- f.grazeTimer=reinterpret_cast<S::v2::Player&>(c).grazeTimer;
+ f.grazeTimer=rd<i16>(raw,0x522);
  f.hits=c.combo.nbHits;f.damage=c.combo.damages;
  f.keys={i8(sign(k.horizontalAxis)),i8(sign(k.verticalAxis)),u8((k.a>0)|((k.b>0)<<1)|((k.c>0)<<2)|((k.d>0)<<3)|((k.changeCard>0)<<4)|((k.spellcard>0)<<5))};
  auto& list=c.objects.list;auto* node=list.head?list.head->next:nullptr;
@@ -206,7 +227,6 @@ void capture(Packet& p,S::CharacterManager& c,int s){
 //   character timers (+0x526 ... and everything from +0x890 to the end of that character's object),
 //   key manager -> keymap manager +0x38 (frames each key has been held), object list +0x6F8 -> +0x5C / +0x60.
 // Nothing here writes to the game, and none of it runs unless the variable is set.
-template<class T> T rd(const BYTE* base,size_t offset){T v;memcpy(&v,base+offset,sizeof v);return v;}
 struct ExtBoxes {u8 nAttack=0,nHurt=0,hurtRot=0,attackRot=0;ExtBox hurt[5]{},attack[5]{},rot[5]{};};
 void extBoxes(const BYTE* o,ExtBoxes& b){
  b.nAttack=rd<u8>(o,0x1CB);b.nHurt=rd<u8>(o,0x1CC);
@@ -247,15 +267,46 @@ void extPlayer(ExtPlayer& e,S::CharacterManager& c,const S::KeyInput* injected){
  static_assert(sizeof e.tail==0x930-0x890);
  e.tailLen=u8(n);memcpy(e.tail,o+0x890,n);
 }
+// V14 per-player extension fields (all offsets read directly from player base to bypass Player.hpp +0x10 bug).
+void extPlayerV14(ExtPlayerV14& v,S::CharacterManager& c){
+ auto* o=reinterpret_cast<const BYTE*>(&c);
+ // Actor-fair fields (HUD / visual / public)
+ const i32 deckSz=rd<i32>(o,0x5C0); // deckInfo.deck.size: scalar count 0..20 ONLY, NEVER undrawn card IDs
+ v.deckRemaining=u8(deckSz<0?0:(deckSz>255?255:deckSz));
+ const i32 usedSz=rd<i32>(o,0x60C); // hand.handCardUsed
+ v.handCardUsed=u8(usedSz<0?0:(usedSz>255?255:usedSz));
+ v.hasSpotlight=rd<u8>(o,0x4CD)!=0?1:0;
+ v.confusionTimer=rd<i16>(o,0x524);
+ v.magicPotionTimer=rd<u32>(o,0x848); // float magicPotionTimeLeft raw bits
+ v.stopwatchTimer=rd<i16>(o,0x84C);
+ memcpy(v.skillLevelsRaw,o+0x6A4,sizeof v.skillLevelsRaw);
+ // CTDE Critic-only fields (ZERO Actor access; training/SMDP-only)
+ v.meleeInvulTimer=rd<i16>(o,0x51C);
+ v.grabInvulTimer=rd<i16>(o,0x51E);
+ v.projectileInvulTimer=rd<i16>(o,0x520);
+ v.superarmorDamageTaken=rd<i32>(o,0x188);
+ const i32 scCnt=rd<i32>(o,0x4C8);
+ v.skillCancelCount=u8(scCnt<0?0:(scCnt>255?255:scCnt));
+ for(unsigned i=0;i<5;i++)v.skillCancelsUsed[i]=rd<u8>(o,0x800+i)!=0?1:0;
+ v.riverMistCounter=rd<i16>(o,0x4D4);
+ v.riverMistSpeed=rd<u32>(o,0x74C);   // float riverMistAdditionalSpeed raw bits
+ v.spellStopCounter=rd<i16>(o,0x4A6); // per-player spellStopCounter
+}
+void writeExtV14(BYTE* dst,S::BattleManager& bm){
+ ExtPlayerV14 v14[2]{};
+ extPlayerV14(v14[0],bm.leftCharacterManager);
+ extPlayerV14(v14[1],bm.rightCharacterManager);
+ memcpy(dst,v14,sizeof v14);
+}
 // Every object of the player's list in list order (the tool does not skip inactive ones); `total` counts them
 // all, at most extObjCap are written. Returns the number written.
-unsigned extObjects(BYTE*& w,const BYTE* player,u16& total){
+unsigned extObjects(BYTE*& w,const BYTE* player,u16& total,unsigned cap=extObjCap){
  total=0;unsigned sent=0;
  auto* mgr=rd<const BYTE*>(player,0x6F8);if(!mgr)return 0;
  auto* head=rd<const BYTE*>(mgr,0x5C);auto size=rd<u32>(mgr,0x60);if(!head)return 0;
  auto* node=rd<const BYTE*>(head,0);
  for(unsigned i=0;i<size&&node&&node!=head&&total<65535;i++,node=rd<const BYTE*>(node,0)){
-  ++total;if(sent>=extObjCap)continue;
+  ++total;if(sent>=cap)continue;
   ++sent;ExtObj e{};auto* o=rd<const BYTE*>(node,8);ExtBoxes b;
   if(o){
    e.id=u32(reinterpret_cast<uintptr_t>(o));
@@ -264,6 +315,10 @@ unsigned extObjects(BYTE*& w,const BYTE* player,u16& total){
    if(auto* fd=rd<const BYTE*>(o,0x150)){e.image=rd<u32>(fd,0x0A);e.fflags=rd<u32>(fd,0x4C);e.aflags=rd<u32>(fd,0x50);}
    e.hp=rd<i16>(o,0x184);e.hitstop=rd<i16>(o,0x196);e.active=rd<u32>(o,0x34C)!=0;
    extBoxes(o,b);e.nAttack=b.nAttack;e.nHurt=b.nHurt;e.hurtRot=b.hurtRot;e.attackRot=b.attackRot;
+   // v2: collision state (GameObjectBase) and the graze / projectile-hit counters (GameObject, every list entry is one)
+   e.collisionType=u8(rd<u32>(o,0x190));e.collisionLimit=rd<i8>(o,0x194);
+   e.prevCollisionType=u8(rd<u32>(o,0x1B8));e.prevCollisionLimit=rd<i8>(o,0x1BC);
+   e.grazeCounter=rd<i16>(o,0x394);e.projectileHits=rd<i16>(o,0x396);
   }
   memcpy(w,&e,sizeof e);w+=sizeof e;
   unsigned nh=std::min<unsigned>(b.nHurt,5),na=std::min<unsigned>(b.nAttack,5);
@@ -273,22 +328,38 @@ unsigned extObjects(BYTE*& w,const BYTE* player,u16& total){
  }
  return sent;
 }
-bool sendExt(S::BattleManager& bm,const S::KeyInput* const injected[2]){
- static BYTE buf[sizeof(Header)+sizeof(ExtHead)+2*sizeof(ExtPlayer)+2*extObjCap*(sizeof(ExtObj)+15*sizeof(ExtBox))];
+// Worst-case size of an extension body (without the packet header, including optional ExtPlayerV14[2]).
+constexpr size_t extBodyMax=sizeof(ExtHead)+2*sizeof(ExtPlayer)+2*extObjCap*(sizeof(ExtObj)+15*sizeof(ExtBox))+2*sizeof(ExtPlayerV14);
+// The extension body prefix (ExtHead, ExtPlayer[2], object records) of the game as it is now, into `out`;
+// at most `objCap` objects per player. Returns its length. Allocates nothing (also runs inside giuroll's callbacks).
+size_t buildExt(BYTE* out,S::BattleManager& bm,const S::KeyInput* const injected[2],unsigned objCap,u8 flags){
  ExtHead head{};ExtPlayer players[2]{};
+ head.flags=u8(extObjV2|flags);                         // object records in the 56-byte v2 layout
  head.time=*reinterpret_cast<const u32*>(0x008985D8);  // SWRS_ADDR_TIMECOUNT
  head.stage=*reinterpret_cast<const u8*>(0x008971CE);  // SWRS_ADDR_STAGENUMBER, what the tool calls stage_number
  head.stage2=*reinterpret_cast<const u8*>(0x00899D0C); // SWRS_ADDR_STAGENUMBER2 (the tool never reads it)
  head.bgm=*reinterpret_cast<const u8*>(0x00899D0D);    // SWRS_ADDR_BGMNUMBER
  S::CharacterManager* c[2]={&bm.leftCharacterManager,&bm.rightCharacterManager};
- BYTE* w=buf+sizeof(Header)+sizeof head+sizeof players;
+ BYTE* w=out+sizeof head+sizeof players;
  for(unsigned i=0;i<2;i++){
   extPlayer(players[i],*c[i],injected?injected[i]:nullptr);
-  head.sent[i]=u16(extObjects(w,reinterpret_cast<const BYTE*>(c[i]),head.total[i]));
+  head.sent[i]=u16(extObjects(w,reinterpret_cast<const BYTE*>(c[i]),head.total[i],objCap));
  }
- Header h{magic,version,6,u32(w-buf-sizeof(Header)),seq};
- memcpy(buf,&h,sizeof h);memcpy(buf+sizeof h,&head,sizeof head);memcpy(buf+sizeof h+sizeof head,players,sizeof players);
- return sendAll(buf,int(w-buf));
+ memcpy(out,&head,sizeof head);memcpy(out+sizeof head,players,sizeof players);
+ return size_t(w-out);
+}
+// `net`: the netplay block (+ `conf`, the confirmed-frame fields) appended after the objects; ExtPlayerV14[2] follows.
+bool sendExt(S::BattleManager& bm,const S::KeyInput* const injected[2],const ExtNet* net=nullptr,
+             const ExtConfirmed* conf=nullptr){
+ static BYTE buf[sizeof(Header)+extBodyMax+sizeof(ExtNet)+sizeof(ExtConfirmed)];
+ const u8 flags=u8((net?extNet:0)|(net&&conf?extConfirmed:0)|extV14);
+ size_t n=buildExt(buf+sizeof(Header),bm,injected,extObjCap,flags);
+ if(net){memcpy(buf+sizeof(Header)+n,net,sizeof *net);n+=sizeof *net;}
+ if(net&&conf){memcpy(buf+sizeof(Header)+n,conf,sizeof *conf);n+=sizeof *conf;}
+ writeExtV14(buf+sizeof(Header)+n,bm);n+=2*sizeof(ExtPlayerV14);
+ Header h{magic,version,6,u32(n),seq};
+ memcpy(buf,&h,sizeof h);
+ return sendAll(buf,int(sizeof h+n));
 }
 // Child-only batch interface. Never armed by an ordinary game launch.
 std::string replay;
@@ -379,11 +450,169 @@ void fillPacket(Packet& p,S::BattleManager& bm){
  p.f.p1Wins=bm.leftCharacterManager.score;p.f.p2Wins=bm.rightCharacterManager.score;
  capture(p,bm.leftCharacterManager,0);capture(p,bm.rightCharacterManager,1);
 }
+// ---- Netplay delay / rollback telemetry ------------------------------------------------------------------------
+// giuroll (rollback netcode, Hagb fork 0.6.18) callbacks; zero heap allocations inside callbacks.
+namespace netstat {
+struct Callbacks {
+ u32 (__cdecl* save)();
+ void (__cdecl* loadPre)(size_t,u32);
+ void (__cdecl* loadPost)(u32);
+ void (__cdecl* freeState)(u32,bool);
+};
+constexpr unsigned slots=48;
+constexpr unsigned frameMax=sizeof(Frame)+128*sizeof(Obj);
+constexpr unsigned slotBytes=48*1024;
+constexpr unsigned staleSaves=96;
+struct Slot {u32 id,frame;bool used,held,confirmed;u8 flags;u16 frameLen;u32 extLen;BYTE data[slotBytes];};
+Slot ring[slots]{};
+u32 nextId=1;
+unsigned rbCount=0,rbDepth=0;
+u8 giuroll=0;
+bool haveSent=false;u32 lastSent=0;
+u32 prevNewest=0;
+unsigned hDelay[16]{},hSpec[32]{},hDepth[32]{},hRb[8]{},hStall[64]{},hGap[32]{},discarded=0,confirmed=0,rollbacks=0;
+unsigned cmpFrames=0,cmpState=0,cmpFull=0,truncated=0,overflow=0,dropped=0;
+bool counting(){return S::sceneId==S::SCENE_BATTLESV || S::sceneId==S::SCENE_BATTLECL;}
+bool stale(const Slot& s){return s.held && u32(nextId-s.id)>staleSaves;}
+Slot* freeSlot(){
+ Slot* best=nullptr;
+ for(auto& s:ring)if(!s.used)return &s;
+ for(auto& s:ring)if(s.held && stale(s) && (!best || s.id<best->id))best=&s;
+ if(!best)for(auto& s:ring)if(!s.held && (!best || s.frame<best->frame))best=&s;
+ if(best){++overflow;if(!best->held)++dropped;}
+ return best;
+}
+void snapshot(Slot& s){
+ auto* bm=*reinterpret_cast<S::BattleManager**>(S::ADDR_BATTLE_MANAGER);
+ s.frameLen=0;s.extLen=0;s.flags=0;
+ if(!bm)return;
+ static Packet p;p={};fillPacket(p,*bm);
+ const unsigned fl=sizeof(Frame)+sizeof(Obj)*p.f.count;
+ memcpy(s.data,&p.f,fl);s.frameLen=u16(fl);
+ static BYTE ext[extBodyMax];
+ size_t n=buildExt(ext,*bm,nullptr,extObjCap,extV14);
+ writeExtV14(ext+n,*bm);n+=2*sizeof(ExtPlayerV14);
+ for(unsigned cap:{64u,16u,0u}){
+  if(fl+n<=slotBytes)break;
+  n=buildExt(ext,*bm,nullptr,cap,u8(extTruncated|extV14));
+  writeExtV14(ext+n,*bm);n+=2*sizeof(ExtPlayerV14);
+  s.flags=1;
+ }
+ if(fl+n>slotBytes){s.frameLen=0;n=0;s.flags=1;}
+ if(s.flags)++truncated;
+ memcpy(s.data+fl,ext,n);s.extLen=u32(n);
+}
+u32 __cdecl save(){
+ if(!counting())return 0;
+ Slot* s=freeSlot();if(!s)return 0;
+ u32 id=nextId++;if(!nextId)nextId=1;
+ s->id=id;s->frame=*reinterpret_cast<const u32*>(0x008985D8);s->used=s->held=true;s->confirmed=false;
+ snapshot(*s);
+ return id;
+}
+void __cdecl loadPre(size_t frame,u32 id){
+ if(!id || !counting())return;
+ const size_t now=*reinterpret_cast<const u32*>(0x008985D8);
+ const unsigned d=unsigned(now>frame?std::min<size_t>(now-frame,255):0);
+ ++rbCount;rbDepth=std::max(rbDepth,d);++rollbacks;++hDepth[std::min(d,31u)];
+}
+void __cdecl loadPost(u32){}
+void __cdecl freeState(u32 id,bool wasDiscarded){
+ if(!id)return;
+ for(auto& s:ring)if(s.used && s.held && s.id==id){
+  s.held=false;++(wasDiscarded?discarded:confirmed);
+  if(wasDiscarded || (haveSent && s.frame<=lastSent))s.used=false;else s.confirmed=true;
+  return;
+ }
+}
+unsigned liveStates(){unsigned n=0;for(auto& s:ring)n+=s.used && s.held && !stale(s);return n;}
+bool oldestHeld(u32& c){
+ bool any=false;
+ for(auto& s:ring)if(s.used && s.held && !stale(s) && (!any || s.frame<c)){c=s.frame;any=true;}
+ return any;
+}
+void resetMatch(){
+ for(auto& s:ring)s.used=s.held=s.confirmed=false;
+ rbCount=rbDepth=0;haveSent=false;lastSent=0;prevNewest=0;
+ memset(hDelay,0,sizeof hDelay);memset(hSpec,0,sizeof hSpec);memset(hDepth,0,sizeof hDepth);
+ memset(hRb,0,sizeof hRb);memset(hStall,0,sizeof hStall);memset(hGap,0,sizeof hGap);
+ discarded=confirmed=rollbacks=0;cmpFrames=cmpState=cmpFull=truncated=overflow=dropped=0;
+}
+constexpr unsigned pubRing=64;
+struct Pub {u32 frame;bool used;u16 len;BYTE data[frameMax];};
+Pub pub[pubRing]{};
+void published(u32 frame,const BYTE* body,unsigned len){
+ auto& e=pub[frame%pubRing];e.frame=frame;e.used=true;e.len=u16(len);memcpy(e.data,body,len);
+}
+bool sameState(const BYTE* a,const BYTE* b,unsigned len){
+ static BYTE x[frameMax],y[frameMax];
+ memcpy(x,a,len);memcpy(y,b,len);
+ for(unsigned i=0;i<2;i++){
+  memset(x+offsetof(Frame,p)+i*sizeof(Player)+offsetof(Player,keys),0,sizeof(Input));
+  memset(y+offsetof(Frame,p)+i*sizeof(Player)+offsetof(Player,keys),0,sizeof(Input));
+ }
+ return !memcmp(x,y,len);
+}
+void compare(const Slot& s){
+ auto& e=pub[s.frame%pubRing];
+ if(!e.used || e.frame!=s.frame || !s.frameLen)return;
+ ++cmpFrames;
+ if(e.len!=s.frameLen){++cmpState;++cmpFull;return;}
+ cmpFull+=memcmp(e.data,s.data,e.len)!=0;
+ cmpState+=!sameState(e.data,s.data,e.len);
+}
+constexpr unsigned maxSend=16;
+unsigned collect(u32 newest,ExtConfirmed& out,const Slot* (&send)[maxSend]){
+ out={};
+ u32 c;if(!oldestHeld(c))return 0;
+ out.confirmedFrame=c;
+ if(newest>=c)++hGap[std::min<u32>(newest-c,31)];
+ const Slot* cand[slots];unsigned n=0;
+ for(auto& s:ring)if(s.used && !stale(s) && s.frame<=c && (s.confirmed || (s.held && s.frame==c)) &&
+                    (!haveSent || s.frame>lastSent))cand[n++]=&s;
+ std::sort(cand,cand+n,[](const Slot* a,const Slot* b){return a->frame<b->frame;});
+ unsigned first=n>maxSend?n-maxSend:0;
+ for(unsigned i=0;i<first;i++)++dropped;
+ unsigned k=0;
+ for(unsigned i=first;i<n;i++){send[k++]=cand[i];compare(*cand[i]);}
+ if(n){haveSent=true;lastSent=cand[n-1]->frame;}
+ out.confirmedCount=u8(k);
+ return k;
+}
+void release(){
+ for(auto& s:ring)if(s.used && !s.held && (s.confirmed && haveSent && s.frame<=lastSent))s.used=false;
+ for(auto& s:ring)if(s.used && stale(s)){s.used=false;}
+}
+void registerOnce(){
+ static bool tried=false;if(tried)return;tried=true;
+ HMODULE m=GetModuleHandleA("giuroll.dll");if(!m)return;
+ giuroll|=1;
+ auto add=reinterpret_cast<void (__cdecl*)(const Callbacks*)>(GetProcAddress(m,"addRollbackCb"));
+ if(!add)return;
+ if(auto cmp=reinterpret_cast<int (__cdecl*)(unsigned long long)>(GetProcAddress(m,"compareVersion"))){
+  if(cmp(6ull<<32)<0 || cmp(7ull<<32)>=0)return;
+ }
+ static const Callbacks cbs{&save,&loadPre,&loadPost,&freeState};
+ add(&cbs);giuroll|=2;
+}
+const BYTE* netObject(){return *reinterpret_cast<const BYTE* const*>(0x008986A0);}
+void fill(ExtNet& n,const BYTE* obj,unsigned stalls){
+ const u8 delay=rd<u8>(obj,0x80);
+ const unsigned spec=std::min(liveStates(),256u);
+ n.localDelay=delay;n.specFrames=u8(spec?spec-1:0);n.rollbackDepth=u8(std::min(rbDepth,255u));
+ n.rollbacks=u8(std::min(rbCount,255u));n.stallTicks=u16(std::min(stalls,65535u));n.giuroll=giuroll;
+ n.isHost=rd<u32>(obj,0)==0x858CAC;
+ ++hDelay[std::min<unsigned>(delay,15)];++hSpec[std::min<unsigned>(n.specFrames,31)];++hRb[std::min(rbCount,7u)];
+ if(stalls)++hStall[std::min(stalls,63u)];
+ rbCount=rbDepth=0;
+}
+void writeHist(FILE* f,const char* name,const unsigned* h,unsigned n){
+ fprintf(f," %s={",name);bool first=true;
+ for(unsigned i=0;i<n;i++)if(h[i]){fprintf(f,"%s%u:%u",first?"":",",i,h[i]);first=false;}
+ fprintf(f,"}");
+}
+}
 // Rollback-safe local input override for SCENE_BATTLESV (P1) & SCENE_BATTLECL (P2).
-// Runs ONCE per real wall-clock frame around BattleServer/BattleClient::onProcess,
-// modifying only the local player's 10 gameplay keys in the already-polled DirectInput
-// buffer before vanilla netplay or giuroll serializes them to UDP and its rollback ring,
-// then restores the exact physical bytes immediately after the scene tick returns.
 struct NetKeyGuard {
  BYTE* diKeys=nullptr;
  int savedCount=0;
@@ -395,8 +624,6 @@ struct NetKeyGuard {
 
  void apply(const S::KeyBindings& b,const Input& cmd){
   static_assert(sizeof(S::KeyBindings)==0x34);
-  // 1.10a + giuroll (1000A857): profile1.manager.bindings at 0x0089893C stores
-  // keyboard as low byte 0xFF (0x000000FF in .pf files or -1) and gamepads as 0..N.
   const unsigned char dev=static_cast<unsigned char>(b.index & 0xFF);
   if(dev==0xFF){
    auto* keys=reinterpret_cast<BYTE*>(0x008A01B8);
@@ -455,30 +682,28 @@ struct NetKeyGuard {
  ~NetKeyGuard(){restore();}
 };
 
+bool stallLatch=false;Input latched{};
 template<typename Fn>
 int runNetScene(unsigned rSide,Fn callOrig){
  poll();
+ netstat::registerOnce();
  auto* bm=*reinterpret_cast<S::BattleManager**>(S::ADDR_BATTLE_MANAGER);
  const bool menuOpen=reinterpret_cast<bool (__cdecl *)()>(0x0043E740)();
  NetKeyGuard guard;
  bool applied=false;
+ const Input cmd=stallLatch?latched:pending[rSide];
  if(lease>0 && netplayControl() && !menuOpen && bm &&
     bm->matchState<=4 && bm->leftCharacterManager.score<2 && bm->rightCharacterManager.score<2){
-  // Both BattleServer (P1) and BattleClient (P2) read local bindings from profile1.manager (0x0089893C).
   const auto& bindings=*reinterpret_cast<const S::KeyBindings*>(0x0089893C);
-  guard.apply(bindings,pending[rSide]);
+  guard.apply(bindings,cmd);
   applied=true;
  }else if(lease>0 && (!bm || bm->matchState>=5 || bm->leftCharacterManager.score>=2 || bm->rightCharacterManager.score>=2 || menuOpen)){
   lease=0;
  }
  int ret=callOrig();
- // Restore physical keyboard/pad immediately before emitting telemetry.
  guard.restore();
  bm=*reinterpret_cast<S::BattleManager**>(S::ADDR_BATTLE_MANAGER);
- // Per-match netplay pacing record (rl_netplay.log next to th123.exe): how many scene ticks simulated a
- // frame and how many were giuroll stalls. ticks_per_s far above 60 means the frame limiter is not
- // pacing the loop; a large stall share means the link is slower than the input delay allows.
- static unsigned netFrames=0,netStalls=0;static ULONGLONG netStart=0;
+ static unsigned netFrames=0,netStalls=0,stallTicks=0,latchedStalls=0;static ULONGLONG netStart=0;
  if(ret!=S::SCENE_BATTLESV && ret!=S::SCENE_BATTLECL){
   if(netFrames+netStalls>600){
    if(FILE* diag=fopen("rl_netplay.log","a")){
@@ -487,30 +712,67 @@ int runNetScene(unsigned rSide,Fn callOrig){
     fprintf(diag,"%04u-%02u-%02u %02u:%02u:%02u side=P%u frames=%u stall_ticks=%u seconds=%.1f ticks_per_s=%.1f\n",
       t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,rSide+1,netFrames,netStalls,sec,
       sec>0?double(netFrames+netStalls)/sec:0.0);
+    fprintf(diag,"%04u-%02u-%02u %02u:%02u:%02u net_hist side=P%u giuroll=%u rollbacks=%u confirmed=%u discarded=%u latched_stalls=%u",
+      t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,rSide+1,netstat::giuroll,netstat::rollbacks,
+      netstat::confirmed,netstat::discarded,latchedStalls);
+    netstat::writeHist(diag,"delay",netstat::hDelay,16);netstat::writeHist(diag,"spec",netstat::hSpec,32);
+    netstat::writeHist(diag,"rb_depth",netstat::hDepth,32);netstat::writeHist(diag,"rb_per_frame",netstat::hRb,8);
+    netstat::writeHist(diag,"stall_run",netstat::hStall,64);
+    netstat::writeHist(diag,"confirm_gap",netstat::hGap,32);
+    fprintf(diag," confirmed_compared=%u state_mismatch=%u full_mismatch=%u truncated=%u ring_overflow=%u dropped=%u",
+      netstat::cmpFrames,netstat::cmpState,netstat::cmpFull,netstat::truncated,netstat::overflow,netstat::dropped);
+    fprintf(diag,"\n");
     fclose(diag);
    }
   }
-  netFrames=netStalls=0;
-  // Bump seq by 2 so a subsequent match after a mid-match exit always resets client state.
+  netFrames=netStalls=0;stallTicks=latchedStalls=0;stallLatch=false;netstat::resetMatch();
   seq+=2;lease=0;pending={};
   return ret;
  }
  if(!(netFrames+netStalls))netStart=GetTickCount64();
- // giuroll stall tick: when it has to wait for the remote side (or re-sync clocks) its main hook inside
- // BattleManager::onProcess (0x482701) parks matchState at 4 for this scene tick and simulates nothing.
- // The native game never uses state 4, so this is not a game frame: publish nothing, keep seq, and do
- // not spend the input lease (a long stall must not expire it and leak the physical keyboard). The
- // override above stays applied on such ticks because giuroll latches the next frame's local input
- // on the first tick after an advance.
- if(bm && bm->matchState==4){++netStalls;return ret;}
+ if(bm && bm->matchState==4){
+  ++netStalls;++stallTicks;
+  if(applied && !stallLatch){stallLatch=true;latched=cmd;++latchedStalls;}
+  return ret;
+ }
+ stallLatch=false;
  ++netFrames;
  if(applied)--lease;
  ++seq;
- if(bm && peer!=INVALID_SOCKET){
-  Packet p{};fillPacket(p,*bm);
-  p.h={magic,version,2,u32(sizeof(Frame)+sizeof(Obj)*p.f.count),seq};
-  if(sendAll(&p,sizeof(Header)+p.h.length)&&ext)sendExt(*bm,nullptr);
+ const BYTE* obj=netstat::netObject();
+ ExtNet net{};
+ if(obj)netstat::fill(net,obj,stallTicks);
+ ExtConfirmed conf{};
+ const netstat::Slot* confirmedSlots[netstat::maxSend];unsigned nConfirmed=0;
+ const bool withConfirmed=obj && (netstat::giuroll&2);
+ const u32 newest=*reinterpret_cast<const u32*>(0x008985D8);
+ if(withConfirmed){
+  if(newest<netstat::prevNewest)netstat::resetMatch();
+  netstat::prevNewest=newest;
+  nConfirmed=netstat::collect(newest,conf,confirmedSlots);
  }
+ if(bm){
+  static Packet p;p={};fillPacket(p,*bm);
+  const unsigned len=sizeof(Frame)+sizeof(Obj)*p.f.count;
+  if(withConfirmed)netstat::published(newest,reinterpret_cast<const BYTE*>(&p.f),len);
+  if(peer!=INVALID_SOCKET){
+   p.h={magic,version,2,u32(len),seq};
+   if(sendAll(&p,sizeof(Header)+p.h.length)&&ext&&sendExt(*bm,nullptr,obj?&net:nullptr,withConfirmed?&conf:nullptr)){
+    static BYTE cbuf[sizeof(Header)+8+netstat::slotBytes];
+    for(unsigned i=0;i<nConfirmed;i++){
+     const auto& s=*confirmedSlots[i];
+     const u32 body=8+s.frameLen+s.extLen;
+     Header h{magic,version,7,body,seq};
+     memcpy(cbuf,&h,sizeof h);memcpy(cbuf+sizeof h,&s.frame,4);
+     const u32 fl=s.frameLen;memcpy(cbuf+sizeof h+4,&fl,4);
+     memcpy(cbuf+sizeof h+8,s.data,s.frameLen+s.extLen);
+     if(!sendAll(cbuf,int(sizeof h+body)))break;
+    }
+   }
+  }
+ }
+ if(withConfirmed)netstat::release();
+ stallTicks=0;
  return ret;
 }
 
@@ -526,7 +788,6 @@ struct Hook:S::BattleManager{
   if(netplayControl())return (this->*original)();
   if(fast||lockstep)battleThread=GetCurrentThreadId();
   if(lockstep && !seq){
-
    int actual=*reinterpret_cast<volatile int*>(0x8971D4); // 481879 -> 46D7F6
    fprintf(stderr,"local battle mode=%d characters=%d:%d native difficulty=%d\n",
      int(S::mainMode),leftCharacterManager.characterIndex,rightCharacterManager.characterIndex,actual);
@@ -545,10 +806,6 @@ struct Hook:S::BattleManager{
   std::array<Scope,2> scopes{};
   auto map=[](S::CharacterManager& c){return c.keyManager?c.keyManager->keymapManager:nullptr;};
   S::KeymapManager* km[]={map(leftCharacterManager),map(rightCharacterManager)};
-  // GUI: giuroll hooks 0046C900 and jumps straight to 0040A370, bypassing the
-  // KeymapManager vtable, so afterPoll never runs. 0040A370 reads the DirectInput
-  // buffer through km->bindings, so override those bytes around the tick instead.
-  // Headless/lockstep never load giuroll and keep the exact vtable scope.
   const bool keyBuffer=!lockstep && !batch;
   NetKeyGuard guard;
   for(unsigned i=0;i<2;i++){
@@ -576,7 +833,6 @@ struct Hook:S::BattleManager{
    static unsigned sampled[2]{},matches[2]{},joint=0;
    if(lockstep){
     bool differ=selfplay && memcmp(&pending[0],&pending[1],sizeof(Input));
-    // Count only ticks where nativePoll actually ran inside the player's scope.
     for(unsigned i=0;i<2;i++)if(scopes[i].changed){
      sampled[i]++;matches[i]+=!memcmp(&p.f.p[i].keys,&pending[i],sizeof(Input));
     }
@@ -592,8 +848,6 @@ struct Hook:S::BattleManager{
    if(lockstep && !sent)finish(75);
    if(sent && (batch||lockstep) && !closing &&
       (p.f.p1Wins>=2 || p.f.p2Wins>=2)){
-    // End this disposable child at the recorded terminal state, not a
-    // later replay-menu tick. Wait for the reader to close its receive side.
     if(lockstep)if(FILE* diag=fopen("rl_last_match.log","a")){
      fprintf(diag,"native_poll_exact=%u/%u,%u/%u joint_distinct_exact=%u\n",
        matches[0],sampled[0],matches[1],sampled[1],joint);fclose(diag);
@@ -628,16 +882,11 @@ int WINAPI batchError(HWND,LPCSTR msg,LPCSTR title,UINT){
  fflush(stderr);ExitProcess(72);
 }
 DWORD WINAPI frameWait(HANDLE h,DWORD ms){
- // 407F tick -> 408036/408059 -> 4195E0 -> wait for pacing event.
  if(ms==INFINITE && _ReturnAddress()==reinterpret_cast<void*>(0x41968D) &&
     GetCurrentThreadId()==battleThread && S::sceneId==S::SCENE_BATTLE &&
     (S::subMode==S::BATTLE_SUBMODE_REPLAY || (lockstep && allowed())))return WAIT_OBJECT_0;
  return WaitForSingleObject(h,ms);
 }
-// A headless game needs no audio. Left alone, every instance opens a DirectSound device, mixes its
-// effects and decodes the BGM stream. The game creates the device with CoCreateInstance(CLSID_DirectSound8)
-// and cannot run without one (it reports any failure in a dialog), so that one class is answered with the
-// RAM-only device of null_sound.cpp. Every other class is created as usual; SOKU_BRIDGE_SOUND=1 keeps audio.
 HRESULT WINAPI noSound(REFCLSID cls,LPUNKNOWN outer,DWORD ctx,REFIID iid,LPVOID* out){
  static const GUID ds8={0x3901cc3f,0x84b5,0x4fa4,{0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b}};
  if(!IsEqualGUID(cls,ds8))return CoCreateInstance(cls,outer,ctx,iid,out);
@@ -701,14 +950,11 @@ extern "C" __declspec(dllexport) bool Initialize(HMODULE self,HMODULE){
  }
  char smoke[2]{};
  vsComSmoke=GetEnvironmentVariableA("SOKU_BRIDGE_VSCOM_SMOKE",smoke,2)==1 && smoke[0]=='1';
- // SOKU_BRIDGE_EXT, else the ini key ext (the GUI game, started without our environment): exactly "1" turns the
- // extension packets on, anything else leaves the stream as is.
  ext=setting(L"SOKU_BRIDGE_EXT",L"ext",L"0")==L"1";
  auto match=setting(L"SOKU_BRIDGE_MATCH_MODE",L"match_mode",L"");
  auto lock=setting(L"SOKU_BRIDGE_RL_LOCKSTEP",L"rl_lockstep",L"0");
  if(!flag(lock) || (!match.empty() && match!=L"vscom" && match!=L"selfplay"))return false;
  selfplay=match==L"selfplay";lockstep=lock==L"1";vsComSmoke|=!match.empty();
- // Only private training games may wait through a learner update or another worker's reset.
  if(headless && lockstep && setting(L"SOKU_BRIDGE_LEARNER_WAIT",L"learner_wait",L"0")==L"1")
   barrierMs=300000;
  if((lockstep&&!vsComSmoke)||(selfplay&&!lockstep))return false;

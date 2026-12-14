@@ -32,6 +32,11 @@ def policy_bc(checkpoint, elo, style, temperature=None, btn_temperature=None, gr
               aggression=1.0, btn_floor=None, guard_gate=None, far_a_floor=None):
     """None means "use the checkpoint's InferenceSpec" (v8/v9 PPO: T=1.0, BC: T=0.6), the same
     contract evaluation and the --model-dir router use, so live play matches what was measured."""
+    import torch
+    ck_raw = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if (ck_raw.get("config") or {}).get("feature_version") == 14:
+        from soku_ai.predict_v14 import make_predictor_v14
+        return make_predictor_v14(ck_raw, temperature=temperature, greedy=greedy)
     from soku_ai.policy import make_predictor, read_inference_checkpoint
     return make_predictor(
         read_inference_checkpoint(checkpoint),
@@ -282,6 +287,56 @@ def confirmed_view(f, side, old):
     objects = tuple(o for o in f.objects if o.owner == side) + tuple(o for o in old.objects if o.owner != side)
     return dataclasses.replace(f, players=tuple(p), objects=objects)
 
+class DecidedQueue:
+    """Right-padded pending-decision queue synchronized with match/round start, replace_last, and K/own_lag changes.
+
+    Maintains the exact K world keys decided but not yet executed (oldest first), matching env.InputDelay:
+      - At match/round start: initialized to K neutral (0, 0, 0) entries (right-padded, never left-aligned).
+      - On replace_last (giuroll repeating frame F): rollback_last() restores the pre-F queue before re-deciding.
+      - On K change (sync_k): shrink drops oldest executed keys; grow prepends last_executed (giuroll semantics).
+    """
+
+    NEUTRAL = (0, 0, 0)
+    MAX_K = 8
+
+    def __init__(self, k: int = 0):
+        k = min(max(int(k), 0), self.MAX_K)
+        self.q = collections.deque([self.NEUTRAL] * k)
+        self.last_executed = self.NEUTRAL
+        self._snap = None
+
+    def __len__(self):
+        return len(self.q)
+
+    def pending(self) -> tuple:
+        return tuple(self.q)
+
+    def sync_k(self, new_k: int):
+        new_k = min(max(int(new_k), 0), self.MAX_K)
+        d = new_k - len(self.q)
+        if d > 0:
+            self.q.extendleft([self.last_executed] * d)
+        elif d < 0:
+            for _ in range(-d):
+                self.last_executed = self.q.popleft()
+
+    def rollback_last(self):
+        if self._snap is not None:
+            q_prev, last_prev = self._snap
+            self.q = collections.deque(q_prev)
+            self.last_executed = last_prev
+            self._snap = None
+
+    def push(self, key):
+        key = tuple(key)[:3]
+        self._snap = (tuple(self.q), self.last_executed)
+        if self.q:
+            self.q.append(key)
+            self.last_executed = self.q.popleft()
+        else:
+            self.last_executed = key
+
+
 class Agent:
     def __init__(self, args, router=None, predict=None):
         self.args = args
@@ -360,6 +415,9 @@ class Agent:
         prev = None
         prev_side = None
         prev_view = None
+        prev_ext_player = None
+        v14_kn = None
+        h = None
         prev_wall = None
         prev_time = None   # game frame counter (ext time) of the previous frame
         sent = None
@@ -478,10 +536,12 @@ class Agent:
                         # fallback before confirmed frames arrive), so use the v13.2 walk (4, min 2) here.
                         d_cap, d_min = 4, 2
                     delay = Delay(d_cap, cur_side, min_delay=d_min, **delay_kw)
+                v14_any = getattr(predict, "feature_version", 0) >= 14
                 macro = Macro(
                     hold_durations=hold_durations,
                     interruptible=interruptible,
-                    v8_mode=v8_mode,
+                    v8_mode=v8_mode and not v14_any,
+                    v14_mode=v14_any,
                 )
                 # A model trained for netplay expects its inputs to land `input_delay` frames after it decides
                 # them. Online the netcode already delays them by --net-input-lag frames, so only the rest is
@@ -489,16 +549,35 @@ class Agent:
                 model_lag = int(getattr(predict, "input_delay", 0) or 0)
                 own_lag = max(0, model_lag - getattr(a, "net_input_lag", 2)) if f.scene_id in (13, 14) else model_lag
                 pad = InputDelay(own_lag)
-                # v12 sees its own pending inputs (decided, not yet executed): the last model_lag decisions. v13 keeps
-                # the last 8 (its K can change every frame online: giuroll's local delay)
+                # Right-padded pending-decision queue matching env.InputDelay; synced on replace_last & K/own_lag.
                 v13_any = getattr(predict, "feature_version", 0) >= 13
-                decided = collections.deque(maxlen=8 if v13_any else model_lag) if (model_lag or v13_any) else None
+                init_k = min(max(model_lag, own_lag), DecidedQueue.MAX_K)
+                decided = DecidedQueue(init_k) if (model_lag or v13_any) else None
                 last_time = None
                 seg_start = int(self.cur_ext.time) if self.cur_ext is not None else None
                 hold_lock = bool(getattr(predict, "hold_lock", False))
                 det = Detector(cur_side)
-                h = None
+                new_match_score = (
+                    int(f.p1_wins) == 0
+                    and int(f.p2_wins) == 0
+                    and int(getattr(f, "current_round", 0)) == 0
+                )
+                had_round_progress = prev is not None and (
+                    int(prev.p1_wins) > 0
+                    or int(prev.p2_wins) > 0
+                    or int(getattr(prev, "current_round", 0)) > 0
+                )
+                hard_match_reset = (
+                    any(r in reasons for r in ("start", "reroute", "side", "scene"))
+                    or (new_match_score and had_round_progress)
+                )
+                if v14_any and not hard_match_reset and isinstance(h, tuple) and len(h) == 2:
+                    # V14: reset h_fast at round boundary, preserve match-persistent h_slow across rounds.
+                    h = (None, h[1])
+                else:
+                    h = None
                 prev_view = None
+                prev_ext_player = None
             else:
                 metrics.add(det.update(prev, f))
 
@@ -521,44 +600,69 @@ class Agent:
             # The packet that goes with the delayed view (opponent part as old as the opponent in it).
             view = delay.push(f, self.cur_ext)
             v13_live = bool(predict) and getattr(predict, "feature_version", 0) >= 13
+            v14_live = bool(predict) and getattr(predict, "feature_version", 0) >= 14
             nv = self.v13_netplay_view(last_time, seg_start) if (v13_live and f.scene_id in (13, 14)) else None
+            # Sync right-padded decided queue on replace_last and dynamic K / own_lag before interrupts & predict.
+            if v13_live and nv is not None:
+                k_eff = min(max(int(nv["k"]) + own_lag, 0), DecidedQueue.MAX_K)
+                if decided is not None:
+                    if nv["replace"]:
+                        decided.rollback_last()
+                    decided.sync_k(k_eff)
+            elif v13_live:
+                k_eff = min(max(int(getattr(predict, "input_delay", 0) or 0), own_lag), DecidedQueue.MAX_K)
+                if decided is not None:
+                    decided.sync_k(k_eff)
+            else:
+                k_eff = model_lag
             # the reflex interrupt reads the same opponent the model sees: online the confirmed snapshot (not the
             # speculative frames giuroll may still roll back), locally the delayed view
             iview = confirmed_view(f, cur_side, nv["opp"][0]) if nv is not None else view
-            macro.maybe_interrupt(prev_view, iview, cur_side)
-            if hold_lock:
-                # v12 hold lock, as in training: decide every frame in combos and at close range.
-                macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
-            elif getattr(predict, "air_frame_control", False):
-                # v13 trained with air-combo frame control: the same predicate on the fair view the model observes
-                # (netplay: the confirmed opponent snapshot; locally the delayed view)
-                macro.set_frame_control(air_combo_lock(iview, cur_side))
+            cur_ext_player = self.cur_ext.players[cur_side] if self.cur_ext is not None else None
+            if v14_live:
+                if v14_kn is None:
+                    from soku_ai.game_knowledge import knowledge
+                    v14_kn = knowledge()
+                macro.maybe_interrupt(
+                    prev_view, iview, cur_side,
+                    ext_prev=prev_ext_player, ext_cur=cur_ext_player, K=k_eff, kn=v14_kn,
+                )
+            else:
+                macro.maybe_interrupt(prev_view, iview, cur_side)
+                if hold_lock:
+                    # v12 hold lock, as in training: decide every frame in combos and at close range.
+                    macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
+                elif getattr(predict, "air_frame_control", False):
+                    # v13 trained with air-combo frame control: the same predicate on the fair view the model observes
+                    # (netplay: the confirmed opponent snapshot; locally the delayed view)
+                    macro.set_frame_control(air_combo_lock(iview, cur_side))
             use_defer = predict is not None and getattr(predict, "feature_version", 0) in (5, 7)
             if v13_live:
                 if nv is not None:
                     # netplay with confirmed snapshots: opponent from frame F - L of the confirmed history, K =
-                    # giuroll's local delay this frame, a repeated frame number replaces the newest entry
-                    act, h = predict(f, cur_side, h, ext=self.cur_ext, pending=tuple(decided), lag=nv["lag"],
-                                     k=nv["k"], opp=nv["opp"], replace_last=nv["replace"],
+                    # giuroll's local delay (+ own_lag) this frame, a repeated frame number replaces the newest entry
+                    act, h = predict(f, cur_side, h, ext=self.cur_ext,
+                                     pending=decided.pending() if decided is not None else (),
+                                     lag=nv["lag"], k=k_eff, opp=nv["opp"], replace_last=nv["replace"],
                                      **({"opp_prev": nv["opp_prev"]} if nv["opp_prev"] is not None else {}))
                     diag.v13_confirmed += 1
                 else:
-                    # v13 applies the observation delay itself: true frame + packet, the delay's lag and fill state
-                    k_cfg = int(getattr(predict, "input_delay", 0) or 0)
+                    # v13/v14 applies the observation delay itself: true frame + packet, the delay's lag and fill state
                     act, h = predict(f, cur_side, h, ext=self.cur_ext,
-                                     pending=tuple(decided)[-k_cfg:] if (decided is not None and k_cfg) else None,
+                                     pending=decided.pending() if (decided is not None and k_eff) else None,
                                      lag=delay.lag, ready=len(delay.history) > delay.lag)
                 last_time = int(self.cur_ext.time) if self.cur_ext is not None else None
             elif predict and getattr(predict, "feature_version", 0) >= 12:
                 act, h = predict(view, cur_side, h, ext=delay.view_ext,
-                                 pending=tuple(decided) if decided is not None else None)
+                                 pending=decided.pending() if decided is not None else None)
             elif predict:
                 act, h = predict(view, cur_side, h, defer_hist=True) if use_defer else predict(view, cur_side, h)
             else:
                 act = rule(t, player.face)
             key = macro.tick(act, player.face)
             if decided is not None:
-                decided.append(key)
+                decided.push(key)
+            prev_ext_player = cur_ext_player
             sent = pad.push(key)
             if use_defer and h is not None:
                 h[1].update_world(sent, player.face)

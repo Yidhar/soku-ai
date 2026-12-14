@@ -93,10 +93,22 @@ def delayed_ext(now, old, side, ready):
     if ready and old is now:
         return now
     players, objects, totals = list(now.players), list(now.objects), list(now.object_totals)
+    v14 = getattr(now, "v14", None)
     if ready and old is not None:
         players[1 - i], objects[1 - i], totals[1 - i] = old.players[1 - i], old.objects[1 - i], old.object_totals[1 - i]
+        if v14 is not None:
+            old_v14 = getattr(old, "v14", None)
+            v14_list = list(v14)
+            v14_list[1 - i] = old_v14[1 - i] if old_v14 is not None else w.ExtPlayerV14()
+            v14 = tuple(v14_list)
     else:
         players[1 - i], objects[1 - i], totals[1 - i] = _UNKNOWN_EXT_FIGHTER, (), 0
+        if v14 is not None:
+            v14_list = list(v14)
+            v14_list[1 - i] = w.ExtPlayerV14()
+            v14 = tuple(v14_list)
+    if v14 is not None:
+        return replace(now, players=tuple(players), objects=tuple(objects), object_totals=tuple(totals), v14=v14)
     return replace(now, players=tuple(players), objects=tuple(objects), object_totals=tuple(totals))
 
 
@@ -332,13 +344,16 @@ class InputDelay:
 
 
 class Macro:
-    def __init__(self, *, hold_durations=HOLD_DURATIONS, interruptible=False, v8_mode=False):
+    def __init__(self, *, hold_durations=HOLD_DURATIONS, interruptible=False, v8_mode=False, v14_mode=False):
         self.q = deque()
         self.hold_durations = tuple(int(x) for x in hold_durations)
         self.interruptible = bool(interruptible)
         self.v8_mode = bool(v8_mode)
+        self.v14_mode = bool(v14_mode)
         self._in_motion = False
+        self._motion_face = None
         self._last_ego_dir = 0
+        self._last_emitted_bit5 = False
         # Experiment switch: while on, a plain action is held for one frame only (decide every frame).
         self.frame_control = False
 
@@ -351,19 +366,29 @@ class Macro:
     def clear(self):
         self.q.clear()
         self._in_motion = False
+        self._motion_face = None
         self._last_ego_dir = 0
+        self._last_emitted_bit5 = False
 
-    def maybe_interrupt(self, prev_view, cur_view, side: int) -> bool:
+    def maybe_interrupt(self, prev_view, cur_view, side: int, *, ext_prev=None, ext_cur=None, K: int = 0, kn=None) -> bool:
         """Clear queued hold ticks on a fair-view reflex interrupt. NEVER interrupts a 3-frame motion input."""
-        if self.interruptible and self.q and not self._in_motion and should_interrupt(prev_view, cur_view, side):
-            self.q.clear()
-            return True
+        if self.interruptible and self.q and not self._in_motion:
+            hit = should_interrupt(prev_view, cur_view, side)
+            if not hit and self.v14_mode and prev_view is not None and cur_view is not None:
+                from .v14_action import should_interrupt_v14
+                hit = should_interrupt_v14(
+                    prev_view.players[side], cur_view.players[side], ext_prev, ext_cur, K, kn
+                )
+            if hit:
+                self.q.clear()
+                return True
         return False
 
     def _record_world(self, key, face):
-        kx, ky, _ = key
+        kx, ky, btn = key
         ego = 1 if face >= 0 else -1
         self._last_ego_dir = _DIR_TO_IDX.get((int(kx) * ego, int(ky)), 0)
+        self._last_emitted_bit5 = bool(int(btn) & 0x20)
 
     def tick(self, action, face):
         if len(action) == 3:
@@ -375,23 +400,55 @@ class Macro:
             raise ValueError("policy action")
         if not 0 <= direction < 9 or not 0 <= buttons < 64 or not 0 <= intent < 9 or not 0 <= hold_idx < len(self.hold_durations):
             raise ValueError("policy action")
+        if self.q and self._in_motion and self._motion_face is not None and face != self._motion_face:
+            # Crossup abort: facing flipped mid-motion, drop stale motion and execute the new action cleanly.
+            self.q.clear()
+            self._in_motion = False
+            self._motion_face = None
         if self.q:
             key = self.q.popleft()
             if not self.q:
                 self._in_motion = False
+                self._motion_face = None
             self._record_world(key, face)
             return key
         self._in_motion = False
+        self._motion_face = None
         if intent in MOTIONS:
             seq = list(MOTIONS[intent])
-            # P1 #6: Prepend 1 neutral frame if 22/66/44 repeats an already-held beat-1 direction (rising-edge dash fix).
-            if self.v8_mode and intent in (4, 6, 7) and self._last_ego_dir == seq[0]:
+            # P1 #6: Prepend 1 neutral frame if 22/66 repeats an already-held beat-1 direction (rising-edge dash fix).
+            # V14 fix: do NOT prepend neutral before 44 (intent=7) when 4 is held/guarding (avoids guard drop on beat 1).
+            if (self.v8_mode or self.v14_mode) and intent in (4, 6) and self._last_ego_dir == seq[0]:
                 seq = [0] + seq
             for j, d in enumerate(seq):
                 x, y = DIR[d]
                 self.q.append((x * face, y, buttons if j == len(seq) - 1 and intent in SKILL_MOTION_INTENTS else 0))
             self._in_motion = len(self.q) > 1
+            self._motion_face = face if self._in_motion else None
             key = self.q.popleft()
+            self._record_world(key, face)
+            return key
+        if self.v14_mode:
+            if intent == 5:
+                # UseCard: exclusive owner of bit5 (Sp=0x20 or D+Sp=0x28), fixed hold=1.
+                # Rising-edge pulse uses ONLY own previous emitted bit5 (ZERO memory peek).
+                btn_out = (buttons & 0x08) | 0x20
+                if self._last_emitted_bit5:
+                    rel_key = (*DIR[direction], btn_out & ~0x20)
+                    self.q.append((*DIR[direction], btn_out))
+                    self._in_motion = True
+                    self._motion_face = face
+                    self._record_world(rel_key, face)
+                    return rel_key
+                key = (*DIR[direction], btn_out)
+                self._record_world(key, face)
+                return key
+            btn_out = buttons & ~0x20
+            key = (*DIR[direction], btn_out)
+            if intent == 0:
+                dur = 1 if self.frame_control else self.hold_durations[hold_idx]
+                for _ in range(dur - 1):
+                    self.q.append(key)
             self._record_world(key, face)
             return key
         btn_out = buttons if self.v8_mode else (32 if intent == 5 else buttons)
@@ -624,7 +681,7 @@ class HeadlessBattleEnv:
                  p1_expose_opp_cards=False, p2_expose_opp_cards=False,
                  p1_hold_durations=HOLD_DURATIONS, p2_hold_durations=HOLD_DURATIONS,
                  p1_interruptible=False, p2_interruptible=False,
-                 p1_v8_macro=False, p2_v8_macro=False, p1_deck=None, p2_deck=None,
+                 p1_v8_macro=False, p2_v8_macro=False, p1_v14_macro=False, p2_v14_macro=False, p1_deck=None, p2_deck=None,
                  p1_input_delay=0, p2_input_delay=0,
                  p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False,
                  p1_air_frame_control=False, p2_air_frame_control=False,
@@ -673,6 +730,8 @@ class HeadlessBattleEnv:
         self.hold_durations = (tuple(p1_hold_durations), tuple(p2_hold_durations))
         self.interruptible = (bool(p1_interruptible), bool(p2_interruptible))
         self.v8_macro = (bool(p1_v8_macro), bool(p2_v8_macro))
+        self.v14_macro = (bool(p1_v14_macro), bool(p2_v14_macro))
+        self._last_exts = None
         # Experiment switches (both off by default, which leaves the environment exactly as it was):
         # netplay-like input delay, and single-frame decisions while the opponent is in hitstun / guard crush.
         self.input_delay = (int(p1_input_delay), int(p2_input_delay))
@@ -702,6 +761,7 @@ class HeadlessBattleEnv:
                 hold_durations=self.hold_durations[i],
                 interruptible=self.interruptible[i],
                 v8_mode=self.v8_macro[i],
+                v14_mode=self.v14_macro[i],
             )
             for i in self.sides
         ]
@@ -711,6 +771,7 @@ class HeadlessBattleEnv:
         self.detectors = [Detector(i) for i in self.sides]
         self.rewards = [self.reward_factory() for i in self.sides]
         self._last_views = [None for _ in self.sides]
+        self._last_exts = [None for _ in self.sides]
 
     def reset(self, *, seed=None, options=None):
         import os, time, subprocess
@@ -790,6 +851,7 @@ class HeadlessBattleEnv:
             views = [d.push(self.current, self.current_ext) for d in self.buffers]
             self._apply_frame_control(views, at_reset=True)
             self._last_views = views
+            self._last_exts = [self.current_ext.players[i] if self.current_ext is not None else None for i in self.sides]
             return self._perspectives(views), self._info({"critic": self.current})
         except BaseException as exc:
             self._abort(exc)
@@ -881,11 +943,24 @@ class HeadlessBattleEnv:
             if round_start:
                 self._round()
             views = [d.push(f, self.current_ext) for d in self.buffers]
+            cur_exts = [self.current_ext.players[i] if self.current_ext is not None else None for i in self.sides]
             if not round_start:
+                kn = None
+                if any(self.v14_macro[i] for i in self.sides):
+                    from .game_knowledge import knowledge
+                    kn = knowledge()
                 for i in self.sides:
-                    self.macros[i].maybe_interrupt(self._last_views[i], views[i], i)
+                    if self.v14_macro[i]:
+                        prev_ext = self._last_exts[i] if self._last_exts is not None else None
+                        self.macros[i].maybe_interrupt(
+                            self._last_views[i], views[i], i,
+                            ext_prev=prev_ext, ext_cur=cur_exts[i], K=self.input_delay_now(i), kn=kn,
+                        )
+                    else:
+                        self.macros[i].maybe_interrupt(self._last_views[i], views[i], i)
             self._apply_frame_control(views)
             self._last_views = views
+            self._last_exts = cur_exts
             self.done = terminal or trunc
             info = self._info({
                 "critic": f,

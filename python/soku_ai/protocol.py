@@ -52,13 +52,20 @@ class Frame:
 # Frame numbers are the game's frame counter (Ext.time), continuous over a match: the state of a frame packet whose
 # packet has time F is the state at the start of frame F, the same instant a snapshot of frame F holds. When giuroll
 # raises its delay during a rollback, a frame packet can repeat the previous packet's time with a corrected state.
+# ExtHead.flags bit 4 (EXT_V14 = 0x10): appended at the end of the kind-6 payload (after object records, and after
+# ExtNet / ExtConfirmed when present), two fixed-size ExtPlayerV14 records [P1, P2] (51 bytes each, 102 bytes total).
+# Carries V14 Actor-fair HUD/visual/skill fields plus CTDE Critic-only internal timers (clearly separated; Actor must
+# NEVER read CTDE-only fields). Older packets without EXT_V14 decode with Ext.v14 = None.
 EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 256, 0x01, 0x02
-EXT_CONFIRMED, EXT_TRUNCATED, CONFIRMED_KIND = 0x04, 0x08, 7
-EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB = map(Struct, (
-    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i", "<4BH2B", "<IB"))
-assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB)] == [16,528,48,56,16,8,5]
+EXT_CONFIRMED, EXT_TRUNCATED, EXT_V14, CONFIRMED_KIND = 0x04, 0x08, 0x10, 7
+EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14 = map(Struct, (
+    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i", "<4BH2B", "<IB",
+    "<3Bhfh16s3hiB5Bhfh"))
+assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14)] == [
+    16, 528, 48, 56, 16, 8, 5, 51]
 EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
-EXT_MAX = EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size) + EXT_NETB.size + EXT_CONFB.size
+EXT_MAX = (EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size)
+           + EXT_NETB.size + EXT_CONFB.size + 2*EXT_PLAYER_V14.size)
 CONFIRMED_HEAD = Struct("<2I")   # kind 7: frame, frame body length; then the frame body and the extension body
 _NO_BOXES = ((0,0,0,0),)*5
 
@@ -129,6 +136,39 @@ class ExtNet:
     confirmed_count:int=0            # EXT_CONFIRMED: kind-7 packets that follow
 
 @dataclass(frozen=True)
+class ExtPlayerV14:
+    """Per-player V14 extension fields (ExtHead.flags & EXT_V14; cpp/soku_bridge/wire.hpp ExtPlayerV14).
+    Strictly partitioned into Actor-fair fields (HUD/visual/public) and CTDE Critic-only fields (ZERO Actor access)."""
+    # --- Actor-fair fields (HUD / visual / public) ---
+    deck_remaining:int=0                  # +0x5C0 u8: deckInfo.deck.size (0..20 HUD count ONLY, NEVER undrawn card IDs)
+    hand_card_used:int=0                  # +0x60C u8: hand.handCardUsed (used/discarded count)
+    has_spotlight:int=0                   # +0x4CD u8: Calm weather spotlight visual indicator (0/1)
+    confusion_timer:int=0                 # +0x524 i16: confusionDebuffTimer (visual confusion state)
+    magic_potion_timer:float=0.0          # +0x848 f32: magicPotionTimeLeft (float in SokuLib Player.hpp:186)
+    stopwatch_timer:int=0                 # +0x84C i16: stopwatchTimeLeft
+    skill_levels_raw:bytes=bytes(16)      # +0x6A4 u8[16]: effectiveSkillLevel (distinct from +0x6C4 skills)
+    # --- CTDE Critic-only fields (ZERO Actor access; training/SMDP-only!) ---
+    melee_invul_timer:int=0               # +0x51C i16: CTDE-only
+    grab_invul_timer:int=0                # +0x51E i16: CTDE-only
+    projectile_invul_timer:int=0          # +0x520 i16: CTDE-only
+    superarmor_damage_taken:int=0         # +0x188 i32: CTDE-only (unsigned int in SokuLib CharacterManager.hpp:149)
+    skill_cancel_count:int=0              # +0x4C8 u8: CTDE-only (int clamped 0..255)
+    skill_cancels_used:tuple=(0,0,0,0,0)  # +0x800 u8[5]: CTDE-only (bool[5] at true +0x800, bypassing +0x10 bug)
+    river_mist_counter:int=0              # +0x4D4 i16: CTDE-only
+    river_mist_speed:float=0.0            # +0x74C f32: CTDE-only (riverMistAdditionalSpeed)
+    spell_stop_counter:int=0              # +0x4A6 i16: CTDE-only / SMDP freeze dt=0
+
+EXT_V14_ACTOR_FAIR_FIELDS = (
+    "deck_remaining", "hand_card_used", "has_spotlight", "confusion_timer",
+    "magic_potion_timer", "stopwatch_timer", "skill_levels_raw",
+)
+EXT_V14_CTDE_ONLY_FIELDS = (
+    "melee_invul_timer", "grab_invul_timer", "projectile_invul_timer",
+    "superarmor_damage_taken", "skill_cancel_count", "skill_cancels_used",
+    "river_mist_counter", "river_mist_speed", "spell_stop_counter",
+)
+
+@dataclass(frozen=True)
 class Ext:
     seq:int
     time:int=0                       # 0x008985D8 u32: the game's frame counter
@@ -141,6 +181,7 @@ class Ext:
     object_totals:tuple=(0,0)        # length of each object list in the game
     net:object=None                  # ExtNet (flags & EXT_NET) or None
     confirmed:tuple=()               # ConfirmedFrame snapshots that followed this packet (frame_ext), oldest first
+    v14:object=None                  # (ExtPlayerV14, ExtPlayerV14) when flags & EXT_V14, else None
 
 @dataclass(frozen=True)
 class ConfirmedFrame:
@@ -176,6 +217,19 @@ def encode_ext(e):
         n=e.net
         data.extend(EXT_NETB.pack(n.local_delay,n.spec_frames,n.rollback_depth,n.rollbacks,n.stall_ticks,n.giuroll,n.is_host))
         if e.flags&EXT_CONFIRMED: data.extend(EXT_CONFB.pack(n.confirmed_frame,n.confirmed_count))
+    if bool(e.flags&EXT_V14)!=(e.v14 is not None):
+        raise ValueError("ext v14 block")
+    if e.v14 is not None:
+        if len(e.v14)!=2: raise ValueError("ext v14 cardinality")
+        for p14 in e.v14:
+            if len(p14.skill_levels_raw)!=16 or len(p14.skill_cancels_used)!=5:
+                raise ValueError("ext v14 field length")
+            data.extend(EXT_PLAYER_V14.pack(
+                p14.deck_remaining, p14.hand_card_used, p14.has_spotlight, p14.confusion_timer,
+                p14.magic_potion_timer, p14.stopwatch_timer, p14.skill_levels_raw,
+                p14.melee_invul_timer, p14.grab_invul_timer, p14.projectile_invul_timer,
+                p14.superarmor_damage_taken, p14.skill_cancel_count, *p14.skill_cancels_used,
+                p14.river_mist_counter, p14.river_mist_speed, p14.spell_stop_counter))
     return packet(EXT_KIND,e.seq,data)
 
 def decode_ext(seq,data):
@@ -208,8 +262,16 @@ def decode_ext(seq,data):
             if pos+EXT_CONFB.size>len(data): raise ValueError("ext net span")
             net=replace(net,**dict(zip(("confirmed_frame","confirmed_count"),EXT_CONFB.unpack_from(data,pos))))
             pos+=EXT_CONFB.size
+    v14=None
+    if flags&EXT_V14:
+        if pos+2*EXT_PLAYER_V14.size>len(data): raise ValueError("ext v14 span")
+        p14s=[]
+        for _ in range(2):
+            v=EXT_PLAYER_V14.unpack_from(data,pos); pos+=EXT_PLAYER_V14.size
+            p14s.append(ExtPlayerV14(*v[:12], v[12:17], *v[17:]))
+        v14=tuple(p14s)
     if pos!=len(data): raise ValueError("ext object span")
-    return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1),net)
+    return Ext(seq,time,stage,stage2,bgm,flags,tuple(ps),tuple(objects),(t0,t1),net,(),v14)
 
 def encode_confirmed(seq,c):
     """Kind-7 packet of a ConfirmedFrame (the bridge's layout; for tests and tools)."""

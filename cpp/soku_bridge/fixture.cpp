@@ -28,10 +28,16 @@ int main(int argc,char** argv){
  if(!strcmp(argv[1],"check")){
   return !(check(1,Hello{2,1,128}) && check(3,Input{-1,1,63}) && check(4,Control{1}) && check(5,DualInput{{{-1,1,63},{1,-1,17}}}) && getchar()==EOF);
  }
- if(!strcmp(argv[1],"ext")){
-  // One extension packet with every field set to a distinct value (tests/test_wire_ext.py decodes it).
+ const bool isExt=!strcmp(argv[1],"ext"), isExtNet=!strcmp(argv[1],"ext-net"),
+            isExtV14=!strcmp(argv[1],"ext-v14"), isExtNetV14=!strcmp(argv[1],"ext-net-v14");
+ if(isExt || isExtNet || isExtV14 || isExtNetV14){
+  const bool withNet=isExtNet || isExtNetV14;
+  const bool withConf=isExtNetV14;
+  const bool withV14=isExtV14 || isExtNetV14;
   auto bits=[](float f){u32 v;memcpy(&v,&f,4);return v;};
-  ExtHead head{0x01020304,17,18,33,0,{3,1},{2,1}};
+  ExtHead head{0x01020304,17,18,33,u8(extObjV2|(withNet?extNet:0)|(withConf?extConfirmed:0)|(withV14?extV14:0)),{3,1},{2,1}};
+  ExtNet net{2,5,4,3,0x0102,3,1};
+  ExtConfirmed conf{4321,0};
   ExtPlayer pl[2]{};
   auto& a=pl[0];
   a.frame=123456;a.image=0x00050011;a.fflags=0x25;a.aflags=0x400008;a.hitstop=-3;a.nAttack=1;a.nHurt=2;a.hurtRot=2;a.attackRot=1;
@@ -44,15 +50,58 @@ int main(int argc,char** argv){
   a.keyValid=1;a.tailLen=0x5C;for(int i=0;i<8;i++)a.keys[i]=i*3-5;a.tail[0]=1;a.tail[0x46]=0x34;a.tail[0x47]=0x12;a.tail[0x5B]=0xEE;
   pl[1].frame=0xFFFFFFFF;pl[1].image=0x80000000;pl[1].hitstop=12;pl[1].keyValid=2;pl[1].keys[2]=77;pl[1].tailLen=4;pl[1].tail[3]=9;
   ExtObj o[3]{};
-  o[0]={0x12345678,bits(1.5f),bits(-2.5f),bits(3.0f),bits(-4.0f),601,0x00030154,0x400,0x400000,856,-3000,2,-1,2,1,0,2,1};
+  o[0]={0x12345678,bits(1.5f),bits(-2.5f),bits(3.0f),bits(-4.0f),601,0x00030154,0x400,0x400000,856,-3000,2,-1,2,1,0,2,1,2,3,6,-1,5,-7};
   o[1].id=0;
-  o[2]={0x0BADF00D,bits(640.0f),bits(0.0f),0,0,5,221,0,0,805,0,0,1,1,0,0,0,0};
+  o[2]={0x0BADF00D,bits(640.0f),bits(0.0f),0,0,5,221,0,0,805,0,0,1,1,0,0,0,0,0,0,0,0,0,0};
   ExtBox b0[]={{11,12,13,14},{21,22,23,24},{31,32,33,34},{41,42,43,44}}; // hurt, attack 0, attack 1, rotation of attack 1
   ExtBox b2[]={{-100,-200,100,0}};
-  Header h{magic,version,6,u32(sizeof head+sizeof pl+sizeof o+sizeof b0+sizeof b2),0x12345678};
+  ExtPlayerV14 v14[2]{};
+  v14[0].deckRemaining=14;v14[0].handCardUsed=6;v14[0].hasSpotlight=1;v14[0].confusionTimer=180;
+  v14[0].magicPotionTimer=bits(240.5f);v14[0].stopwatchTimer=95;
+  for(int i=0;i<16;i++)v14[0].skillLevelsRaw[i]=u8(i%5);
+  v14[0].meleeInvulTimer=12;v14[0].grabInvulTimer=8;v14[0].projectileInvulTimer=-1;
+  v14[0].superarmorDamageTaken=1750;v14[0].skillCancelCount=3;
+  v14[0].skillCancelsUsed[0]=1;v14[0].skillCancelsUsed[2]=1;v14[0].skillCancelsUsed[4]=1;
+  v14[0].riverMistCounter=420;v14[0].riverMistSpeed=bits(-2.25f);v14[0].spellStopCounter=45;
+  v14[1].deckRemaining=20;v14[1].handCardUsed=0;v14[1].hasSpotlight=0;v14[1].confusionTimer=-1;
+  v14[1].magicPotionTimer=bits(0.0f);v14[1].stopwatchTimer=0;
+  v14[1].skillLevelsRaw[0]=4;v14[1].skillLevelsRaw[15]=2;
+  v14[1].meleeInvulTimer=0;v14[1].grabInvulTimer=15;v14[1].projectileInvulTimer=30;
+  v14[1].superarmorDamageTaken=0;v14[1].skillCancelCount=1;v14[1].skillCancelsUsed[1]=1;
+  v14[1].riverMistCounter=-10;v14[1].riverMistSpeed=bits(3.5f);v14[1].spellStopCounter=0;
+  const u32 bodyLen=u32(sizeof head+sizeof pl+sizeof o+sizeof b0+sizeof b2
+    +(withNet?sizeof net:0)+(withConf?sizeof conf:0)+(withV14?sizeof v14:0));
+  Header h{magic,version,6,bodyLen,0x12345678};
   return !(fwrite(&h,sizeof h,1,stdout)==1 && fwrite(&head,sizeof head,1,stdout)==1 && fwrite(pl,sizeof pl,1,stdout)==1 &&
     fwrite(&o[0],sizeof o[0],1,stdout)==1 && fwrite(b0,sizeof b0,1,stdout)==1 && fwrite(&o[1],sizeof o[1],1,stdout)==1 &&
-    fwrite(&o[2],sizeof o[2],1,stdout)==1 && fwrite(b2,sizeof b2,1,stdout)==1);
+    fwrite(&o[2],sizeof o[2],1,stdout)==1 && fwrite(b2,sizeof b2,1,stdout)==1 &&
+    (!withNet || fwrite(&net,sizeof net,1,stdout)==1) &&
+    (!withConf || fwrite(&conf,sizeof conf,1,stdout)==1) &&
+    (!withV14 || fwrite(v14,sizeof v14,1,stdout)==1));
+ }
+ if(!strcmp(argv[1],"confirmed")){
+  const u32 sq=0x12345678;
+  Frame f=sample(1);Obj o{1.5f,-2.0f,3.0f,0,30,20,1,1,1,0,2};
+  Header h{magic,version,2,u32(sizeof f+sizeof o),sq};
+  bool ok=fwrite(&h,sizeof h,1,stdout)==1 && fwrite(&f,sizeof f,1,stdout)==1 && fwrite(&o,sizeof o,1,stdout)==1;
+  ExtHead head{1003,17,18,33,u8(extObjV2|extNet|extConfirmed),{0,0},{0,0}};
+  ExtPlayer pl[2]{};pl[0].frame=77;pl[1].keyValid=1;
+  ExtNet net{0,2,3,1,0,3,1};ExtConfirmed conf{1001,2};
+  h={magic,version,6,u32(sizeof head+sizeof pl+sizeof net+sizeof conf),sq};
+  ok=ok && fwrite(&h,sizeof h,1,stdout)==1 && fwrite(&head,sizeof head,1,stdout)==1 && fwrite(pl,sizeof pl,1,stdout)==1 &&
+     fwrite(&net,sizeof net,1,stdout)==1 && fwrite(&conf,sizeof conf,1,stdout)==1;
+  const u32 frs[2]={1000u,1001u};
+  for(u32 fr:frs){
+   Frame cf=sample(fr==1000?1:0);cf.p[0].hp=i16(fr-900);
+   ExtHead ch{fr,17,18,33,u8(extObjV2|(fr==1001?extTruncated:0)),{fr==1001?u16(300):u16(0),0},{0,0}};
+   ExtPlayer cp[2]{};cp[1].frame=fr;
+   const u32 fl=sizeof cf+(fr==1000?sizeof o:0);
+   h={magic,version,7,u32(8+fl+sizeof ch+sizeof cp),sq};
+   ok=ok && fwrite(&h,sizeof h,1,stdout)==1 && fwrite(&fr,4,1,stdout)==1 && fwrite(&fl,4,1,stdout)==1 &&
+      fwrite(&cf,sizeof cf,1,stdout)==1 && (fr!=1000 || fwrite(&o,sizeof o,1,stdout)==1) &&
+      fwrite(&ch,sizeof ch,1,stdout)==1 && fwrite(cp,sizeof cp,1,stdout)==1;
+  }
+  return !ok;
  }
  int n=atoi(argv[1]);if(n<0||n>128)return 2;
  Header h{magic,version,2,u32(sizeof(Frame)+n*sizeof(Obj)),0xffffffff};

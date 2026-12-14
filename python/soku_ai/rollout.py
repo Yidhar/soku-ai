@@ -14,6 +14,7 @@ Phase 9 (v8) upgrades:
 - Production-parity opponent inference via `InferenceSpec.from_checkpoint(ck)` (v4 T=0.7 +
   guard_gate=0.35 + far_a_floor; v8 native contract), while preserving legacy fv<=7 behavior.
 """
+from dataclasses import dataclass
 import inspect
 import random
 import sys
@@ -22,7 +23,16 @@ import time
 
 import numpy as np
 import torch
-from .env import HOLD_DURATIONS_V8, HeadlessBattleEnv, draw_pool_deck, is_active_match_state, load_deck_pool, random_skill_deck, side_ext
+from .env import (
+    HOLD_DURATIONS_V8,
+    HeadlessBattleEnv,
+    InputDelay,
+    draw_pool_deck,
+    is_active_match_state,
+    load_deck_pool,
+    random_skill_deck,
+    side_ext,
+)
 
 _REAL_HEADLESS_ENV = HeadlessBattleEnv
 LAUNCH_STAGGER_SECONDS = 0.35
@@ -130,6 +140,228 @@ def pool_char_records(plan, path, chars):
     """PFSP records of (opponent path, opponent character), in the order of chars."""
     per = (plan.get("pool_chars") or {}).get(path) or {}
     return [per.get(str(c), per.get(c, (0, 0))) for c in chars]
+
+
+def _standby_task_signature(plan):
+    """Canonical task fingerprint verified before reusing a pre-booted standby worker.
+
+    Checks mode, learner characters + weights, difficulty, script flags, opponent list, opponent
+    sampling weights (com_weights / PFSP pool / mx_draw / anchor share / mirror_keep), deck config,
+    and reward config (reward_profile / aggression / aggression_range / aggressive).
+    """
+    dual = bool(plan.get("dual", False))
+    hard_frac = float(plan.get("pfsp_hard_frac", 1.0))
+    opponents = tuple(int(c) for c in (plan.get("opponents") or ()))
+    p1_chars = tuple(plan_p1_chars(plan))
+    p1_cw = plan.get("p1_char_weights")
+    p1_cw_sig = tuple(round(float(w), 6) for w in p1_cw) if p1_cw is not None else None
+    com_w = plan.get("com_weights")
+    com_w_sig = tuple(round(float(w), 6) for w in com_w) if com_w is not None else None
+    mx_draw = plan.get("mx_draw")
+    mx_sig = (tuple(mx_draw[0]), tuple(round(float(w), 6) for w in mx_draw[1])) if mx_draw else None
+    pool = plan.get("pool") or {}
+    if dual and pool:
+        pool_keys = tuple(sorted(pool.keys()))
+        pool_w = tuple(
+            round(float(w), 6)
+            for w in pfsp_weights([pool[k] for k in pool_keys], hard_frac=hard_frac)
+        )
+        pool_sig = (pool_keys, pool_w)
+    else:
+        pool_sig = None
+    aggr_rng = plan.get("aggression_range")
+    aggr_rng_sig = tuple(float(x) for x in aggr_rng) if aggr_rng is not None else None
+    return (
+        dual,
+        p1_chars,
+        p1_cw_sig,
+        int(plan.get("difficulty", 3)),
+        bool(plan.get("script_com") and not dual),
+        bool(plan.get("script_ext") and plan.get("script_com") and not dual),
+        opponents,
+        com_w_sig,
+        pool_sig,
+        mx_sig,
+        plan.get("anchor_path"),
+        round(float(plan.get("bc_anchor_frac", 0.0)), 6),
+        bool(plan.get("anchor_quota_only", False)),
+        round(hard_frac, 6),
+        round(float(plan.get("mirror_keep", 1.0)), 6),
+        plan.get("reward_profile", "default"),
+        round(float(plan.get("aggression", 1.0)), 6),
+        aggr_rng_sig,
+        bool(plan.get("aggressive", False)),
+        bool(plan.get("random_decks", False)),
+        plan.get("deck_pool"),
+        round(float(plan.get("pool_p1", 0.0)), 6),
+        round(float(plan.get("pool_p2", 0.0)), 6),
+        round(float(plan.get("random_skill_decks", 0.0)), 6),
+    )
+
+
+def _standby_spec_matches_plan(spec, plan) -> bool:
+    """True iff a pre-booted standby spec still matches `plan`'s opponents, weights, and reward config."""
+    if spec.get("task_sig") is not None:
+        if spec["task_sig"] != _standby_task_signature(plan):
+            return False
+    else:
+        # Backward compatibility for synthetic specs constructed without task_sig
+        if spec["dual"] != bool(plan.get("dual", False)):
+            return False
+        if spec["p1_char"] not in plan_p1_chars(plan):
+            return False
+        if spec["difficulty"] != int(plan.get("difficulty", 3)):
+            return False
+        if bool(spec.get("script_com")) != bool(plan.get("script_com") and not plan.get("dual", False)):
+            return False
+        if bool(spec.get("script_ext")) != bool(
+            plan.get("script_ext") and plan.get("script_com") and not plan.get("dual", False)
+        ):
+            return False
+        if spec.get("reward_profile") is not None and spec["reward_profile"] != plan.get("reward_profile", "default"):
+            return False
+    if spec["dual"]:
+        if plan.get("mx_draw"):
+            valid_paths = set(plan["mx_draw"][0])
+        else:
+            valid_paths = set((plan.get("pool") or {}).keys())
+            if plan.get("anchor_path"):
+                valid_paths.add(plan["anchor_path"])
+        if valid_paths and spec.get("opp_path") not in valid_paths:
+            return False
+    else:
+        opps = plan.get("opponents")
+        p2_char = (spec.get("env_kwargs") or {}).get("p2_char")
+        if opps and p2_char is not None and p2_char not in opps:
+            return False
+    return True
+
+
+@dataclass
+class FastForwardResult:
+    """Outcome of stepping NOOP across inter-round dead/cutscene frames with zero NN inference."""
+    view: object
+    info: dict
+    term: bool
+    trunc: bool
+    skipped: int
+    reward: float
+    round_started: bool
+    reset_performed: bool
+
+
+def fast_forward_inter_round_noop(
+    env,
+    view,
+    info,
+    *,
+    two: bool = False,
+    max_steps: int = 400,
+    memory_state: dict | None = None,
+    on_reset_fast=None,
+) -> FastForwardResult:
+    """Elide ~150-250 inter-round dead/cutscene frames after KO with zero NN calls.
+
+    Steps `env.step(NOOP)` until the next round is active (`is_active_match_state(critic)` and all
+    players alive with `hp > 0`), or the match terminates/truncates, or `max_steps` is reached.
+    Upon reaching the new round, explicitly resets per-round transient state (`Macro`, `InputDelay`,
+    `Delay`, and `h_fast`) while strictly preserving match-persistent `h_slow` and `opp_profile`!
+    """
+    noop_single = (0, 0, 0, 0)
+    noop = (noop_single, noop_single) if two else noop_single
+
+    def _is_alive_frame(inf) -> bool:
+        c = inf.get("critic") if isinstance(inf, dict) else None
+        if c is None:
+            return True
+        return bool(is_active_match_state(c) and all(p.hp > 0 for p in c.players))
+
+    term = bool(getattr(env, "done", False))
+    trunc = False
+    skipped = 0
+    acc_reward = 0.0
+    round_started = False
+
+    while not term and not trunc and not _is_alive_frame(info) and skipped < max_steps:
+        view, r, term, trunc, info = env.step(noop)
+        skipped += 1
+        r0 = r[0] if (two and isinstance(r, (tuple, list))) else r
+        acc_reward += float(r0)
+        if isinstance(info, dict) and (info.get("true_round_start") or info.get("round_change")):
+            round_started = True
+            if _is_alive_frame(info):
+                break
+
+    if _is_alive_frame(info) and skipped > 0:
+        round_started = True
+
+    reset_performed = False
+    if round_started and not term and not trunc:
+        # Reset Macro queues (clear held inputs / pending motion sequences)
+        macros = getattr(env, "macros", None)
+        if macros is not None:
+            for m in macros:
+                if hasattr(m, "clear"):
+                    m.clear()
+        elif hasattr(env, "macro") and hasattr(env.macro, "clear"):
+            env.macro.clear()
+
+        # Reset InputDelay queues to neutral while preserving current delay K
+        pending = getattr(env, "pending", None)
+        if pending is not None:
+            for i, q in enumerate(pending):
+                if isinstance(q, InputDelay):
+                    pending[i] = InputDelay(q.frames, grow=q.grow, shrink=q.shrink)
+                elif hasattr(q, "q"):
+                    n_q = len(q.q)
+                    q.q.clear()
+                    q.q.extend([(0, 0, 0)] * n_q)
+                    if hasattr(q, "last"):
+                        q.last = (0, 0, 0)
+
+        # Ensure Delay ring buffers do not retain stale pre-KO frames across the round boundary
+        buffers = getattr(env, "buffers", None)
+        if buffers is not None:
+            for buf in buffers:
+                if hasattr(buf, "history") and len(buf.history) > 1:
+                    last_f = buf.history[-1]
+                    buf.history.clear()
+                    buf.history.append(last_f)
+                if hasattr(buf, "ext_history") and len(buf.ext_history) > 1:
+                    last_e = buf.ext_history[-1]
+                    buf.ext_history.clear()
+                    buf.ext_history.append(last_e)
+        elif hasattr(env, "buffer"):
+            buf = env.buffer
+            if hasattr(buf, "history") and len(buf.history) > 1:
+                last_f = buf.history[-1]
+                buf.history.clear()
+                buf.history.append(last_f)
+            if hasattr(buf, "ext_history") and len(buf.ext_history) > 1:
+                last_e = buf.ext_history[-1]
+                buf.ext_history.clear()
+                buf.ext_history.append(last_e)
+
+        # Reset fast recurrent state ONLY; preserve h_slow and opp_profile across rounds!
+        if memory_state is not None:
+            if "h_fast" in memory_state:
+                memory_state["h_fast"] = None
+            if "h" in memory_state:
+                memory_state["h"] = None
+        if on_reset_fast is not None:
+            on_reset_fast()
+        reset_performed = True
+
+    return FastForwardResult(
+        view=view,
+        info=info,
+        term=term,
+        trunc=trunc,
+        skipped=skipped,
+        reward=acc_reward,
+        round_started=round_started,
+        reset_performed=reset_performed,
+    )
 
 
 def _accepts_abandon(close):
@@ -456,6 +688,8 @@ class Sampler:
             opp_spec=opp_spec,
             opp_temp=opp_temp,
             ep_aggr=ep_aggr,
+            reward_profile=plan.get("reward_profile", "default"),
+            task_sig=_standby_task_signature(plan),
             env_kwargs=env_kwargs,
         )
         if not dual and plan.get("script_com"):
@@ -583,14 +817,7 @@ class Sampler:
                 self._standby_error = None
             if s_env is not None and payload is not None:
                 view, info, spec = payload
-                same_task = (
-                    spec["dual"] == bool(plan.get("dual", False))
-                    and spec["p1_char"] in plan_p1_chars(plan)
-                    and spec["difficulty"] == int(plan.get("difficulty", 3))
-                    and bool(spec.get("script_com")) == bool(plan.get("script_com") and not plan.get("dual", False))
-                    and bool(spec.get("script_ext")) == bool(
-                        plan.get("script_ext") and plan.get("script_com") and not plan.get("dual", False))
-                )
+                same_task = _standby_spec_matches_plan(spec, plan)
                 if same_task:
                     self.env = s_env
                     self.view, self.info = view, info

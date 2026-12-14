@@ -1,0 +1,297 @@
+"""Optional PE residency (V13 `carrier9_v1` + V14 `v14_all`).
+
+A latent carrier is NOT a live attack or a positive trigger. No future information.
+Preserve exact legacy PE order and truncate only EXTRA candidates.
+A PB overflow remains subject to the original background capacity.
+
+Modes:
+  - off          no latent carrier admission
+  - carrier9_v1  V13: 9 verified base latent carriers
+  - v14_all      V14: all 9 base + 13 verified PAIRS + 7 COLLISION_ONLY + Reisen 10|847 + Alice 3|849 startup (31 pairs)
+"""
+from __future__ import annotations
+
+import numpy as np
+
+BASE_PAIRS = frozenset((
+    (0, 817), (3, 805), (3, 858), (4, 827), (8, 822), (8, 826), (8, 858),
+    (12, 827), (12, 855), (13, 817),
+))
+PAIRS = BASE_PAIRS | {
+    (3, 817), (8, 851), (15, 817), (15, 827), (19, 805), (19, 811), (9, 815),
+    (12, 821), (12, 861), (10, 825), (15, 825), (16, 821), (9, 850),
+}
+COLLISION_ONLY = frozenset(((1, 802), (1, 820), (3, 815), (3, 853), (8, 820), (16, 802), (18, 821)))
+REISEN_PHANTOM = frozenset(((10, 847),))
+SHANGHAI_STARTUP = frozenset(((3, 849),))
+assert len(PAIRS) == 23 and not PAIRS.intersection(COLLISION_ONLY)
+VERIFIED = PAIRS - {(8, 826)}
+CARRIER9_PAIRS = BASE_PAIRS - {(8, 826)}
+assert len(CARRIER9_PAIRS) == 9 and len(VERIFIED) == 22
+V14_PAIRS = VERIFIED | COLLISION_ONLY | REISEN_PHANTOM | SHANGHAI_STARTUP
+assert len(V14_PAIRS) == 31
+
+# Append-only: indices are persistent uint8 checkpoint tags, never reorder.
+MODES = ("off", "carrier_v1", "wide_v1", "carrier_v2", "wide_v2", "carrier_v3", "carrier9_v1", "v14_all")
+_ACTIVE_MODES = ("off", "carrier9_v1", "v14_all")
+
+
+def mode(value):
+    if type(value) is not str or value not in _ACTIVE_MODES:
+        raise ValueError(f"invalid persistent_pe mode {value!r}; expected one of {_ACTIVE_MODES}")
+    return value
+
+
+def checkpoint(ck):
+    cfg = (ck.get("config") or {}).get("v13") or (ck.get("config") or {}).get("v14") or ck.get("cfg") or {}
+    setting = mode(cfg.get("persistent_pe", "off"))
+    if (ck.get("config") or {}).get("feature_version") == 14:
+        return setting
+    sd = ck.get("model") or ck.get("model_state_dict") or {}
+    tag = sd.get("_persistent_pe")
+    if setting == "off":
+        if tag is not None:
+            raise ValueError("PE marker without matching mode")
+    elif (cfg.get("precise_proxies") is not True or cfg.get("object_raw7") is not True or "_object_raw7" not in sd
+          or tag is None or tuple(tag.shape) != (1,) or str(tag.dtype) != "torch.uint8"
+          or int(tag[0]) != MODES.index(setting)):
+        raise ValueError("need a tagged Raw7 model with matching PE mode")
+    return setting
+
+
+def mark(ck, setting):
+    """Return a new dictionary, never change an old opponent or the BC anchor in place."""
+    import torch
+    if (checkpoint(ck) != "off" or mode(setting) == "off" or ck["config"].get("feature_version") != 13
+            or "training" not in ck):
+        raise ValueError("select an unmarked v13 PPO policy")
+    cfg = ck["config"]
+    k = "model" if "model" in ck else "model_state_dict"
+    out = {
+        **ck,
+        k: {**ck[k], "_persistent_pe": torch.tensor([MODES.index(setting)], dtype=torch.uint8)},
+        "config": {**cfg, "v13": {**cfg["v13"], "persistent_pe": setting}},
+    }
+    checkpoint(out)
+    return out
+
+
+def extra_mask(own, raw, char, act, image, old, setting, frame=None, ff=None, af=None, hurt=None):
+    """Same boolean algebra on numpy and torch arrays (dtype widened before call on device pipeline).
+    No ID-only alias across owners; no future lookahead."""
+    mode(setting)
+    if setting == "off":
+        return old & ~old
+    eligible = (~own & ~old & (raw[:, 6] != 0) & (raw[:, 7] == 0))
+    im = image & 0xFFFF
+    ct, limit = raw[:, 8], raw[:, 9]
+    if any(v is None for v in (frame, ff, af, hurt)):
+        raise ValueError(f"{setting} needs frame, flags, attack flags and hurt count")
+
+    # 9 verified base carriers (carrier9_v1)
+    hit = (
+        ((char == 0) & (act == 817) & (im == 196))
+        | ((char == 3) & (act == 805) & (((im >= 304) & (im <= 309)) | ((im >= 311) & (im <= 313))))
+        | ((char == 3) & (act == 858) & (im >= 314) & (im <= 316) & (limit == 0))
+        | ((char == 4) & (act == 827) & (im == 402) & (limit == 1))
+        | ((char == 8) & ((act == 822) | (act == 858)) & (im == 303))
+        | ((char == 12) & ((act == 827) | (act == 855)) & (im == 223))
+        | ((char == 13) & (act == 817) & ((im == 272) | (im == 436)))
+    )
+    hit = hit & (((char == 4) & (limit == 1)) | ((char != 4) & (limit == 0)))
+    basic = (ff == 0) & (af == 0) & (hurt == 0)
+    doll = (
+        ((ff == 0) & (af == 0x42000E) & (
+            (((im == 308) | (im == 309)) & ((hurt == 0) | (hurt == 1)))
+            | (((im == 311) | (im == 313)) & (hurt == 1))
+        ))
+        | ((hurt == 1) & (
+            ((ff == 0x40) & (af == 0x42000E) & (((im >= 304) & (im <= 307)) | (im == 312) | (im == 313)))
+            | ((ff == 0x41) & (af == 0x42000E) & (im == 311))
+            | ((ff == 0x40) & (af == 0) & ((im == 312) | (im == 313)))
+        ))
+    )
+    signature = (
+        ((char == 0) & (ff == 0x1080000) & (af == 0x42080F) & (hurt == 0))
+        | ((char == 3) & (act == 805) & doll)
+        | ((((char == 3) & (act == 858)) | (char == 8) | (char == 13)) & basic)
+        | ((char == 4) & (ff == 0) & ((af == 0) | (af == 0x41000E)) & (hurt == 0))
+        | ((char == 12) & (ff == 1) & (af == 0) & (hurt == 0))
+    )
+    hit = hit & signature
+    if setting == "carrier9_v1":
+        return eligible & (ct == 0) & hit
+
+    # V14 `v14_all`: + 13 verified PAIRS + 7 COLLISION_ONLY + fixed Reisen 10|847 phantom clone
+    zero = limit == 0
+    first = limit == 1
+    plain = af == 0
+    blast_doll = (char == 3) & (act == 817) & first & plain & (
+        (((im == 337) | (im == 338)) & (ff == 0)) | ((im >= 339) & (im <= 342) & (ff == 0x40))
+    )
+    mark_ = (char == 8) & (act == 851) & zero & plain & (ff == 0) & ((im == 412) | (im == 413))
+    ground = (char == 15) & (act == 817) & plain & (
+        ((im == 197) & (ff == 0) & first) | ((im == 414) & (ff == 1) & zero)
+    )
+    device = (char == 15) & (act == 827) & zero & (
+        (plain & (((im >= 467) & (im <= 469) & (hurt == 2) & (ff == 0x40))
+                  | ((im >= 470) & (im <= 472) & (hurt == 3) & (ff == 0x40))
+                  | (((im == 414) | (im == 472)) & (hurt == 3) & (ff == 0))))
+        | ((im == 473) & (ff == 0) & (hurt == 3) & (af == 0x20C0E))
+    )
+    frog = (char == 19) & (
+        ((act == 805) & (im == 642) & zero & (ff == 0) & (af == 0x41000F))
+        | ((act == 811) & (im >= 154) & (im <= 157) & zero & (ff == 1) & plain)
+        | ((im >= 216) & (im <= 218) & first & (ff == 0x1000000) & (
+            ((act == 805) & (af == 0x43040E)) | ((act == 811) & (af == 0x430C0E))
+        ))
+    )
+    fire = (char == 9) & (act == 815) & (im == 265) & first & (ff == 0) & plain
+    mist = (char == 12) & zero & plain & (im == 311) & (ff == 1) & (frame >= 1) & (
+        ((act == 821) & (frame <= 25)) | ((act == 861) & (frame <= 15))
+    )
+    moon = (char == 10) & (act == 825) & zero & plain & (
+        ((ff == 4) & (((im >= 368) & (im <= 370)) | ((frame < 36) & (
+            (im == 371) | (im == 372) | (im == 412) | ((im >= 422) & (im <= 424))
+        ))))
+        | ((ff == 1) & (((im >= 530) & (im <= 532)) | ((im >= 394) & (im <= 397) & (frame < 27))))
+    )
+    wind = (char == 15) & (act == 825) & zero & plain & (im == 205) & (ff == 0x40)
+    ice = (char == 16) & (act == 821) & zero & (im == 177) & (ff == 0) & (af == 0x400000)
+    slow = (char == 9) & (act == 850) & first & plain & (im == 387) & (ff == 0) & (frame >= 1) & (frame <= 68)
+    # 7 collision-activated carriers in flight before ground/wall contact (ct == 0, unboxed)
+    coll = (
+        ((char == 1) & ((act == 802) | (act == 820)))
+        | ((char == 3) & ((act == 815) | (act == 853)))
+        | ((char == 8) & (act == 820))
+        | ((char == 16) & (act == 802))
+        | ((char == 18) & (act == 821))
+    )
+    # Alice 3|849 (f5A / 66A Shanghai melee doll) rushing startup body: im in {314, 315, 316}, frame <= 8.
+    # Strictly excludes decorative sparks (im=196) and anchor (im=360).
+    shanghai = (char == 3) & (act == 849) & zero & (ff == 0) & (af == 0x42000E) & (hurt == 0) & (
+        (im == 314) | (im == 315) | (im == 316)
+    ) & (frame <= 8)
+    # Reisen 10|847 illusion clone mirrors Reisen's frame data across multiple attacks (do not drop on ct != 0!)
+    reisen_clone = (char == 10) & (act == 847)
+
+    hit = hit | blast_doll | mark_ | ground | device | frog | fire | mist | moon | wind | ice | slow | coll | shanghai
+    return eligible & (((ct == 0) & hit) | reisen_clone)
+
+
+def extra_one(
+    own: bool, active: int, n_attack: int, ct: int, limit: int,
+    char: int, act: int, image: int, old: bool, setting: str,
+    frame: int = 0, ff: int = 0, af: int = 0, hurt: int = 0,
+) -> bool:
+    """Plain-Python scalar twin of `extra_mask` for fast live_v14 object filtering (exact parity)."""
+    if setting == "off" or own or old or active == 0 or n_attack != 0:
+        return False
+    if setting not in _ACTIVE_MODES:
+        raise ValueError(f"invalid persistent_pe mode {setting!r}")
+    if setting == "v14_all" and char == 10 and act == 847:
+        return True
+    if ct != 0:
+        return False
+    im = image & 0xFFFF
+    # Base 9 verified carriers
+    if char == 0 and act == 817 and im == 196 and limit == 0 and ff == 0x1080000 and af == 0x42080F and hurt == 0:
+        return True
+    if char == 3 and act == 805 and limit == 0 and (304 <= im <= 309 or 311 <= im <= 313):
+        if (ff == 0 and af == 0x42000E and (((im == 308 or im == 309) and hurt in (0, 1))
+                                             or ((im == 311 or im == 313) and hurt == 1))):
+            return True
+        if hurt == 1 and (
+            (ff == 0x40 and af == 0x42000E and (304 <= im <= 307 or im in (312, 313)))
+            or (ff == 0x41 and af == 0x42000E and im == 311)
+            or (ff == 0x40 and af == 0 and im in (312, 313))
+        ):
+            return True
+    if char == 3 and act == 858 and 314 <= im <= 316 and limit == 0 and ff == 0 and af == 0 and hurt == 0:
+        return True
+    if char == 4 and act == 827 and im == 402 and limit == 1 and ff == 0 and af in (0, 0x41000E) and hurt == 0:
+        return True
+    if char == 8 and act in (822, 858) and im == 303 and limit == 0 and ff == 0 and af == 0 and hurt == 0:
+        return True
+    if char == 12 and act in (827, 855) and im == 223 and limit == 0 and ff == 1 and af == 0 and hurt == 0:
+        return True
+    if char == 13 and act == 817 and im in (272, 436) and limit == 0 and ff == 0 and af == 0 and hurt == 0:
+        return True
+    if setting == "carrier9_v1":
+        return False
+
+    # V14 13 verified PAIRS + 7 COLLISION_ONLY + Alice 3|849 Shanghai startup body
+    if (char, act) in COLLISION_ONLY:
+        return True
+    if char == 3 and act == 849 and limit == 0 and ff == 0 and af == 0x42000E and hurt == 0 and im in (314, 315, 316) and frame <= 8:
+        return True
+    if char == 3 and act == 817 and limit == 1 and af == 0:
+        if (im in (337, 338) and ff == 0) or (339 <= im <= 342 and ff == 0x40):
+            return True
+    if char == 8 and act == 851 and limit == 0 and af == 0 and ff == 0 and im in (412, 413):
+        return True
+    if char == 15 and act == 817 and af == 0:
+        if (im == 197 and ff == 0 and limit == 1) or (im == 414 and ff == 1 and limit == 0):
+            return True
+    if char == 15 and act == 827 and limit == 0:
+        if af == 0 and (
+            (467 <= im <= 469 and hurt == 2 and ff == 0x40)
+            or (470 <= im <= 472 and hurt == 3 and ff == 0x40)
+            or (im in (414, 472) and hurt == 3 and ff == 0)
+        ):
+            return True
+        if im == 473 and ff == 0 and hurt == 3 and af == 0x20C0E:
+            return True
+    if char == 19:
+        if act == 805 and im == 642 and limit == 0 and ff == 0 and af == 0x41000F:
+            return True
+        if act == 811 and 154 <= im <= 157 and limit == 0 and ff == 1 and af == 0:
+            return True
+        if 216 <= im <= 218 and limit == 1 and ff == 0x1000000:
+            if (act == 805 and af == 0x43040E) or (act == 811 and af == 0x430C0E):
+                return True
+    if char == 9 and act == 815 and im == 265 and limit == 1 and ff == 0 and af == 0:
+        return True
+    if char == 12 and limit == 0 and af == 0 and im == 311 and ff == 1 and frame >= 1:
+        if (act == 821 and frame <= 25) or (act == 861 and frame <= 15):
+            return True
+    if char == 10 and act == 825 and limit == 0 and af == 0:
+        if ff == 4 and (368 <= im <= 370 or (frame < 36 and (im in (371, 372, 412) or 422 <= im <= 424))):
+            return True
+        if ff == 1 and (530 <= im <= 532 or (394 <= im <= 397 and frame < 27)):
+            return True
+    if char == 15 and act == 825 and limit == 0 and af == 0 and im == 205 and ff == 0x40:
+        return True
+    if char == 16 and act == 821 and limit == 0 and im == 177 and ff == 0 and af == 0x400000:
+        return True
+    if char == 9 and act == 850 and limit == 1 and af == 0 and im == 387 and ff == 0 and 1 <= frame <= 68:
+        return True
+    return False
+
+
+def admit(samp, edge, old, extra, n, cap, xp=np):
+    """Return selected PE mask and stable order key. Legacy entries always win.
+    Unselected extras remain eligible for the normal PB draw."""
+    if xp is np:
+        if not extra.any():
+            return old, edge
+        idx = np.flatnonzero(old | extra)
+        order = idx[np.lexsort((edge[idx], extra[idx], samp[idx]))]
+        group = samp[order]
+        pos = np.arange(len(order)) - np.searchsorted(group, group, side="left")
+        selected = old.copy()
+        rank = np.zeros_like(edge)
+    else:
+        if not len(samp):
+            return old, edge
+        idx = xp.nonzero(old | extra, as_tuple=True)[0]
+        order = idx[xp.argsort(edge[idx], stable=True)]
+        order = order[xp.argsort(extra[order].long(), stable=True)]
+        order = order[xp.argsort(samp[order], stable=True)]
+        group = samp[order]
+        pos = xp.arange(len(order), device=edge.device) - xp.searchsorted(group, group, right=False)
+        selected = old.clone()
+        rank = xp.zeros_like(edge)
+    selected[order] = old[order] | (pos < cap)
+    rank[order] = pos if xp is np else pos.to(edge.dtype)
+    return selected, rank

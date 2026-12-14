@@ -72,15 +72,23 @@ ACTION_DESC_NAMES = (
 NA = len(ACTION_DESC_NAMES)        # 32
 
 FIGHTER_FFLAG_BITS = (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 21)
+# V14 restores 7 fighter FrameFlag bits omitted in V12/V13 (SokuLib FrameData.hpp:56-67):
+#   8 extendedArmor, 9 guardPoint, 15 invAirborne, 16 invMidBlow, 17 invLowBlow, 18 invShoot, 19 reflectionProjectile
+FIGHTER_FFLAG_EXTRA_V14 = (8, 9, 15, 16, 17, 18, 19)
+FIGHTER_FFLAG_BITS_V14 = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21)
 FIGHTER_AFLAG_BITS = (1, 13, 14, 15, 19, 22)
 FIGHTER_DYN_NAMES = ("resolved", "pos_exact", "attack_now", "attack_ahead", "until_attack", "active_left",
                      "seq_left", "seq_loops")
 KB_PER_FIGHTER = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS)   # 28
+KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS_V14) + len(FIGHTER_AFLAG_BITS)  # 35
 KB_DIM = 2 * KB_PER_FIGHTER                                                                     # 56 (me, opp)
 # The numeric block tail of a v12 model with game knowledge: A of me, A of the opponent, B of me, B of the opponent.
 KN_NUMERIC_DIM = 2 * NA + KB_DIM                                                                # 120
 OBJ_KN_NAMES = ("resolved", "until_attack", "attack_ahead", "waiting")
 OBJ_KN_DIM = len(OBJ_KN_NAMES)     # 4
+WAKEUP_ACTIONS = frozenset((97, 98, 99, 197, 198, 199))
+_TECH_CHAIN_ACTIONS = frozenset((197, 198, 199))
+_INF_SEQ_SENTINEL = 9000
 
 # [2, 14] masks: row 0 fflags bits, row 1 aflags bits (padded with 0); _FLAG_SEL picks the real ones.
 _FLAG_MASKS = np.zeros((2, len(FIGHTER_FFLAG_BITS)), dtype=np.int64)
@@ -88,6 +96,14 @@ _FLAG_MASKS[0] = [1 << b for b in FIGHTER_FFLAG_BITS]
 _FLAG_MASKS[1, :len(FIGHTER_AFLAG_BITS)] = [1 << b for b in FIGHTER_AFLAG_BITS]
 _ZERO_KB = [0.0] * (8 + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS))
 _FLAG_SEL = np.r_[np.arange(len(FIGHTER_FFLAG_BITS)), len(FIGHTER_FFLAG_BITS) + np.arange(len(FIGHTER_AFLAG_BITS))]
+
+# V14 [2, 21] flag masks for fighter_v14 / fighter_rows_v14.
+_FLAG_MASKS_V14 = np.zeros((2, len(FIGHTER_FFLAG_BITS_V14)), dtype=np.int64)
+_FLAG_MASKS_V14[0] = [1 << b for b in FIGHTER_FFLAG_BITS_V14]
+_FLAG_MASKS_V14[1, :len(FIGHTER_AFLAG_BITS)] = [1 << b for b in FIGHTER_AFLAG_BITS]
+_ZERO_KB_V14 = [0.0] * KB_PER_FIGHTER_V14
+_FLAG_SEL_V14 = np.r_[np.arange(len(FIGHTER_FFLAG_BITS_V14)),
+                      len(FIGHTER_FFLAG_BITS_V14) + np.arange(len(FIGHTER_AFLAG_BITS))]
 
 
 def _gkey(char, action, seq, pose):
@@ -153,6 +169,29 @@ class GameKnowledge:
             raise ValueError("game knowledge: object frame tables do not match the pose table")
         self._g_info = np.asarray(tables["obj_ginfo"], dtype=np.int64)
         self._g_code = np.asarray(tables["obj_code"], dtype=np.int64)
+        # V14 wakeup/tech tail table: per (char, action, seq) for action in {197,198,199}, total frames of all
+        # trailing non-looping sequences (seq+1 .. end), or -1 if any later sequence loops / is infinite (>=9000).
+        self._wakeup_after = {}
+        for c in range(N_CHARS):
+            for a in _TECH_CHAIN_ACTIONS:
+                # collect unique sequences present for (c, a)
+                seqs_info = {}
+                for s in range(16):
+                    r0 = self._row_of_key.get((c << 48) | (a << 32) | (s << 16))
+                    if r0 is not None:
+                        seqs_info[s] = (int(r0[P_TOTAL]), bool(r0[P_LOOP]))
+                if not seqs_info:
+                    continue
+                ordered = sorted(seqs_info)
+                suffix = 0
+                valid_tail = True
+                for s in reversed(ordered):
+                    tot, lp = seqs_info[s]
+                    self._wakeup_after[(c, a, s)] = suffix if valid_tail else -1
+                    if lp or tot >= _INF_SEQ_SENTINEL:
+                        valid_tail = False
+                    else:
+                        suffix += tot
 
     @property
     def _by_image(self):
@@ -271,6 +310,130 @@ class GameKnowledge:
                 float(loop),
             ] + [float(ff >> b & 1) for b in FIGHTER_FFLAG_BITS] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS])
         return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER)
+
+    def fighter_v14(self, valid, char, action, seq, pose, sub, sub_exact, ext_frame, use_ext):
+        """float32 [N, KB_PER_FIGHTER_V14 (35)]: V14 fighter knowledge with restored bits (8, 9, 15..19)."""
+        valid = np.asarray(valid, dtype=np.bool_)
+        key = (np.asarray(char, dtype=np.int64) << 48) | (np.asarray(action, dtype=np.int64) << 32) \
+            | (np.asarray(seq, dtype=np.int64) << 16) | np.asarray(pose, dtype=np.int64)
+        idx = np.minimum(np.searchsorted(self.keys, key), len(self.keys) - 1)
+        known = valid & (self.keys[idx] == key)
+        r = self.rows[idx]
+        off, dur, total = r[:, P_OFF], r[:, P_DUR], r[:, P_TOTAL]
+        loop = r[:, P_LOOP] != 0
+        t = off + np.minimum(np.maximum(np.asarray(sub, dtype=np.int64), 0), np.maximum(dur - 1, 0))
+        ef = np.asarray(ext_frame, dtype=np.int64)
+        t_ext = np.where(loop & (total > 0), ef % np.maximum(total, 1), ef)
+        ext_ok = np.asarray(use_ext, dtype=np.bool_) & (t_ext >= off) & (t_ext < off + dur)
+        t = np.where(ext_ok, t_ext, t)
+        atk = r[:, P_ATK] != 0
+        nxt = r[:, P_NEXT]
+        out = np.empty((key.shape[0], KB_PER_FIGHTER_V14), dtype=np.float64)
+        out[:, 0] = 1.0
+        out[:, 1] = ext_ok | np.asarray(sub_exact, dtype=np.bool_)
+        out[:, 2] = atk
+        out[:, 3] = atk | (nxt >= 0)
+        out[:, 4] = np.where(~atk & (nxt >= 0), np.clip((nxt - t) / 60.0, 0.0, 2.0), 0.0)
+        out[:, 5] = np.where(atk, np.clip((r[:, P_RUN_END] - t) / 30.0, 0.0, 2.0), 0.0)
+        out[:, 6] = np.where(loop, 0.0, np.clip((total - t) / 60.0, 0.0, 2.0))
+        out[:, 7] = loop
+        nd = len(FIGHTER_DYN_NAMES)
+        out[:, nd:] = (r[:, P_FFLAGS:P_AFLAGS + 1, None] & _FLAG_MASKS_V14).reshape(len(key), -1)[:, _FLAG_SEL_V14] != 0
+        out[~known] = 0.0
+        return out.astype(np.float32)
+
+    def fighter_rows_v14(self, rows):
+        """float32 [N, KB_PER_FIGHTER_V14 (35)]: plain-Python twin of `fighter_v14` (exact parity for live_v14)."""
+        out = []
+        for valid, char, action, seq, pose, sub, sub_exact, ef, use_ext in rows:
+            r = self._row_of_key.get((char << 48) | (action << 32) | (seq << 16) | pose) if valid else None
+            if r is None:
+                out.append(_ZERO_KB_V14)
+                continue
+            off, dur, total, loop = r[P_OFF], r[P_DUR], r[P_TOTAL], r[P_LOOP] != 0
+            t = off + min(max(sub, 0), max(dur - 1, 0))
+            t_ext = ef % max(total, 1) if (loop and total > 0) else ef
+            ext_ok = bool(use_ext) and off <= t_ext < off + dur
+            if ext_ok:
+                t = t_ext
+            atk = r[P_ATK] != 0
+            nxt = r[P_NEXT]
+            ff, af = r[P_FFLAGS], r[P_AFLAGS]
+            out.append([
+                1.0, float(ext_ok or bool(sub_exact)), float(atk), float(atk or nxt >= 0),
+                min(max((nxt - t) / 60.0, 0.0), 2.0) if (not atk and nxt >= 0) else 0.0,
+                min(max((r[P_RUN_END] - t) / 30.0, 0.0), 2.0) if atk else 0.0,
+                0.0 if loop else min(max((total - t) / 60.0, 0.0), 2.0),
+                float(loop),
+            ] + [float(ff >> b & 1) for b in FIGHTER_FFLAG_BITS_V14] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS])
+        return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER_V14)
+
+    def pose_seq_remaining(self, char: int, action: int, sequence: int, pose: int, sub: int = 0) -> int:
+        """Exact integer frames remaining in the current deterministic non-looping .pat sequence, or -1 if
+        unknown, looping, or infinite-sentinel (total >= 9000). O(1) dict lookup for live_v14 / v14_action."""
+        r = self._row_of_key.get((int(char) << 48) | (int(action) << 32) | (int(sequence) << 16) | int(pose))
+        if r is None or r[P_LOOP] or r[P_TOTAL] >= _INF_SEQ_SENTINEL:
+            return -1
+        off, dur, total = r[P_OFF], r[P_DUR], r[P_TOTAL]
+        s = int(sub)
+        if s < 0:
+            s = 0
+        elif dur > 0 and s >= dur:
+            s = dur - 1
+        rem = total - (off + s)
+        return rem if rem > 0 else 0
+
+    def pose_seq_remaining_batch(self, char, action, sequence, pose, sub=0):
+        """int32 [N] vectorized twin of `pose_seq_remaining`."""
+        ch = np.asarray(char, dtype=np.int64)
+        ac = np.asarray(action, dtype=np.int64)
+        sq = np.asarray(sequence, dtype=np.int64)
+        po = np.asarray(pose, dtype=np.int64)
+        sb = np.broadcast_to(np.asarray(sub, dtype=np.int64), ch.shape)
+        key = (ch << 48) | (ac << 32) | (sq << 16) | po
+        idx = np.minimum(np.searchsorted(self.keys, key), len(self.keys) - 1)
+        r = self.rows[idx]
+        ok = (self.keys[idx] == key) & (r[:, P_LOOP] == 0) & (r[:, P_TOTAL] < _INF_SEQ_SENTINEL)
+        t = r[:, P_OFF] + np.minimum(np.maximum(sb, 0), np.maximum(r[:, P_DUR] - 1, 0))
+        rem = np.maximum(r[:, P_TOTAL] - t, 0)
+        return np.where(ok, rem, -1).astype(np.int32)
+
+    def wakeup_remaining_frames(self, char: int, action: int, sequence: int, pose: int, sub: int = 0) -> int:
+        """Exact integer frames remaining until wakeup/KD recovery ends for deterministic wakeup/KD actions
+        (97, 98, 99, 197, 198, 199), or -1 if not a wakeup/KD action or inside a looping / infinite sequence.
+        For ground tech rolls/neutral wakeup (197, 198, 199), sums any trailing deterministic non-looping
+        sequences after `sequence` so `rem == K + 2` triggers cleanly even when K=8 exceeds the final seq."""
+        ac = int(action)
+        if ac not in WAKEUP_ACTIONS:
+            return -1
+        rem = self.pose_seq_remaining(char, ac, sequence, pose, sub)
+        if rem < 0:
+            return -1
+        if ac in _TECH_CHAIN_ACTIONS:
+            after = self._wakeup_after.get((int(char), ac, int(sequence)), -1)
+            if after < 0:
+                return -1
+            return rem + after
+        return rem
+
+    def wakeup_remaining_frames_batch(self, char, action, sequence, pose, sub=0):
+        """int32 [N] vectorized twin of `wakeup_remaining_frames` (exact parity with scalar)."""
+        ch = np.asarray(char, dtype=np.int64)
+        ac = np.asarray(action, dtype=np.int64)
+        sq = np.asarray(sequence, dtype=np.int64)
+        po = np.asarray(pose, dtype=np.int64)
+        sb = np.broadcast_to(np.asarray(sub, dtype=np.int64), ch.shape)
+        rem = self.pose_seq_remaining_batch(ch, ac, sq, po, sb)
+        is_wu = np.isin(ac, (97, 98, 99, 197, 198, 199))
+        out = np.where(is_wu, rem, -1).astype(np.int32)
+        tech_mask = (out >= 0) & np.isin(ac, (197, 198, 199))
+        if tech_mask.any():
+            idxs = np.nonzero(tech_mask)[0]
+            wa = self._wakeup_after
+            for i in idxs.tolist():
+                after = wa.get((int(ch[i]), int(ac[i]), int(sq[i])), -1)
+                out[i] = -1 if after < 0 else (int(out[i]) + after)
+        return out
 
     # -- C ---------------------------------------------------------------------------------------------------
     def object(self, owner_char, action, image, frame, fflags, aflags):

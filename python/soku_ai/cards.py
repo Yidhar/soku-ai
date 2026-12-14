@@ -36,9 +36,11 @@ SPELLCARD_COSTS: dict[int, dict[int, int]] = {
 
 
 def card_cost(char_id: int, card_id: int) -> int:
-    """Return base card cost in hand slots (1..5), or 0 for an empty slot."""
+    """Return base card cost in hand slots (0..5), or 0 for an empty slot or Card 12 (Yoi-goshi)."""
     cid = int(card_id)
     if cid < 0 or cid >= 65535:
+        return 0
+    if cid == 12:  # 宵越しの銭 (Yoi-goshi): guard-pushback system card, 0 cost in 1.10a
         return 0
     if cid < 200:
         return 1
