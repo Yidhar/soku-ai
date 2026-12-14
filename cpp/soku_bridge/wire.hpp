@@ -37,6 +37,9 @@ struct ExtPlayer {
 struct ExtObj {u32 id,x,y,vx,vy,frame,image,fflags,aflags; u16 action; i16 hp,hitstop; i8 dir; u8 nAttack,nHurt,hurtRot,attackRot,active;
  u8 collisionType; i8 collisionLimit; u8 prevCollisionType; i8 prevCollisionLimit; i16 grazeCounter,projectileHits;};
 constexpr u8 extObjV2=0x01;
+// ExtObj v3 (ExtHead.flags & extObjV3): appends AnimationObject::frameState.sequenceId (+0x13E) and poseId (+0x140).
+struct ExtObjV3 : ExtObj {u16 sequence,pose;};
+constexpr u8 extObjV3=0x20;
 // ExtNet (ExtHead.flags & extNet): appended after the last object record, only in netplay scenes (BATTLESV / BATTLECL)
 // with a net object. localDelay: giuroll's input delay (net object +0x80); specFrames: rollback states giuroll holds
 // minus one (frames simulated on guessed remote input); rollbackDepth / rollbacks: deepest rollback and number of
@@ -83,7 +86,7 @@ struct ExtPlayerV14 {
 constexpr u8 extV14=0x10;
 constexpr unsigned extObjCap=256; // per player (the frame packet above stops at 128 for both players together)
 #pragma pack(pop)
-static_assert(sizeof(ExtBox)==16 && sizeof(ExtHead)==16 && sizeof(ExtPlayer)==528 && sizeof(ExtObj)==56 && sizeof(ExtNet)==8 && sizeof(ExtConfirmed)==5 && sizeof(ExtPlayerV14)==62);
+static_assert(sizeof(ExtBox)==16 && sizeof(ExtHead)==16 && sizeof(ExtPlayer)==528 && sizeof(ExtObj)==56 && sizeof(ExtObjV3)==60 && sizeof(ExtNet)==8 && sizeof(ExtConfirmed)==5 && sizeof(ExtPlayerV14)==62);
 static_assert(std::endian::native==std::endian::little);
 static_assert(sizeof(Header)==16 && sizeof(Hello)==4 && sizeof(Input)==3 && sizeof(Control)==1);
 static_assert(sizeof(DualInput)==6 && sizeof(Player)==65 && sizeof(Obj)==30 && sizeof(Frame)==149);

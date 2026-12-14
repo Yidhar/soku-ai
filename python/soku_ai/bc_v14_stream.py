@@ -74,6 +74,18 @@ def discover_block_dirs(source: str | Path | list[str | Path]) -> list[Path]:
     return uniq
 
 
+def load_split_manifest(path: str | Path) -> dict[str, Any]:
+    """Load `split_manifest_v14.json` into immutable sets for fast match role lookup."""
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return {
+        "schema_version": str(data.get("schema_version", "")),
+        "val_pids": frozenset(int(x) for x in data.get("val_pids", ())),
+        "anon_val_ids": frozenset(str(x) for x in data.get("anon_val_ids", ())),
+        "path": str(p),
+    }
+
+
 def _pid_in_val(pid: int, val_frac: float, seed: int) -> bool:
     if val_frac <= 0.0:
         return False
@@ -84,21 +96,65 @@ def _pid_in_val(pid: int, val_frac: float, seed: int) -> bool:
     return v < int(round(float(val_frac) * 1_000_000))
 
 
-def is_val_match(match_meta: dict[str, Any], *, val_frac: float = 0.05, seed: int = 14) -> bool:
-    """Deterministic PID-disjoint val predicate invariant across rolling block rotations."""
-    if val_frac <= 0.0:
-        return False
+def match_split_role(
+    match_meta: dict[str, Any],
+    *,
+    split_manifest: dict[str, Any] | None = None,
+    val_frac: float = 0.05,
+    seed: int = 14,
+) -> str:
+    """Strictly PID-disjoint split classifier returning `'train'`, `'val'`, or `'drop'`.
+
+    `(Train, Val)` and `(Val, Train)` mixed matches ALWAYS return `'drop'` so no player PID
+    ever appears in both train and validation.
+    """
     p1 = int(match_meta.get("p1_pid", 0) or 0)
     p2 = int(match_meta.get("p2_pid", 0) or 0)
-    if p1 != 0 and _pid_in_val(p1, val_frac, seed):
-        return True
-    if p2 != 0 and _pid_in_val(p2, val_frac, seed):
-        return True
-    if p1 == 0 and p2 == 0:
-        stem = str(match_meta.get("stem", ""))
-        h = hashlib.blake2b(f"{seed}:stem:{stem}".encode("utf-8"), digest_size=8).digest()
-        return (int.from_bytes(h, "little") % 1_000_000) < int(round(float(val_frac) * 1_000_000))
-    return False
+    if split_manifest is not None:
+        val_pids = split_manifest["val_pids"]
+        anon_ids = split_manifest["anon_val_ids"]
+        if p1 != 0 and p2 != 0:
+            v1, v2 = (p1 in val_pids), (p2 in val_pids)
+            if v1 and v2:
+                return "val"
+            if (not v1) and (not v2):
+                return "train"
+            return "drop"
+        if p1 != 0 or p2 != 0:
+            pid = p1 if p1 != 0 else p2
+            return "val" if (pid in val_pids) else "train"
+        for key in (match_meta.get("sha256"), match_meta.get("stem"), match_meta.get("id")):
+            if key is not None and str(key) in anon_ids:
+                return "val"
+        return "train"
+
+    if val_frac <= 0.0:
+        return "train"
+    if p1 != 0 and p2 != 0:
+        v1 = _pid_in_val(p1, val_frac, seed)
+        v2 = _pid_in_val(p2, val_frac, seed)
+        if v1 and v2:
+            return "val"
+        if (not v1) and (not v2):
+            return "train"
+        return "drop"
+    if p1 != 0 or p2 != 0:
+        pid = p1 if p1 != 0 else p2
+        return "val" if _pid_in_val(pid, val_frac, seed) else "train"
+    stem = str(match_meta.get("sha256") or match_meta.get("stem") or match_meta.get("id") or "")
+    h = hashlib.blake2b(f"{seed}:stem:{stem}".encode("utf-8"), digest_size=8).digest()
+    return "val" if (int.from_bytes(h, "little") % 1_000_000) < int(round(float(val_frac) * 1_000_000)) else "train"
+
+
+def is_val_match(
+    match_meta: dict[str, Any],
+    *,
+    split_manifest: dict[str, Any] | None = None,
+    val_frac: float = 0.05,
+    seed: int = 14,
+) -> bool:
+    """Return True iff `match_meta` belongs strictly to `'val'` (never `'train'` or `'drop'`)."""
+    return match_split_role(match_meta, split_manifest=split_manifest, val_frac=val_frac, seed=seed) == "val"
 
 
 # --------------------------------------------------------------------------- 2. RollingBlockRing
@@ -286,6 +342,10 @@ def _stores_labels(block: Block, seed: int) -> dict[str, Any] | None:
                 block._stores_v14_lab = False
                 return None
             out[k] = np.load(fp, mmap_mode="r")
+        for k_opt in ("combo_mask", "combo_continue", "combo_finish", "combo_return", "oki_value", "oki_ok", "cancel_branch"):
+            fp_opt = ldir / f"{k_opt}.npy"
+            if fp_opt.is_file():
+                out[k_opt] = np.load(fp_opt, mmap_mode="r")
         bp = sdir / "bullet_cls_v14.npy"
         if not bp.is_file():
             block._stores_v14_lab = False
@@ -413,9 +473,10 @@ def assemble_episode_v14(
         )
         ext_ok_obs = np.asarray(xb.pop("ext_ok"), dtype=np.float32)
         xb["slow_evt"] = xb.get("slow_evt", np.zeros((L, 1), dtype=bool))
+        act_me_obs = np.asarray(c.p_u16[g_me, side, 0], dtype=np.int64)
         xb["extra"] = BC14.build_gru_extra_v14(
             kx_all[:L], ky_all[:L], btns_all[:L], face_obs,
-            ext_ok_obs, K_seg, back, prev_face=prev_face,
+            ext_ok_obs, K_seg, back, prev_face=prev_face, act=act_me_obs,
         )
         shifted = BC14._shift_labels_once_for_k(lab0, K_seg, L)
 
@@ -426,6 +487,23 @@ def assemble_episode_v14(
             risk = np.stack(((rb & 1) != 0, (rb & 2) != 0, (rb & 4) != 0), axis=-1).astype(np.float32)
             bullet = np.asarray(st_lab["bullet_cls"][g0:g_obs_end, side], dtype=np.int64)
             bullet_threat = (bullet >= 0) & (bullet <= 1) & ~((act_o_obs >= 300) & (act_o_obs < 700))
+            act_seg_m = np.asarray(c.p_u16[g0:g1, side, 0], dtype=np.int64)
+            be_pre = BC14.compute_be_pre_mask(act_seg_m, L_obs=L)
+            if "combo_mask" in st_lab:
+                combo_extra = dict(
+                    combo_mask=np.asarray(st_lab["combo_mask"][g0:g_obs_end, side], dtype=bool),
+                    combo_continue=np.asarray(st_lab["combo_continue"][g0:g_obs_end, side], dtype=np.int64),
+                    combo_finish=np.asarray(st_lab["combo_finish"][g0:g_obs_end, side], dtype=np.int64),
+                    combo_return=np.asarray(st_lab["combo_return"][g0:g_obs_end, side], dtype=np.float32),
+                    oki_value=np.asarray(st_lab["oki_value"][g0:g_obs_end, side], dtype=np.float32),
+                    oki_ok=np.asarray(st_lab["oki_ok"][g0:g_obs_end, side], dtype=bool),
+                    cancel_branch=np.asarray(st_lab["cancel_branch"][g0:g_obs_end, side], dtype=np.int64),
+                )
+            else:
+                hits_m_seg = np.asarray(c.p_u16[g0:g1, side, 8], dtype=np.int64)
+                hp_seg = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
+                act_o_seg = np.asarray(c.p_u16[g0:g1, opp, 0], dtype=np.int64)
+                combo_extra = BC14.compute_combo_aux_targets(act_seg_m, hits_m_seg, hp_seg[:, side], act_o_seg, hp_seg[:, opp], L_obs=L)
             aux_tg = dict(
                 opp8=np.asarray(st_lab["opp8"][g0:g_obs_end, side], dtype=np.int64),
                 opp15=np.asarray(st_lab["opp15"][g0:g_obs_end, side], dtype=np.int64),
@@ -435,6 +513,8 @@ def assemble_episode_v14(
                 hp60_ok=np.asarray(st_lab["hp60_ok"][g0:g_obs_end, side], dtype=bool),
                 bullet=bullet,
                 bullet_threat=bullet_threat,
+                be_pre=be_pre,
+                **combo_extra,
             )
         else:
             aux_tg = BC14._compute_segment_aux_targets(block, g0, g1, side, L, AS14)
@@ -444,7 +524,7 @@ def assemble_episode_v14(
         slot_mv_masked = cs[:, :, s_off + 12] > 0.5
         slot_vis_valid = slot_raw_valid & (~slot_mv_masked)
         usable_now = cs[:, :, s_off + 13] > 0.5
-        card_ready = usable_now[:, 0]
+        card_ready = AS14.usable_front_at_v14(block, g_me + K_seg, side) if K_seg > 0 else usable_now[:, 0]
 
         me_cards_seg = np.asarray(c.p_cards[g0:g1, side], dtype=np.int64)
         op_cards_seg = np.asarray(c.p_cards[g0:g1, opp], dtype=np.int64)
@@ -453,7 +533,7 @@ def assemble_episode_v14(
         op_dep, op_kn = BC14._card_departure_horizons(op_cards_seg, op_ref_idx, no_card, (10, 30, 60))
 
         ch0 = np.concatenate((my_dep[30], op_dep[30]), axis=1)
-        my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & usable_now[:, 0]
+        my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & card_ready
         my_cost0 = np.maximum(np.rint(cs[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
         my_ch1 = np.zeros((L, 5), dtype=bool)
         my_ch1[:, 0] = my_cast_legal
@@ -536,6 +616,7 @@ class _SlotSource:
         val_frac: float,
         split_seed: int,
         sample_seed: int,
+        split_manifest: str | Path | dict[str, Any] | None = None,
         training: bool = True,
         sample_k: bool = True,
         sample_net_lag: bool = True,
@@ -543,6 +624,12 @@ class _SlotSource:
         self.active_manifest = Path(active_manifest)
         self.val_frac = float(val_frac)
         self.split_seed = int(split_seed)
+        if isinstance(split_manifest, dict):
+            self._split_manifest: dict[str, Any] | None = split_manifest
+        elif split_manifest is not None:
+            self._split_manifest = load_split_manifest(split_manifest)
+        else:
+            self._split_manifest = None
         self.rng = np.random.default_rng(int(sample_seed))
         self.training = bool(training)
         self.sample_k = bool(sample_k)
@@ -560,12 +647,15 @@ class _SlotSource:
         if not force and gen == self.generation:
             return False
         new_blocks = [Block(p, mmap=True) for p in data["blocks"]]
+        want_role = "train" if self.training else "val"
         candidates: list[tuple[int, dict[str, Any], int]] = []
         meta_rows: list[dict[str, Any]] = []
         for bi, blk in enumerate(new_blocks):
             for m in blk.matches:
-                is_v = is_val_match(m, val_frac=self.val_frac, seed=self.split_seed)
-                if (self.training and is_v) or ((not self.training) and (not is_v)):
+                role = match_split_role(
+                    m, split_manifest=self._split_manifest, val_frac=self.val_frac, seed=self.split_seed,
+                )
+                if role != want_role:
                     continue
                 f0, f1 = int(m["frame_start"]), int(m["frame_end"])
                 if f1 <= f0:
@@ -582,12 +672,10 @@ class _SlotSource:
                     candidates.append((bi, m, side))
                     meta_rows.append(dict(side=side, p1_pid=p1_pid, p2_pid=p2_pid, elo=elo, won=won))
         if not candidates:
-            # Fallback when tiny val split happens to match 0 items in one ring
-            for bi, blk in enumerate(new_blocks):
-                for m in blk.matches:
-                    for side in (0, 1):
-                        candidates.append((bi, m, side))
-                        meta_rows.append(dict(side=side, p1_pid=0, p2_pid=0, elo=1800.0, won=None))
+            raise RuntimeError(
+                f"_SlotSource.refresh(training={self.training}, want_role={want_role}) found 0 eligible matches "
+                f"in ring gen={gen} ({len(new_blocks)} blocks); refusing silent train/val fallback"
+            )
 
         self.blocks = new_blocks
         self.pool = candidates
@@ -700,6 +788,10 @@ class _WorkerSlotStepper:
             if self.bullet_w is not None:
                 bt = np.asarray(ep.tg_seq["bullet_threat"][pos:end], dtype=bool)
                 w *= np.where(bt, self.bullet_w, 1.0).astype(np.float32)
+            if self.training and "be_pre" in ep.tg_seq:
+                bp = np.asarray(ep.tg_seq["be_pre"][pos:end], dtype=bool)
+                if bp.any():
+                    w *= np.where(bp, BC14.BE_SEQ_OVERSAMPLE, 1.0).astype(np.float32)
             sw[:n_copy, b] = np.minimum(w, self.oversample_cap)
             tg_out["match_reset"][0, b] = bool(sl["is_new_match"])
 
@@ -728,10 +820,10 @@ class _WorkerSlotStepper:
             if n_copy < Tn:
                 sw[n_copy:, b] = 0.0
                 tg_out["sup"][n_copy:, b] = False
-                for bk in ("h_sup", "risk_ok", "hp60_ok", "card_slot_valid", "card_legality_mask"):
+                for bk in ("h_sup", "risk_ok", "hp60_ok", "card_slot_valid", "card_legality_mask", "combo_mask", "oki_ok"):
                     if bk in tg_out:
                         tg_out[bk][n_copy:, b] = False
-                for ik in ("bullet", "opp8", "opp15"):
+                for ik in ("bullet", "opp8", "opp15", "combo_continue", "combo_finish", "cancel_branch"):
                     if ik in tg_out:
                         tg_out[ik][n_copy:, b] = -1
                 sl["pos"] = L
@@ -754,12 +846,14 @@ def _worker_main(
     stop_ev: Any,
     sample_k: bool,
     sample_net_lag: bool,
+    split_manifest_path: str | None = None,
 ) -> None:
     src = _SlotSource(
         Path(active_manifest),
         val_frac=val_frac,
         split_seed=split_seed,
         sample_seed=split_seed + 1009 * (worker_id + 1),
+        split_manifest=split_manifest_path,
         training=True,
         sample_k=sample_k,
         sample_net_lag=sample_net_lag,
@@ -794,6 +888,7 @@ class StreamChunkLoader:
         d_slow: int = M14.D_SLOW,
         num_workers: int = 4,
         val_frac: float = 0.05,
+        split_manifest: str | Path | None = None,
         seed: int = 14,
         prefetch_per_worker: int = 3,
         sample_k: bool = True,
@@ -811,6 +906,7 @@ class StreamChunkLoader:
         self._procs: list[Any] = []
         self._queues: list[Any] = []
         self._stop_ev: Any = None
+        sm_str = str(split_manifest["path"]) if isinstance(split_manifest, dict) else (str(split_manifest) if split_manifest is not None else None)
 
         if self.num_workers == 0:
             src = _SlotSource(
@@ -818,6 +914,7 @@ class StreamChunkLoader:
                 val_frac=val_frac,
                 split_seed=seed,
                 sample_seed=seed + 101,
+                split_manifest=split_manifest,
                 training=True,
                 sample_k=sample_k,
                 sample_net_lag=sample_net_lag,
@@ -836,7 +933,7 @@ class StreamChunkLoader:
                     target=_worker_main,
                     args=(
                         wi, str(active_manifest), cnt, self.chunk,
-                        val_frac, seed, q, self._stop_ev, sample_k, sample_net_lag,
+                        val_frac, seed, q, self._stop_ev, sample_k, sample_net_lag, sm_str,
                     ),
                     daemon=True,
                 )
@@ -916,27 +1013,38 @@ def collect_val_episodes(
     *,
     max_episodes: int = 64,
     val_frac: float = 0.05,
+    split_manifest: dict[str, Any] | str | Path | None = None,
+    val_block_dirs: list[Path] | None = None,
     seed: int = 14,
 ) -> list[BC14.MatchEpisodeV14]:
-    """Assemble held-out PID-disjoint val episodes (falls back cleanly if ring has no val PIDs)."""
+    """Assemble held-out PID-disjoint val episodes strictly from `'val'` matches (zero train fallback)."""
+    sm = (
+        load_split_manifest(split_manifest)
+        if isinstance(split_manifest, (str, Path))
+        else split_manifest
+    )
+    if val_block_dirs is None and sm is None and float(val_frac) <= 0.0:
+        return []
     rng = np.random.default_rng(int(seed) + 999)
     eps: list[BC14.MatchEpisodeV14] = []
-    for want_val in (True, False):
-        for bdir in ring.current_dirs:
-            blk = Block(bdir, mmap=True)
-            for m in blk.matches:
-                if val_frac > 0.0:
-                    is_v = is_val_match(m, val_frac=val_frac, seed=seed)
-                    if is_v != want_val:
-                        continue
-                for side in (0, 1):
-                    ep = assemble_episode_v14(blk, m, side, rng=rng, seed=seed)
-                    if ep is not None and int(ep.x_seq["self"].shape[0]) >= 4:
-                        eps.append(ep)
-                        if len(eps) >= int(max_episodes):
-                            return eps
-        if eps or val_frac <= 0.0:
-            break
+    scan_dirs = val_block_dirs if val_block_dirs is not None else ring.current_dirs
+    for bdir in scan_dirs:
+        blk = Block(bdir, mmap=True)
+        for m in blk.matches:
+            role = match_split_role(m, split_manifest=sm, val_frac=val_frac, seed=seed)
+            if role != "val":
+                continue
+            for side in (0, 1):
+                ep = assemble_episode_v14(blk, m, side, rng=rng, seed=seed)
+                if ep is not None and int(ep.x_seq["self"].shape[0]) >= 4:
+                    eps.append(ep)
+                    if len(eps) >= int(max_episodes):
+                        return eps
+    if not eps:
+        raise RuntimeError(
+            f"collect_val_episodes found 0 valid 'val' episodes across {len(scan_dirs)} block(s); "
+            "refusing fallback to training matches"
+        )
     return eps
 
 
@@ -1021,10 +1129,30 @@ def _atomic_save_ckpt(
     os.replace(tmp, path)
 
 
+def _prepare_static_val_blocks(
+    val_src_dirs: list[Path],
+    val_cache_dir: Path,
+) -> tuple[list[Path], bool]:
+    """Unpack any compressed static val blocks once so held-out validation never rotates."""
+    out: list[Path] = []
+    unpacked_any = False
+    for i, src in enumerate(val_src_dirs):
+        if _is_compressed_block(src):
+            dst = val_cache_dir / f"{i:02d}_{src.name}"
+            unpack_block_zst(src, dst)
+            out.append(dst)
+            unpacked_any = True
+        else:
+            out.append(src)
+    return out, unpacked_any
+
+
 def train_bc_v14_stream(
     *,
     blocks_dir: str | Path | list[str | Path],
     out_dir: str | Path,
+    val_blocks_dir: str | Path | list[str | Path] | None = None,
+    split_manifest: str | Path | None = None,
     ring_dir: str | Path | None = None,
     ring_blocks: int = 12,
     rotate_every: int = 500,
@@ -1121,13 +1249,36 @@ def train_bc_v14_stream(
         weight_decay=float(weight_decay), grad_clip=float(grad_clip),
         h_dropout=float(h_dropout), base_onset_weight=float(base_onset_weight),
         bf16=bool(bf16), compile_model=bool(compile_model), seed=int(seed),
+        split_manifest=str(split_manifest) if split_manifest is not None else None,
     )
 
+    all_block_dirs = discover_block_dirs(blocks_dir)
+    if val_blocks_dir is not None:
+        val_src_dirs = discover_block_dirs(val_blocks_dir)
+        val_resolved = {p.resolve() for p in val_src_dirs}
+        train_src_dirs = [p for p in all_block_dirs if p.resolve() not in val_resolved]
+    else:
+        named_val = [p for p in all_block_dirs if p.name.startswith("val_")]
+        named_train = [p for p in all_block_dirs if not p.name.startswith("val_")]
+        if named_val and named_train:
+            val_src_dirs = named_val
+            train_src_dirs = named_train
+        else:
+            val_src_dirs = []
+            train_src_dirs = all_block_dirs
+    if not train_src_dirs:
+        raise FileNotFoundError(f"no training blocks remained after separating val blocks from {blocks_dir!r}")
+
+    sm_obj = load_split_manifest(split_manifest) if split_manifest is not None else None
     ring = RollingBlockRing(
-        blocks_dir,
+        train_src_dirs,
         ring_dir=ring_dir,
         ring_blocks=ring_blocks,
         seed=seed,
+    )
+    static_val_dir = ring.ring_dir / "val_static"
+    static_val_dirs, unpacked_static_val = (
+        _prepare_static_val_blocks(val_src_dirs, static_val_dir) if val_src_dirs else ([], False)
     )
     loader = StreamChunkLoader(
         ring.active_manifest,
@@ -1137,6 +1288,7 @@ def train_bc_v14_stream(
         d_slow=net.d_slow,
         num_workers=num_workers,
         val_frac=val_frac,
+        split_manifest=split_manifest,
         seed=seed,
     )
 
@@ -1217,7 +1369,14 @@ def train_bc_v14_stream(
 
                 if val_every > 0 and (step % int(val_every) == 0) and step < int(steps):
                     if not val_eps:
-                        val_eps = collect_val_episodes(ring, max_episodes=max(batch_size, 64), val_frac=val_frac, seed=seed)
+                        val_eps = collect_val_episodes(
+                            ring,
+                            max_episodes=max(batch_size, 64),
+                            val_frac=val_frac,
+                            split_manifest=sm_obj,
+                            val_block_dirs=static_val_dirs or None,
+                            seed=seed,
+                        )
                     last_val, last_gate, _ = evaluate_val(
                         net, val_eps, batch_size=batch_size, chunk=chunk,
                         n_batches=val_batches, seed=seed, device=dev,
@@ -1244,7 +1403,14 @@ def train_bc_v14_stream(
 
         # Final validation & optional per-character temperature calibration
         if not val_eps:
-            val_eps = collect_val_episodes(ring, max_episodes=max(batch_size, 64), val_frac=val_frac, seed=seed)
+            val_eps = collect_val_episodes(
+                ring,
+                max_episodes=max(batch_size, 64),
+                val_frac=val_frac,
+                split_manifest=sm_obj,
+                val_block_dirs=static_val_dirs or None,
+                seed=seed,
+            )
         cal_report: dict[str, Any] = {}
         if val_eps:
             last_val, last_gate, cal_batches = evaluate_val(
@@ -1275,3 +1441,5 @@ def train_bc_v14_stream(
         metrics_f.close()
         loader.close()
         ring.close()
+        if unpacked_static_val and not ring._own_tmp:
+            shutil.rmtree(static_val_dir, ignore_errors=True)

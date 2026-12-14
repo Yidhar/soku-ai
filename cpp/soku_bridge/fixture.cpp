@@ -29,13 +29,15 @@ int main(int argc,char** argv){
   return !(check(1,Hello{2,1,128}) && check(3,Input{-1,1,63}) && check(4,Control{1}) && check(5,DualInput{{{-1,1,63},{1,-1,17}}}) && getchar()==EOF);
  }
  const bool isExt=!strcmp(argv[1],"ext"), isExtNet=!strcmp(argv[1],"ext-net"),
-            isExtV14=!strcmp(argv[1],"ext-v14"), isExtNetV14=!strcmp(argv[1],"ext-net-v14");
- if(isExt || isExtNet || isExtV14 || isExtNetV14){
+            isExtV14=!strcmp(argv[1],"ext-v14"), isExtNetV14=!strcmp(argv[1],"ext-net-v14"),
+            isExtV14Obj3=!strcmp(argv[1],"ext-v14-obj3");
+ if(isExt || isExtNet || isExtV14 || isExtNetV14 || isExtV14Obj3){
   const bool withNet=isExtNet || isExtNetV14;
   const bool withConf=isExtNetV14;
-  const bool withV14=isExtV14 || isExtNetV14;
+  const bool withV14=isExtV14 || isExtNetV14 || isExtV14Obj3;
+  const bool withObj3=isExtV14Obj3;
   auto bits=[](float f){u32 v;memcpy(&v,&f,4);return v;};
-  ExtHead head{0x01020304,17,18,33,u8(extObjV2|(withNet?extNet:0)|(withConf?extConfirmed:0)|(withV14?extV14:0)),{3,1},{2,1}};
+  ExtHead head{0x01020304,17,18,33,u8(extObjV2|(withObj3?extObjV3:0)|(withNet?extNet:0)|(withConf?extConfirmed:0)|(withV14?extV14:0)),{3,1},{2,1}};
   ExtNet net{2,5,4,3,0x0102,3,1};
   ExtConfirmed conf{4321,0};
   ExtPlayer pl[2]{};
@@ -71,12 +73,22 @@ int main(int argc,char** argv){
   v14[1].meleeInvulTimer=0;v14[1].grabInvulTimer=15;v14[1].projectileInvulTimer=30;
   v14[1].superarmorDamageTaken=0;v14[1].skillCancelCount=1;v14[1].skillCancelsUsed[1]=1;
   v14[1].riverMistCounter=-10;v14[1].riverMistSpeed=bits(3.5f);v14[1].spellStopCounter=0;
-  const u32 bodyLen=u32(sizeof head+sizeof pl+sizeof o+sizeof b0+sizeof b2
+  ExtObjV3 o3[3]{};
+  static_assert(sizeof(o[0])==sizeof(ExtObj));
+  for(int k=0;k<3;k++)memcpy(&o3[k],&o[k],sizeof o[k]);
+  o3[0].sequence=7;o3[0].pose=2;
+  o3[1].sequence=0;o3[1].pose=0;
+  o3[2].sequence=8;o3[2].pose=1;
+  const size_t objRecSz=withObj3?sizeof(ExtObjV3):sizeof(ExtObj);
+  const u32 bodyLen=u32(sizeof head+sizeof pl+3*objRecSz+sizeof b0+sizeof b2
     +(withNet?sizeof net:0)+(withConf?sizeof conf:0)+(withV14?sizeof v14:0));
   Header h{magic,version,6,bodyLen,0x12345678};
+  auto writeObj=[&](int idx){
+   return withObj3?(fwrite(&o3[idx],sizeof o3[idx],1,stdout)==1):(fwrite(&o[idx],sizeof o[idx],1,stdout)==1);
+  };
   return !(fwrite(&h,sizeof h,1,stdout)==1 && fwrite(&head,sizeof head,1,stdout)==1 && fwrite(pl,sizeof pl,1,stdout)==1 &&
-    fwrite(&o[0],sizeof o[0],1,stdout)==1 && fwrite(b0,sizeof b0,1,stdout)==1 && fwrite(&o[1],sizeof o[1],1,stdout)==1 &&
-    fwrite(&o[2],sizeof o[2],1,stdout)==1 && fwrite(b2,sizeof b2,1,stdout)==1 &&
+    writeObj(0) && fwrite(b0,sizeof b0,1,stdout)==1 && writeObj(1) &&
+    writeObj(2) && fwrite(b2,sizeof b2,1,stdout)==1 &&
     (!withNet || fwrite(&net,sizeof net,1,stdout)==1) &&
     (!withConf || fwrite(&conf,sizeof conf,1,stdout)==1) &&
     (!withV14 || fwrite(v14,sizeof v14,1,stdout)==1));

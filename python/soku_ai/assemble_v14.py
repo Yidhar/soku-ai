@@ -32,6 +32,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import card_legality_v14 as CL14
+from . import object_triggers as OT
 from . import persistent_pe as PPE
 from . import tables_v14 as T
 from . import tail4 as T4
@@ -105,8 +107,8 @@ for _di, (_dx, _dy) in enumerate(_ENV_DIR):
     _EGO_DIR_LUT[_dx + 1, _dy + 1] = _di
 
 
-def gru_extra_v14(frame, side: int, ext_ok, K: int, lag: int = 0, prev_face=None, *, out=None) -> np.ndarray:
-    """Build 32-dim GRU extra input [1, 32] (float32) with P0-3 crossup face-flip zeroing.
+def gru_extra_v14(frame, side: int, ext_ok, K: int, lag: int = 0, prev_face=None, *, out=None, be_feats=None) -> np.ndarray:
+    """Build 32-dim GRU extra input [1, 32] (float32) with P0-3 crossup face-flip zeroing & A4.2 BE D-tap state.
 
     Whenever `prev_face` is provided and non-zero and `frame.players[side].face != prev_face`,
     `extra[0, :15]` (previous executed direction + buttons) is zeroed so a crossup facing flip
@@ -135,11 +137,38 @@ def gru_extra_v14(frame, side: int, ext_ok, K: int, lag: int = 0, prev_face=None
     lag_i = max(int(lag or 0), 0)
     buf[0, EXTRA_LAG] = float(lag_i) / LAG_SCALE
     buf[0, EXTRA_LAG_HI] = 1.0 if lag_i > 4 else 0.0
+    if be_feats is not None:
+        buf[0, 27] = be_feats[0]
+        buf[0, 28] = be_feats[1]
+        buf[0, 29] = be_feats[2]
+        buf[0, 30] = be_feats[3]
     return buf
 
 
-def gru_extra_v14_batch(kx, ky, buttons, face, ext_ok, K, lag=0, prev_face=None) -> np.ndarray:
-    """Vectorized float32 [N, 32] twin of `gru_extra_v14` with identical P0-3 crossup face-flip zeroing."""
+BE_INIT_STATE = (0, 15, 15, 0)
+
+
+def step_be_state_one(state: tuple[int, int, int, int], buttons: int, action: int) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
+    """Causal per-frame Border Escape double-tap D state -> (next_state, (f27, f28, f29, f30))."""
+    prev_d, fs_rise, fs_fall, rises_blk = state
+    d_now = 1 if (int(buttons) & 0x08) else 0
+    d_rise = (d_now == 1) and (prev_d == 0)
+    d_fall = (d_now == 0) and (prev_d == 1)
+    n_rise = 0 if d_rise else (15 if fs_rise >= 15 else fs_rise + 1)
+    n_fall = 0 if d_fall else (15 if fs_fall >= 15 else fs_fall + 1)
+    in_blk = 150 <= int(action) <= 166
+    if in_blk:
+        n_cnt = rises_blk + (1 if d_rise else 0)
+        if n_cnt > 2:
+            n_cnt = 2
+    else:
+        n_cnt = 0
+    armed = 1.0 if (in_blk and d_now == 0 and n_rise <= 12) else 0.0
+    return (d_now, n_rise, n_fall, n_cnt), ((15 - n_rise) / 15.0, (15 - n_fall) / 15.0, armed, n_cnt / 2.0)
+
+
+def gru_extra_v14_batch(kx, ky, buttons, face, ext_ok, K, lag=0, prev_face=None, act=None) -> np.ndarray:
+    """Vectorized float32 [N, 32] twin of `gru_extra_v14` with P0-3 face-flip zeroing & A4.2 BE D-tap state."""
     kx_a = np.asarray(kx, dtype=np.int64)
     N = len(kx_a)
     out = np.zeros((N, EXTRA), dtype=np.float32)
@@ -175,21 +204,121 @@ def gru_extra_v14_batch(kx, ky, buttons, face, ext_ok, K, lag=0, prev_face=None)
     out[ar, EXTRA_K0 + k_a] = 1.0
     out[:, EXTRA_LAG] = lag_a.astype(np.float32) / np.float32(LAG_SCALE)
     out[:, EXTRA_LAG_HI] = (lag_a > 4).astype(np.float32)
+    if act is not None:
+        act_a = np.asarray(act, dtype=np.int64)
+        st = BE_INIT_STATE
+        for i in range(N):
+            st, bf = step_be_state_one(st, int(btn_a[i]), int(act_a[i]))
+            out[i, 27] = bf[0]
+            out[i, 28] = bf[1]
+            out[i, 29] = bf[2]
+            out[i, 30] = bf[3]
     return out
 
 
-def guard_requirement_v14(aflags) -> np.ndarray:
-    """Ordered guard-danger requirement per object for V14 threat_radar (P2-2, third='max'):
-      0.0: mid (stand or crouch guard)
-      1.0: specific high/low guard required (overhead bit1 XOR low bit2)
-      1.5: guard-crush attack (bit19 = 0x80000)
-      2.0: unblockable attack (bit4 = 0x10)
-    """
+def guard_requirement_hi_unblk_v14(aflags) -> np.ndarray:
+    """Overhead / unblockable danger: 2.0 unblockable (b4), 1.0 overhead (b1 & ~b2), else 0.0."""
     a = np.asarray(aflags, dtype=np.int64)
-    hi_lo = (((a >> 1) & 1) ^ ((a >> 2) & 1)) != 0
-    crush = ((a >> 19) & 1) != 0
     unblk = ((a >> 4) & 1) != 0
-    return np.where(unblk, 2.0, np.where(crush, 1.5, np.where(hi_lo, 1.0, 0.0)))
+    overhead = (((a >> 1) & 1) != 0) & (((a >> 2) & 1) == 0)
+    return np.where(unblk, 2.0, np.where(overhead, 1.0, 0.0))
+
+
+def guard_requirement_lo_crush_v14(aflags) -> np.ndarray:
+    """Low / guard-crush danger: 1.5 guard-crush (b19), 1.0 low-only (b2 & ~b1), else 0.0."""
+    a = np.asarray(aflags, dtype=np.int64)
+    crush = ((a >> 19) & 1) != 0
+    low = (((a >> 2) & 1) != 0) & (((a >> 1) & 1) == 0)
+    return np.where(crush, 1.5, np.where(low, 1.0, 0.0))
+
+
+def scale_radar_v14(radar):
+    """Scale 40-float V14 radar `[..., 8 cells x (edge, eta, hi_unblk, lo_crush, count)]`."""
+    r = np.asarray(radar, np.float64).copy()
+    r[..., 0::5] = 1.0 - np.clip(r[..., 0::5] / TH.EDGE_EMPTY, 0.0, 1.0)
+    r[..., 1::5] = 1.0 - np.clip(r[..., 1::5] / 60.0, 0.0, 1.0)
+    r[..., 4::5] = np.minimum(r[..., 4::5] / 4.0, 1.0)
+    return r
+
+
+def _pt_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    l2 = dx * dx + dy * dy
+    if l2 <= 0.0:
+        return float(np.hypot(px - ax, py - ay))
+    t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return float(np.hypot(px - (ax + t * dx), py - (ay + t * dy)))
+
+
+def pt_to_quad_dist_one(px: float, py: float, l0: float, t0: float, p1x: float, p1y: float, p2x: float, p2y: float) -> float:
+    """Exact 2D distance from point `(px, py)` to parallelogram `(l0, t0) + u*p1 + v*p2, (u,v) in [0,1]^2`."""
+    det = p1x * p2y - p1y * p2x
+    if abs(det) > 1e-9:
+        qx, qy = px - l0, py - t0
+        u = (qx * p2y - qy * p2x) / det
+        v = (p1x * qy - p1y * qx) / det
+        if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
+            return 0.0
+    ax, ay = l0, t0
+    bx, by = l0 + p1x, t0 + p1y
+    cx, cy = l0 + p2x, t0 + p2y
+    dx, dy = bx + p2x, by + p2y
+    d0 = _pt_seg_dist(px, py, ax, ay, bx, by)
+    d1 = _pt_seg_dist(px, py, ax, ay, cx, cy)
+    d2 = _pt_seg_dist(px, py, bx, by, dx, dy)
+    d3 = _pt_seg_dist(px, py, cx, cy, dx, dy)
+    m = d0 if d0 < d1 else d1
+    if d2 < m:
+        m = d2
+    if d3 < m:
+        m = d3
+    return m
+
+
+def oriented_edge_batch(x, orow, samp, me4, raw, geo) -> np.ndarray:
+    """float64 [E]: exact min point-to-box/quad distance to body point `(me_x, -(me_y + BODY_DY))`.
+    Equals `geo[:, 5]` when `has_rot == 0`; computes exact rotated-quad distance on rotated attack boxes."""
+    out = np.where(geo[:, 0] > 0.0, geo[:, 5], 0.0)
+    rot_idx = np.flatnonzero((raw[:, 4] != 0) & (raw[:, 6] != 0) & (raw[:, 7] > 0))
+    if not len(rot_idx):
+        return out
+    boxes = x.box
+    nb_arr = x.o_box_n
+    bs_arr = x.o_box_start
+    arot_arr = x.o_attack_rot
+    hypot = np.hypot
+    body_dy = float(GEO.BODY_DY)
+    for e_i in rot_idx.tolist():
+        r_i = int(orow[e_i])
+        nh, na, nr = int(nb_arr[r_i, 0]), int(nb_arr[r_i, 1]), int(nb_arr[r_i, 2])
+        bs = int(bs_arr[r_i])
+        arot = int(arot_arr[r_i])
+        s_i = int(samp[e_i])
+        px = float(me4[s_i, 0])
+        py = -(float(me4[s_i, 1]) + body_dy)
+        best = 1e30
+        k_r = 0
+        nc = min(na, 5)
+        for bi in range(nc):
+            l0, t0, r0, b0 = boxes[bs + nh + bi]
+            if ((arot >> bi) & 1) and k_r < nr:
+                p1x, p1y, p2x, p2y = boxes[bs + nh + na + k_r]
+                k_r += 1
+                d = pt_to_quad_dist_one(px, py, float(l0), float(t0), float(p1x), float(p1y), float(p2x), float(p2y))
+            else:
+                xl, xr = (float(l0), float(r0)) if l0 <= r0 else (float(r0), float(l0))
+                yt, yb = (float(t0), float(b0)) if t0 <= b0 else (float(b0), float(t0))
+                ex = xl - px if xl > px else (px - xr if px > xr else 0.0)
+                ey = yt - py if yt > py else (py - yb if py > yb else 0.0)
+                d = float(hypot(ex, ey))
+            if d < best:
+                best = d
+        out[e_i] = best if best < 1e29 else 0.0
+    return out
 
 
 def hurt_extent(hb, n, y):
@@ -294,12 +423,12 @@ OWN_SETUP_SUMMARY_COLS = (
 REL_COLS_V14 = (
     REL_BASE_COLS_V14
     + tuple(f"box_{c}" for c in GEO.FIGHTER_BOX_COLS)
-    + RADAR_NAMES
+    + TH.RADAR_COLS_V14
     + VERT_COLS
     + OWN_SETUP_SUMMARY_COLS
 )
-REL_DIM_V14 = len(REL_COLS_V14)  # 23 + 8 + 32 + 10 + 5 = 78
-assert REL_DIM_V14 == 78
+REL_DIM_V14 = len(REL_COLS_V14)  # 23 + 8 + 40 + 10 + 5 = 86
+assert REL_DIM_V14 == 86
 
 # Structured Card Slots
 CARD_STATIC_DIM = T.CARD_STATIC_DIM  # 62 (lossless from tables_v14: 40 base + 21 sys one-hot + 1 is_counter_spell)
@@ -355,9 +484,10 @@ OBJ_COLS_V14 = (
     + ROT_AXIS_COLS
     + ("obj_is_melee_ever",)
     + OPP_OBJ_COLS
+    + ("oriented_edge",)
 )
-OBJ_DIM = len(OBJ_COLS_V14)  # 69
-assert OBJ_DIM == 69
+OBJ_DIM = len(OBJ_COLS_V14)  # 70
+assert OBJ_DIM == 70
 
 # CTDE Critic-only privileged vector (13 per fighter x 2 fighters = 26; ZERO Actor access!)
 C_PRIV_PER_FIGHTER_COLS = (
@@ -862,51 +992,11 @@ def _hand_slots_v14(
     sl_clip = np.clip(slot_i, 0, 4)
     motion_oh = np.where(is_skill[..., None], SKILL_SLOT_MOTION_OH[ch_clip, sl_clip].astype(np.float64), 0.0)
 
-    # Immediate context-aware legality `usable_now`:
-    #   - M2: `CARD_HAS_GROUND_ACT_V14` & `CARD_HAS_AIR_ACT_V14` gate ALL 3 card kinds (system, skill, spell).
-    #   - M7: Guard-only `13` strictly 150..157; `12` strictly 150..157 or (act==158 & ~airborne); 159..166 wrong-block -> 0!
-    #   - #148: Final actionable guard-recovery (`in_block & can_act`) allows both `guard_ctx_ok` and `normal_ok`.
-    #   - M1/M9: Projectile/shot/skill cancel window covers `400..599` (even at hitstop == 0).
-    #   - M6: Mountain Vapor blind cast legal on slot 0 when `mv_mask[:, 0]` in actionable/cancel/guard/wu contexts.
-    in_block = (act >= 150) & (act <= 166)
-    in_right_gnd_block = (act >= 150) & (act <= 157)
-    in_wu = np.isin(act, (97, 98, 99, 197, 198, 199))
-    in_hs_atk = ext_ok & (act >= 300) & (act <= 599) & (hitstop > 0)
-    in_shot_cancel = (act >= 400) & (act <= 599)
-    in_jump_start = (act >= 6) & (act <= 8)
-    fallback_can = (act < 50) | ((act >= 200) & (act <= 215) & (act != 201) & (act != 205)) | (act == 218)
-    can_act = np.where(ext_ok, (ff & 0x20) != 0, fallback_can)
-    airborne = y > 0.0
-
-    guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
-    invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
-    air_ok = T.CARD_HAS_AIR_ACT_V14[cidx] != 0
-    ground_ok = T.CARD_HAS_GROUND_ACT_V14[cidx] != 0
-    guard_only = guard_ok & (~ground_ok) & (~air_ok)
-    wu_ok = invul_or_rev & (~guard_only) & ground_ok
-
-    normal_ok = np.where(airborne[:, None], air_ok, ground_ok)
-    guard_ctx_ok = guard_ok & (
-        in_right_gnd_block[:, None]
-        | ((act == 158)[:, None] & (~airborne[:, None]) & (cards == 12))
-    )
-    ctx_ok = np.where(
-        in_block[:, None],
-        guard_ctx_ok | (can_act[:, None] & normal_ok),
-        np.where(
-            in_wu[:, None],
-            wu_ok,
-            np.where(
-                (can_act | in_hs_atk | in_shot_cancel)[:, None],
-                normal_ok,
-                np.where(in_jump_start[:, None], air_ok, False),
-            ),
-        ),
-    )
-    mv_ctx_ok = can_act | in_hs_atk | in_shot_cancel | in_jump_start | in_block | in_wu
-    slot0_mv_ok = np.zeros_like(raw_valid)
-    slot0_mv_ok[:, 0] = mv_mask[:, 0] & mv_ctx_ok
-    usable_now = ((vis_valid & affordable & ctx_ok) | slot0_mv_ok).astype(np.float64)
+    # Immediate context-aware legality `usable_now` via Single Source of Truth `card_legality_v14`:
+    cards_known = np.where(known_mask[:, None], cards, T.NO_CARD)
+    usable_now = CL14.card_legality_np(
+        act, y, ff, hitstop, ext_ok, cards_known, cidx, affordable, mv_active, mv_front_only=True,
+    )["usable_now"].astype(np.float64)
 
     dyn = np.concatenate((
         np.stack((
@@ -929,6 +1019,40 @@ def _hand_slots_v14(
     slots = np.concatenate((sem, dyn), 2)
     assert slots.shape == (N, 5, CARD_SLOT_DIM)
     return slots, cidx, n_cards
+
+
+def usable_front_at_v14(block, g, side) -> np.ndarray:
+    """bool [N]: exact `usable_now[:, 0]` at execution frames `g` for `(block, side)` (BC K-shift alignment)."""
+    c, x = block.cache, block.x
+    ga = np.asarray(g, dtype=np.int64)
+    sa = np.broadcast_to(np.asarray(side, dtype=np.int64), ga.shape)
+    cards = np.asarray(c.p_cards[ga, sa], dtype=np.int64)
+    chars = np.asarray(c.p_i8[ga, sa, 1], dtype=np.int64)
+    meta = np.asarray(c.frame_meta[ga], dtype=np.int64)
+    active = meta[:, 5] == 2
+    w_vis = np.where(active, meta[:, 0], 21)
+    mv_active = active & (w_vis == MOUNTAIN_VAPOR)
+    ext_ok = np.asarray(x.ok[ga], dtype=bool)
+    cidx_raw = T.card_index(chars[:, None], cards)
+    t_cost = T.CARD_COST_V14[cidx_raw]
+    base = np.where(ext_ok[:, None], np.asarray(x.p_card_cost[ga, sa], np.int64), t_cost)
+    base = np.where(base >= T.NO_CARD, t_cost, base)
+    base = np.where(cards == 12, 0, base)
+    cloudy = (w_vis == CLOUDY)[:, None] & (cards >= 200) & (base > 1)
+    costs = np.where(cloudy, base - 1, base)
+    raw_valid = cards < T.NO_CARD
+    vis_valid = raw_valid & (~mv_active[:, None])
+    n_cards = raw_valid.sum(1).astype(np.int64)
+    cidx = np.where(vis_valid, cidx_raw, 0).astype(np.int64)
+    cs = np.where(vis_valid, np.minimum(np.maximum(costs, 0), 5), 0).astype(np.int64)
+    affordable = (vis_valid & (cs <= n_cards[:, None])) | (mv_active[:, None] & raw_valid)
+    act = np.asarray(c.p_u16[ga, sa, 0], dtype=np.int64)
+    y = np.asarray(c.p_f32[ga, sa, 1], dtype=np.float64)
+    ff = np.asarray(x.p_frame_flags[ga, sa], dtype=np.int64)
+    hs = np.asarray(x.p_hitstop[ga, sa], dtype=np.int64)
+    return CL14.card_legality_np(
+        act, y, ff, hs, ext_ok, cards, cidx, affordable, mv_active, mv_front_only=True,
+    )["usable_now"][:, 0]
 
 
 # ---- Object raw7, rotation axis, v14_all persistent PE, and PB particle downweighting -------------------------
@@ -1026,7 +1150,8 @@ def _empty_pools_v14(N):
 
 
 def _object_knowledge_v14(
-    of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr=None, *, pre_kn4=None, pre_act3=None,
+    of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr=None, *,
+    pre_kn4=None, pre_act3=None, own=None, o_seq=None, return_managed=False,
 ):
     """(kn [E, 4], act3 [E, 3], trig [E, 2+6]) using V14 trigger_rules_v14() (fixed Reisen 10|847)."""
     from .model_v12 import OBJ_RAW_COLS, object_activation
@@ -1066,11 +1191,23 @@ def _object_knowledge_v14(
     ), 1)
     assert rawv12.shape[1] == len(OBJ_RAW_COLS)
     N = F.shape[0]
+    F_flat = F.reshape(2 * N, FC_DIM)
+    Fxy_flat = Fxy.reshape(2 * N, 2)
     io = 2 * samp + oside
     iop = 2 * samp + (1 - oside)
-    t3 = tr.evaluate_ctx(rawv12, (F.reshape(2 * N, FC_DIM), Fxy.reshape(2 * N, 2), io, iop, oxyv[:, :2]))
+    t3, seq_hit = tr.evaluate_ctx(
+        rawv12, (F_flat, Fxy_flat, io, iop, oxyv[:, :2]),
+        o_seq=o_seq, return_seq_resolved=True,
+    )
     kind = TRG.trigger_kind_onehot(t3[:, 2], np.ones(E, dtype=bool))
     trig = np.concatenate((t3[:, :2].astype(np.float64), kind), 1)
+    own_a = np.zeros(E, dtype=bool) if own is None else np.asarray(own, dtype=bool)
+    managed = OT.refine_proxy_triggers(
+        trig, raw, own_a, ochar, act_a, img_a, fr_a, ff_a, af_a, F_flat[io],
+        xp=np, seq_resolved=seq_hit,
+    )
+    if return_managed:
+        return kn4, act3, trig, managed
     return kn4, act3, trig
 
 
@@ -1103,8 +1240,10 @@ def object_section_v14(
     opp_known=None,
     pre_kn4=None,
     pre_act3=None,
+    o_seq=None,
+    o_oriented_edge=None,
 ):
-    """V14 object tokens [OBJ_DIM=69], PE(24)/PB(32) pools, scaled threat radar, and 5-dim causal own-setup summary."""
+    """V14 object tokens [OBJ_DIM=70], PE(24)/PB(32) pools, scaled 40d threat radar, and 5-dim causal own-setup summary."""
     mx, my = me4[:, 0], me4[:, 1]
     geo = GEO.object_geometry(raw, oxyv, me4[samp], face[samp])
     if drop_enemy_px is not None and len(samp):
@@ -1118,6 +1257,10 @@ def object_section_v14(
             pre_kn4 = pre_kn4[keep]
         if pre_act3 is not None:
             pre_act3 = pre_act3[keep]
+        if o_seq is not None:
+            o_seq = o_seq[keep]
+        if o_oriented_edge is not None:
+            o_oriented_edge = o_oriented_edge[keep]
 
     o = lambda n: of[n]
     af_o = o("attack_flags") & 0xFFFFFFFF
@@ -1151,20 +1294,21 @@ def object_section_v14(
         ),
     )
 
-    radar = TH.threat_radar(
-        live, graze, geo[:, 1], geo[:, 2], geo[:, 5], geo[:, 9], samp, N,
-        third_values=guard_requirement_v14(af_o), **TH.SPEC_RADAR,
+    radar = TH.threat_radar_v14(
+        live, graze, geo[:, 1], geo[:, 2], geo[:, 5], geo[:, 9],
+        guard_requirement_hi_unblk_v14(af_o), guard_requirement_lo_crush_v14(af_o),
+        samp, N, **TH.SPEC_RADAR_V14,
     )
-    radar_s = scale_radar(radar)
+    radar_s = scale_radar_v14(radar)
     own_sum = np.zeros((N, 5), dtype=np.float64)
     if radar_only or len(samp) == 0:
         return radar_s, _empty_pools_v14(N), own_sum
 
     ct = TH.contact_inputs(raw)
     kn_obj = knowledge() if kn is None else kn
-    kn4, act3, trig = _object_knowledge_v14(
+    kn4, act3, trig, managed = _object_knowledge_v14(
         of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn_obj, tr=tr,
-        pre_kn4=pre_kn4, pre_act3=pre_act3,
+        pre_kn4=pre_kn4, pre_act3=pre_act3, own=own, o_seq=o_seq, return_managed=True,
     )
 
     gs = geo.copy()
@@ -1203,6 +1347,13 @@ def object_section_v14(
     opp_geo[~np.isfinite(opp_geo)] = 0.0
     opp_geo = np.where(opp_ok_e[:, None], opp_geo, 0.0)
 
+    if o_oriented_edge is None:
+        oedge_raw = np.where((geo[:, 0] > 0) & (active_o != 0), geo[:, 5], 0.0)
+    else:
+        oedge_raw = np.where((geo[:, 0] > 0) & (active_o != 0), o_oriented_edge, 0.0)
+    oedge_s = np.clip(oedge_raw / X_MAX, -3.0, 8.0)[:, None]
+    oedge_s[~np.isfinite(oedge_s)] = 0.0
+
     tok = np.concatenate((
         np.stack((
             ~own,
@@ -1228,6 +1379,7 @@ def object_section_v14(
         axis2,
         melee_ever,
         opp_geo,
+        oedge_s,
     ), 1).astype(np.float32)
     assert tok.shape[1] == OBJ_DIM
 
@@ -1236,14 +1388,15 @@ def object_section_v14(
     odist_sort = np.where(np.isfinite(odist), np.minimum(odist, 9999.0), 9999.0)
     edge_sort = np.where(np.isfinite(edge), np.minimum(edge, 9999.0), 9999.0)
 
-    # PE admission: base threats + trig_eta>0 (P0-5) + persistent_pe `v14_all` (legacy order strictly preserved!)
-    trig_hot = (trig[:, 0] > 0.5) | ((trig[:, 1] > 0.0) & (active_o != 0))
-    old_threat = ~own & (live | (act3[:, 1] > 0.5) | (kn4[:, 2] > 0.5) | trig_hot)
+    # PE admission: 3-tier priority (live=0 > armed_proxy=1 > forecast/extra=2), companion FX excluded to PB
+    trig_hot = (trig[:, 0] > 0.5) | ((trig[:, 1] > 0.0) & (active_o != 0) & ~managed)
+    old_threat = OT.proxy_admission(own, live, act3, kn4, trig, managed=managed, active=active_o)
     extra = PPE.extra_mask(
         own, raw, ochar, o("action"), o("image"), old_threat, persistent_pe,
-        frame=o("frame"), ff=o("frame_flags"), af=o("attack_flags"), hurt=o("n_hurt"),
+        frame=o("frame"), ff=o("frame_flags"), af=o("attack_flags"), hurt=o("n_hurt"), managed=managed,
     )
-    threat, pe_rank = PPE.admit(samp, edge, old_threat, extra, N, E_ENEMY, xp=np)
+    tier = np.where(live, 0, np.where(trig[:, 0] > 0.5, 1, 2))
+    threat, pe_rank = PPE.admit(samp, edge, old_threat, extra, N, E_ENEMY, xp=np, tier=tier)
     pe = _pad_v14(samp[threat], pe_rank[threat], tok[threat], oact[threat], N, E_ENEMY)
 
     # Addendum B + Wave 2 M1: own-setup identification (gate kn4[:,3] `waiting` on pat_has_atk==1 so permanent
@@ -1582,9 +1735,12 @@ def _assemble_core(
     ochar = np.asarray(c.p_i8[gsrc, oside, 1], dtype=np.int64)
     oxyv = np.stack([np.asarray(getattr(x, "o_" + n)[orow], np.float64) for n in ("x", "y", "vx", "vy")], 1)
     of = {n: np.asarray(getattr(x, "o_" + n)[orow], np.int64) for n in OBJ_FIELDS}
+    o_seq = np.asarray(x.o_sequence[orow], np.int64) if hasattr(x, "o_sequence") else None
     F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=me_eff_sk, op_eff_sk=op_eff_sk)
     me4 = np.stack((mx, my, mvx, mvy), 1)
     opp_xy = np.stack((ox, oy), 1)
+    geo_full = GEO.object_geometry(raw, oxyv, me4[samp], face[samp]) if len(samp) else np.zeros((0, 10), np.float64)
+    oedge_full = oriented_edge_batch(x, orow, samp, me4, raw, geo_full) if len(samp) else np.zeros(0, np.float64)
     st_v14 = _stores_v14(block)
     pre_kn4 = st_v14["obj_kn4"][orow] if (st_v14 is not None and "obj_kn4" in st_v14 and len(orow)) else None
     pre_act3 = st_v14["obj_act3"][orow] if (st_v14 is not None and "obj_act3" in st_v14 and len(orow)) else None
@@ -1592,7 +1748,7 @@ def _assemble_core(
         of, raw, rot_edges, ochar, oxyv, samp, own, oside, F_ctx, Fxy, me4, face, N,
         drop_enemy_px=drop_enemy_px, persistent_pe="v14_all",
         opp_xy=opp_xy, opp_known=opp_known,
-        pre_kn4=pre_kn4, pre_act3=pre_act3,
+        pre_kn4=pre_kn4, pre_act3=pre_act3, o_seq=o_seq, o_oriented_edge=oedge_full,
     )
 
     if opp_prev_ok is None:

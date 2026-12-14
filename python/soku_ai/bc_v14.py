@@ -49,6 +49,7 @@ WEATHER_HI_IDS_V14 = (2, 5, 8, 11, 13, 15, 17, 19)
 WEATHER_HI = 3.0
 WEATHER_OTHER = 1.75
 BULLET_OVERSAMPLE = 2.5
+BE_SEQ_OVERSAMPLE = 3.0
 OVERSAMPLE_CAP = 4.0
 COPYCAT_COVER = BC13.COPYCAT_COVER   # 0.275
 COPYCAT_SPAN = BC13.COPYCAT_SPAN     # 12.0
@@ -61,6 +62,11 @@ AUX_WEIGHTS_V14: dict[str, float] = dict(
     hp60=0.01,
     bullet=0.10,
     card_legality=0.08,
+    combo_continue=0.03,
+    combo_finish=0.03,
+    combo_return=0.02,
+    oki_value=0.02,
+    cancel_branch=0.03,
 )
 
 HOLD_DURATIONS_V14 = A14.HOLD_DURATIONS_V14
@@ -94,24 +100,15 @@ def build_gru_extra_v14(
     lag,
     *,
     prev_face=None,
+    act=None,
 ) -> np.ndarray:
-    """Build exact 32-dim GRU `extra` [L, 32] matching `predict_v14.py` & `assemble_v14.py` (with P0-3 face-flip zeroing).
-
-    Layout (32 dims):
-      - [0:9]   one-hot of previous executed ego direction (ZEROED on face-flip `face != prev_face`)
-      - [9:15]  6-bit previous executed buttons (ZEROED on face-flip `face != prev_face`)
-      - [15]    ext_ok (1.0 when ext present and not dropped, else 0.0)
-      - [16:25] input delay K in 0..8 one-hot (`EXTRA_K0 + K`)
-      - [25]    opponent observation lag / 8.0 (`EXTRA_LAG`)
-      - [26]    1.0 if lag > 4 else 0.0 (`EXTRA_LAG_HI`)
-      - [27:32] reserved zeros
-    """
+    """Build exact 32-dim GRU `extra` [L, 32] matching `predict_v14.py` & `assemble_v14.py` (with P0-3 + A4.2 BE)."""
     try:
         from . import assemble_v14 as AS14
         fn = getattr(AS14, "gru_extra_v14_batch", None)
         if fn is not None:
             return np.asarray(
-                fn(kx, ky, btns, face, ext_ok, K, lag, prev_face=prev_face), dtype=np.float32
+                fn(kx, ky, btns, face, ext_ok, K, lag, prev_face=prev_face, act=act), dtype=np.float32
             )
     except Exception:
         pass
@@ -286,37 +283,52 @@ def split_matches_by_pid(
     order_m = rng.permutation(len(matches)).tolist()
     val_pids: set[int] = set()
 
-    def _eval_partition(vp: set[int]):
-        tr_idx, va_idx, drop_idx = [], [], []
-        for i, ps in enumerate(match_pids):
-            if not ps:
-                tr_idx.append(i)
-            elif ps <= vp:
-                va_idx.append(i)
-            elif ps.isdisjoint(vp):
-                tr_idx.append(i)
-            else:
-                drop_idx.append(i)
-        return tr_idx, va_idx, drop_idx
-
-    # Seed from deterministic matches, preferring lower-degree PIDs to keep train intact
+    pos = {idx: r for r, idx in enumerate(order_m)}
     sorted_seeds = sorted(
         order_m,
-        key=lambda i: (sum(len(pid_to_matches[p]) for p in match_pids[i]), order_m.index(i)),
+        key=lambda i: (sum(len(pid_to_matches[p]) for p in match_pids[i]), pos[i]),
     )
+    need = [len(ps) for ps in match_pids]
+    in_vp = [0] * len(matches)
+    tr_cnt = len(matches)
+    va_cnt = 0
     for seed_i in sorted_seeds:
-        ps = match_pids[seed_i]
-        if not ps:
+        new_ps = match_pids[seed_i] - val_pids
+        if not new_ps:
             continue
-        cand_vp = val_pids | ps
-        tr_idx, va_idx, _ = _eval_partition(cand_vp)
-        if not tr_idx:
+        delta_cnt: dict[int, int] = {}
+        for p in new_ps:
+            for mi in pid_to_matches[p]:
+                delta_cnt[mi] = delta_cnt.get(mi, 0) + 1
+        d_tr = 0
+        d_va = 0
+        for mi, inc in delta_cnt.items():
+            old_v = in_vp[mi]
+            new_v = old_v + inc
+            if old_v == 0 and need[mi] > 0:
+                d_tr -= 1
+            if old_v < need[mi] and new_v >= need[mi]:
+                d_va += 1
+        if tr_cnt + d_tr <= 0:
             continue  # Never starve training set completely
-        val_pids = cand_vp
-        if len(va_idx) >= target_val:
+        val_pids |= new_ps
+        for mi, inc in delta_cnt.items():
+            in_vp[mi] += inc
+        tr_cnt += d_tr
+        va_cnt += d_va
+        if va_cnt >= target_val:
             break
 
-    tr_idx, va_idx, drop_idx = _eval_partition(val_pids)
+    tr_idx, va_idx, drop_idx = [], [], []
+    for i, ps in enumerate(match_pids):
+        if not ps:
+            tr_idx.append(i)
+        elif ps <= val_pids:
+            va_idx.append(i)
+        elif ps.isdisjoint(val_pids):
+            tr_idx.append(i)
+        else:
+            drop_idx.append(i)
     train_matches = [matches[i] for i in tr_idx]
     val_matches = [matches[i] for i in va_idx]
 
@@ -601,6 +613,24 @@ def compute_bc_v14_loss(
             hp_ok = (t["hp60_ok"].float() if "hp60_ok" in t else torch.ones(N, device=dev)) * sw
             out["hp60"] = _masked_mean(
                 F.smooth_l1_loss(aux["hp60"][:, 0].float() * 0.25, t["hp60"].float(), reduction="none"), hp_ok
+            )
+        cmask = t["combo_mask"].float() if "combo_mask" in t else None
+        for ckey in ("combo_continue", "combo_finish", "cancel_branch"):
+            if ckey in t and ckey in aux:
+                cm = (t[ckey] >= 0).float() * sw
+                out[ckey] = _masked_mean(
+                    F.cross_entropy(aux[ckey].float(), t[ckey].long(), ignore_index=-1, reduction="none"), cm
+                )
+        if "combo_return" in t and "combo_return" in aux and cmask is not None:
+            out["combo_return"] = _masked_mean(
+                F.smooth_l1_loss(aux["combo_return"][:, 0].float(), t["combo_return"].float(), reduction="none"),
+                cmask * sw,
+            )
+        if "oki_value" in t and "oki_value" in aux:
+            ok_oki = (t["oki_ok"].float() if "oki_ok" in t else torch.ones(N, device=dev)) * sw
+            out["oki_value"] = _masked_mean(
+                F.smooth_l1_loss(aux["oki_value"].float(), t["oki_value"].float(), reduction="none").mean(-1),
+                ok_oki,
             )
         if "card_legality" in aux and "card_legality" in t:
             # Per-slot [N, 10, 3]: non-trivial (depart_30f, cast_on_legal, depart_60f) for ALL 10 slots
@@ -1176,6 +1206,10 @@ class MatchStreamBatcher:
             else:
                 bt = np.zeros(n_copy, dtype=bool)
             w *= np.where(bt, self.bullet_w, 1.0).astype(np.float32)
+        if "be_pre" in ep.tg_seq:
+            bp = np.asarray(ep.tg_seq["be_pre"][pos:end], dtype=bool)
+            if bp.any():
+                w *= np.where(bp, BE_SEQ_OVERSAMPLE, 1.0).astype(np.float32)
         return np.minimum(w, self.oversample_cap)
 
     def next_batch(
@@ -1279,6 +1313,13 @@ class MatchStreamBatcher:
                     tg_out["opp8"][n_copy:, b] = -1
                 if "opp15" in tg_out:
                     tg_out["opp15"][n_copy:, b] = -1
+                if "combo_mask" in tg_out:
+                    tg_out["combo_mask"][n_copy:, b] = False
+                if "oki_ok" in tg_out:
+                    tg_out["oki_ok"][n_copy:, b] = False
+                for ck in ("combo_continue", "combo_finish", "cancel_branch"):
+                    if ck in tg_out:
+                        tg_out[ck][n_copy:, b] = -1
                 if "card_slot_valid" in tg_out:
                     tg_out["card_slot_valid"][n_copy:, b] = False
                 if "card_legality_mask" in tg_out:
@@ -1339,6 +1380,128 @@ def _card_departure_horizons(
     return dep_by_h, known_by_h
 
 
+def compute_be_pre_mask(act_m: np.ndarray, L_obs: int | None = None) -> np.ndarray:
+    """bool [L_obs]: blockstun frames 1..12 before Border Escape (220..226) onset for 3.0x BC weighting."""
+    a = np.asarray(act_m, dtype=np.int64)
+    L_raw = len(a)
+    L = L_raw if L_obs is None else int(L_obs)
+    if L == 0:
+        return np.zeros(0, dtype=bool)
+    is_be = (a >= 220) & (a <= 226)
+    be_onset = is_be & (~np.r_[False, is_be[:-1]])
+    in_blk = (a[:L] >= 150) & (a[:L] <= 166)
+    out = np.zeros(L, dtype=bool)
+    if be_onset.any():
+        idx = np.arange(L, dtype=np.int64)
+        for k in range(1, 13):
+            jk = np.minimum(idx + k, L_raw - 1)
+            out |= ((idx + k) < L_raw) & be_onset[jk]
+    return out & in_blk
+
+
+def _cancel_branch_class(act: int) -> int:
+    if (300 <= act <= 306) or (310 <= act <= 319):
+        return 1
+    if (307 <= act <= 309) or (320 <= act <= 399):
+        return 2
+    if 400 <= act <= 499:
+        return 3
+    if 500 <= act <= 599:
+        return 4
+    if (6 <= act <= 8) or (208 <= act <= 213):
+        return 5
+    if (200 <= act <= 207) or (214 <= act <= 219):
+        return 6
+    if 600 <= act <= 699:
+        return 7
+    return 8
+
+
+def compute_combo_aux_targets(
+    act_m: np.ndarray,
+    hits_m: np.ndarray,
+    hp_m: np.ndarray,
+    act_o: np.ndarray,
+    hp_o: np.ndarray,
+    L_obs: int | None = None,
+) -> dict[str, np.ndarray]:
+    """Compute training-only combo execution aux targets over segment length `L_raw` sliced to `L_obs`."""
+    am = np.asarray(act_m, dtype=np.int64)
+    hm = np.asarray(hits_m, dtype=np.int64)
+    hpm = np.asarray(hp_m, dtype=np.int64)
+    ao = np.asarray(act_o, dtype=np.int64)
+    hpo = np.asarray(hp_o, dtype=np.int64)
+    L_raw = len(am)
+    L = L_raw if L_obs is None else int(L_obs)
+
+    opp_stun = (((ao >= 50) & (ao <= 96)) & (hm >= 1)) | (ao == 143) | (ao == 145)
+    self_dis = ((am >= 50) & (am <= 114)) | ((am >= 143) & (am <= 166)) | ((am >= 180) & (am <= 199))
+    cmask = opp_stun & (~self_dis)
+
+    c_cont = np.full(L_raw, -1, dtype=np.int64)
+    c_fin = np.full(L_raw, -1, dtype=np.int64)
+    c_ret = np.zeros(L_raw, dtype=np.float32)
+    c_br = np.full(L_raw, -1, dtype=np.int64)
+
+    padded = np.r_[False, opp_stun, False].astype(np.int8)
+    d = np.diff(padded)
+    starts = np.flatnonzero(d == 1)
+    ends = np.flatnonzero(d == -1)
+    for s, e in zip(starts.tolist(), ends.tolist()):
+        end_idx = min(e, L_raw - 1)
+        hp_end = int(hpo[end_idx])
+        act_after = int(ao[e]) if e < L_raw else int(ao[e - 1])
+        max_hits = int(hm[s:e].max())
+        if hp_end <= 0:
+            fin_cls = 0
+        elif act_after in (88, 89, 97, 98, 99, 197, 198, 199):
+            fin_cls = 1
+        elif act_after in (180, 181):
+            fin_cls = 2 if max_hits >= 4 else 3
+        elif act_after < 50:
+            fin_cls = 3
+        else:
+            fin_cls = 4
+        for t in range(s, min(e, L)):
+            if not cmask[t]:
+                continue
+            c_fin[t] = fin_cls
+            c_ret[t] = float(np.clip((int(hpo[t]) - hp_end) / 5000.0, 0.0, 2.0))
+            hi_end = min(e, t + 31)
+            if hi_end > t + 1 and (int(hm[t + 1 : hi_end].max()) > int(hm[t]) or int(hpo[t + 1 : hi_end].min()) < int(hpo[t])):
+                c_cont[t] = 1
+            else:
+                c_cont[t] = 0
+            b_end = min(e, t + 21)
+            br = 0
+            cur_a = int(am[t])
+            for u in range(t + 1, b_end):
+                na = int(am[u])
+                if na != cur_a:
+                    br = _cancel_branch_class(na)
+                    break
+            c_br[t] = br
+
+    idx = np.arange(L, dtype=np.int64)
+    diff = (hpm - hpo).astype(np.float32)
+    j60 = np.minimum(idx + 60, L_raw - 1)
+    j120 = np.minimum(idx + 120, L_raw - 1)
+    oki_ok = ((idx + 120) < L_raw) & cmask[:L]
+    o60 = np.where(oki_ok, np.clip((diff[j60] - diff[:L]) / 5000.0, -2.0, 2.0), 0.0)
+    o120 = np.where(oki_ok, np.clip((diff[j120] - diff[:L]) / 5000.0, -2.0, 2.0), 0.0)
+    oki_val = np.stack((o60, o120), axis=-1).astype(np.float32)
+
+    return dict(
+        combo_mask=cmask[:L],
+        combo_continue=c_cont[:L],
+        combo_finish=c_fin[:L],
+        combo_return=c_ret[:L],
+        oki_value=oki_val,
+        oki_ok=oki_ok,
+        cancel_branch=c_br[:L],
+    )
+
+
 def _compute_segment_aux_targets(
     block,
     g0: int,
@@ -1389,6 +1552,13 @@ def _compute_segment_aux_targets(
     bullet_raw = BC13.bullet_classes(contact, ext_ok_raw)
     bullet = bullet_raw[:L_obs]
     bullet_threat = (bullet >= 0) & (bullet <= 1) & ~((act_o[:L_obs] >= 300) & (act_o[:L_obs] < 700))
+    hits_m = (
+        np.asarray(c.p_u16[g0:g1, side, 8], dtype=np.int64)
+        if c.p_u16.shape[2] > 8
+        else np.zeros(L_raw, dtype=np.int64)
+    )
+    combo_tg = compute_combo_aux_targets(act_m, hits_m, hp[:, side], act_o, hp[:, opp], L_obs=L_obs)
+    be_pre = compute_be_pre_mask(act_m, L_obs=L_obs)
 
     return dict(
         opp8=opp8,
@@ -1399,6 +1569,8 @@ def _compute_segment_aux_targets(
         hp60_ok=hp60_ok,
         bullet=bullet,
         bullet_threat=bullet_threat,
+        be_pre=be_pre,
+        **combo_tg,
     )
 
 
@@ -1569,10 +1741,11 @@ def load_blocks_v14_episodes(
                     ext_ok_obs = np.asarray(xb.pop("ext_ok"), dtype=np.float32)
 
                     xb["slow_evt"] = xb.get("slow_evt", np.zeros((L, 1), dtype=bool))
-                    # P0-2 + P0-3: REAL 32-dim GRU extra via shared assemble_v14.gru_extra_v14_batch!
+                    # P0-2 + P0-3 + A4.2: REAL 32-dim GRU extra via shared assemble_v14.gru_extra_v14_batch!
+                    act_me_obs = np.asarray(block.cache.p_u16[g_me, side, 0], dtype=np.int64)
                     xb["extra"] = build_gru_extra_v14(
                         kx_all[:L], ky_all[:L], btns_all[:L], face_obs,
-                        ext_ok_obs, K_seg, back, prev_face=prev_face,
+                        ext_ok_obs, K_seg, back, prev_face=prev_face, act=act_me_obs,
                     )
 
                     # Single u = t + K label shift (zero double-shift!)
@@ -1586,7 +1759,10 @@ def load_blocks_v14_episodes(
                     slot_mv_masked = cs[:, :, s_off + 12] > 0.5
                     slot_vis_valid = slot_raw_valid & (~slot_mv_masked)
                     usable_now = cs[:, :, s_off + 13] > 0.5
-                    card_ready = usable_now[:, 0]
+                    if K_seg > 0:
+                        card_ready = AS14.usable_front_at_v14(block, g_me + K_seg, side)
+                    else:
+                        card_ready = usable_now[:, 0]
 
                     me_cards_seg = np.asarray(block.cache.p_cards[g0:g1, side], dtype=np.int64)
                     op_cards_seg = np.asarray(block.cache.p_cards[g0:g1, opp], dtype=np.int64)
@@ -1600,7 +1776,7 @@ def load_blocks_v14_episodes(
                     #        for my slot0 + payment slots, and opp 10f legal cast for opp slots 5..9
                     #   ch2: future card consumption/cast within 60f (my slots 0..4 + opp slots 5..9)
                     ch0 = np.concatenate((my_dep[30], op_dep[30]), axis=1)
-                    my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & usable_now[:, 0]
+                    my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & card_ready
                     my_cost0 = np.maximum(np.rint(cs[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
                     my_ch1 = np.zeros((L, 5), dtype=bool)
                     my_ch1[:, 0] = my_cast_legal
@@ -1843,6 +2019,8 @@ def main(argv=None) -> int:
 
     p = argparse.ArgumentParser(description="Train V14 Config C BC actor with RollingBlockRing streaming.")
     p.add_argument("--blocks", required=True, nargs="+", help="block directory or parent of blocks (raw or .npy.zst)")
+    p.add_argument("--val-blocks", nargs="+", default=None, help="optional dedicated static validation block dirs")
+    p.add_argument("--split-manifest", type=Path, default=None, help="global zero-overlap split_manifest_v14.json")
     p.add_argument("--out", required=True, type=Path, help="checkpoint and metrics output directory")
     p.add_argument("--ring-dir", type=Path, default=None, help="local directory for unpacked rolling ring")
     p.add_argument("--ring-blocks", type=int, default=12)
@@ -1879,6 +2057,8 @@ def main(argv=None) -> int:
     summary = train_bc_v14_stream(
         blocks_dir=a.blocks if len(a.blocks) > 1 else a.blocks[0],
         out_dir=a.out,
+        val_blocks_dir=(a.val_blocks if len(a.val_blocks) > 1 else a.val_blocks[0]) if a.val_blocks else None,
+        split_manifest=a.split_manifest,
         ring_dir=a.ring_dir,
         ring_blocks=a.ring_blocks,
         rotate_every=a.rotate_every,

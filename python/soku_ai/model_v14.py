@@ -78,7 +78,10 @@ STEMS = dict(self=128, opp=128, rel=64, card=64, pend=32, opp_profile=32, weathe
 QUERY_STEMS = ("self", "opp", "rel", "card", "pend", "opp_profile")
 EMB = dict(act=16, char=16, obj_act=12, card=8, w_active=16, w_disp=12)
 
-AUX = dict(opp8=12, opp15=12, risk20=3, hp60=1)
+AUX = dict(
+    opp8=12, opp15=12, risk20=3, hp60=1,
+    combo_continue=2, combo_finish=5, combo_return=1, oki_value=2, cancel_branch=9,
+)
 N_BULLET = 4
 N_CARD_LEG = 3         # per-slot binary logits: (affordable, legal_now, used_target)
 
@@ -158,9 +161,9 @@ U_DIM_V14 = N_INTENT + N_DIR + N_CHORD + N_USE_D + N_SKILL_BC + N_HOLD
 
 # Fallback observation dimensions matching assemble_v14 (overridden dynamically by assemble_v14 / tables_v14).
 DEFAULT_GROUP_DIMS = dict(
-    self=182,
-    opp=183,
-    rel=78,
+    self=186,
+    opp=187,
+    rel=86,
     pend=129,
     weather=47,
     opp_profile=48,
@@ -168,7 +171,7 @@ DEFAULT_GROUP_DIMS = dict(
 DEFAULT_CARD_SLOT_DIM = 76
 DEFAULT_CARD_GLOBAL_DIM = 16
 DEFAULT_OPP_PROFILE_DIM = 48
-DEFAULT_OBJ_DIM = 69
+DEFAULT_OBJ_DIM = 70
 DEFAULT_E_ENEMY = 24
 DEFAULT_E_BACK = 32
 

@@ -1041,9 +1041,12 @@ def test_p0_10_p1_7_p2_1_p2_2_p2_4_features_and_causal_opp_hud():
     melee_col = A14.OBJ_COLS_V14.index("obj_is_melee_ever")
     assert xa["obj_e"][0, 0, eta_col] == pytest.approx(1.0 - (100.0 / 12.0) / 60.0, abs=1e-4)
     assert xa["obj_e"][0, 0, melee_col] == 1.0  # Alice 3|849 obj_is_melee_ever == 1.0!
-    # P2-2 guard_requirement_v14: near solid cell has unblockable wall_obj (2.0); behind solid cell has crush_obj (1.5)!
-    assert xa["rel"][0, rcol["near_solid_guard_req"]] == pytest.approx(2.0)
-    assert xa["rel"][0, rcol["behind_solid_guard_req"]] == pytest.approx(1.5)
+    # Wave A4.3 overhead/low radar split: near solid cell has unblockable wall_obj (hi_unblk=2.0, lo_crush=0.0);
+    # behind solid cell has crush_obj (hi_unblk=0.0, lo_crush=1.5)!
+    assert xa["rel"][0, rcol["near_solid_hi_unblk"]] == pytest.approx(2.0)
+    assert xa["rel"][0, rcol["near_solid_lo_crush"]] == pytest.approx(0.0)
+    assert xa["rel"][0, rcol["behind_solid_hi_unblk"]] == pytest.approx(0.0)
+    assert xa["rel"][0, rcol["behind_solid_lo_crush"]] == pytest.approx(1.5)
 
 
 def test_addendum_b_usable_now_guard_only_system_cards_and_guard_recovery():
@@ -1059,9 +1062,9 @@ def test_addendum_b_usable_now_guard_only_system_cards_and_guard_recovery():
     from soku_ai.live_v14 import LiveV14
 
     assert A14.CARD_STATIC_DIM == 62 and A14.CARD_SLOT_DIM == 76
-    assert A14.OBJ_DIM == 69 and A14.REL_DIM_V14 == 78
-    assert A14.GROUP_DIMS["card_slots"] == 76 and A14.GROUP_DIMS["obj"] == 69 and A14.GROUP_DIMS["rel"] == 78
-    assert A14.CRITIC_GROUP_DIMS["card_slots"] == 76 and A14.CRITIC_GROUP_DIMS["obj"] == 69 and A14.CRITIC_GROUP_DIMS["rel"] == 78
+    assert A14.OBJ_DIM == 70 and A14.REL_DIM_V14 == 86
+    assert A14.GROUP_DIMS["card_slots"] == 76 and A14.GROUP_DIMS["obj"] == 70 and A14.GROUP_DIMS["rel"] == 86
+    assert A14.CRITIC_GROUP_DIMS["card_slots"] == 76 and A14.CRITIC_GROUP_DIMS["obj"] == 70 and A14.CRITIC_GROUP_DIMS["rel"] == 86
 
     # Youmu (char=5): 12=Yoi-goshi, 13=Feather Robe, 0=Spirit Strike, 100=ground-only skill, 111=sole air-legal skill!
     hand = (12, 13, 0, 100, 111)
@@ -1138,8 +1141,8 @@ def test_addendum_b_opp_rel_obj_geometry_own_setup_pb_summary_and_zero_ctde_leak
 
     rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
     ocol = {n: i for i, n in enumerate(A14.OBJ_COLS_V14)}
-    assert ocol["opp_dx_ego"] == 65 and ocol["opp_dy"] == 66 and ocol["opp_dist"] == 67 and ocol["opp_near"] == 68
-    assert rcol["own_setup_count"] == 73 and rcol["nearest_own_setup_opp_near"] == 77
+    assert ocol["opp_dx_ego"] == 65 and ocol["opp_dy"] == 66 and ocol["opp_dist"] == 67 and ocol["opp_near"] == 68 and ocol["oriented_edge"] == 69
+    assert rcol["own_setup_count"] == 81 and rcol["nearest_own_setup_opp_near"] == 85
 
     # 35 decorative own particles (action=899, na=0, nh=0, hp=0, ff=0, af=0) placed right on top of self (small edge!)
     decor = [
@@ -1329,7 +1332,7 @@ def test_wave2_cosmetics_grabbed114_movement_dd_mv_sprinkle_and_sys_traps():
         lvc = LiveV14(); lvc.new_segment(); lvc.push(fc, ec)
         xlc = lvc.features(0, lag=0, K=0, pending=())
         assert xb["rel"][0, rcol["own_setup_count"]] == 0.0, f"{ch}|{cos_act} leaked into own_setup_count!"
-        assert np.all(xb["rel"][0, 73:78] == 0.0)
+        assert np.all(xb["rel"][0, 81:86] == 0.0)
         for k in xb:
             np.testing.assert_allclose(xlc[k], xb[k], atol=0.0, err_msg=f"{ch}|{cos_act} parity mismatch on {k}")
 
@@ -1477,5 +1480,148 @@ def test_wave2_cosmetics_grabbed114_movement_dd_mv_sprinkle_and_sys_traps():
     assert p_bat[1, 0, 28] == 0.0  # gkd_conf == 0.0 (DD forced 199 skipped!)
     assert p_bat[3, 0, 35] == pytest.approx(1.0)  # postbs_jump_or_airdash captured Suwako 218!
     assert p_bat[3, 0, 41] == pytest.approx(1.0)  # hitsrc_mid_or_throw captured grabbed 113!
+
+
+def test_wave_a_abi_lock_legality_telegraph_be_radar_oriented_and_combo_aux():
+    """Wave A closure checks:
+      - card_legality_v14 4-way identity + Youmu 321/305 (can_act & hs==0) -> hitstop_cancel_card
+      - body proxy-attack telegraph (KB_PER_FIGHTER_V14==38) on Alice 301/302/304/307, Patchouli 309, Suwako 303/304
+      - Border Escape extra[27..30] idle=(0,0,0,0), D double-tap transitions, & LiveV14==assemble_v14 parity
+      - overhead/low radar split + above_dx=300 + rotated quad oriented_edge>0 inside overlapping AABB (OBJ_DIM==70)
+      - 5 combo aux heads present in PolicyV14(aux=True) and stripped in LiveStepV14."""
+    from soku_ai import bc_v14 as BC14
+    from soku_ai import card_legality_v14 as CL14
+    from soku_ai import game_knowledge as gk
+    from soku_ai import model_v14 as M14
+    from soku_ai import object_triggers as OT
+    from soku_ai.features_v13 import threat as TH
+    from soku_ai.live_v14 import LiveV14
+
+    from soku_ai import tables_v14 as T14
+    # 1. card_legality_v14: Youmu 321/305 with can_act (ff&0x20) & hitstop==0 + 4-way exact identity
+    cidx_203 = int(T14.card_row(5, 203))
+    u_321, wc_321 = CL14.card_legality_one(321, 0.0, 0x20, 0, True, 203, cidx_203, True, False)
+    assert u_321 and wc_321 == 4
+    u_blk, wc_blk = CL14.card_legality_one(321, 0.0, 0x00, 0, True, 203, cidx_203, True, False)
+    assert (not u_blk) and wc_blk == 0
+
+    # 4-way parity across np / one / hand_one / torch
+    hand5 = np.array([12, 13, 0, 100, 203], dtype=np.int64)
+    cidx5 = np.array([int(T14.card_row(5, int(cid))) for cid in hand5], dtype=np.int64)
+    np_out = CL14.card_legality_np(
+        np.array([321, 155]), np.array([0.0, 0.0]), np.array([0x20, 0]), np.array([0, 0]), np.array([True, True]),
+        np.array([hand5, hand5]), np.array([cidx5, cidx5]), np.ones((2, 5), dtype=bool), np.array([False, False]),
+    )
+    for row_i, (act_i, ff_i) in enumerate(((321, 0x20), (155, 0x00))):
+        ho = CL14.card_legality_hand_one(act_i, 0.0, ff_i, 0, True, hand5.tolist(), cidx5.tolist(), [True] * 5, False)
+        for si in range(5):
+            u_one, _ = CL14.card_legality_one(act_i, 0.0, ff_i, 0, True, int(hand5[si]), int(cidx5[si]), True, False)
+            assert ho[si] == u_one
+            assert bool(np_out["usable_now"][row_i, si]) == u_one
+        t_out = CL14.card_legality_torch(
+            torch.tensor([act_i]),
+            torch.tensor([0]),
+            torch.tensor([bool(np_out["usable_now"][row_i, 0])]),
+            me_frame_flags=torch.tensor([ff_i]),
+            front_card_idx=torch.tensor([int(cidx5[0])]),
+        )
+        assert bool(t_out["hitstop_cancel_card"][0].item()) == bool(np_out["hitstop_cancel_card"][row_i, 0])
+        assert bool(t_out["guard_cancel_card"][0].item()) == bool(np_out["guard_cancel_card"][row_i, 0])
+
+    # 2. Body proxy-attack telegraph
+    kn = gk.knowledge()
+    assert gk.KB_PER_FIGHTER_V14 == 38
+    for ch, act, expect in ((3, 302, True), (3, 307, True), (4, 309, True), (19, 303, True), (5, 0, False)):
+        row = kn.fighter_v14([True], [ch], [act], [0], [0], [0], [False], [0], [False])[0]
+        assert len(row) == 38
+        if expect:
+            assert row[34] == 1.0 and row[36] > 0.0, f"missing proxy telegraph for {ch}|{act}"
+        else:
+            assert row[34] == 0.0
+
+    # 3. o_seq phase lookup in TriggerRules
+    tr = OT.trigger_rules_v14()
+    if tr._seq_phase:
+        ch_t, ac_t, sq_t = next(iter(tr._seq_phase))
+        raw_t = np.zeros((1, 9), dtype=np.int64)
+        raw_t[0, 0] = 1
+        raw_t[0, 1] = ch_t
+        raw_t[0, 2] = ac_t
+        ph_t, seq_hit = tr.phase_ids(raw_t, o_seq=np.array([sq_t], dtype=np.int64), return_seq_resolved=True)
+        assert bool(seq_hit[0]) and int(ph_t[0]) == int(tr._seq_phase[(ch_t, ac_t, sq_t)])
+
+    # 4. Border Escape D-tap state + rotated laser oriented_edge + above_dx=300 radar
+    assert TH.SPEC_RADAR_V14["above_dx"] == 300.0 and len(TH.RADAR_COLS_V14) == 40
+    st = A14.BE_INIT_STATE
+    st_idle, bf_idle = A14.step_be_state_one(st, 0x00, 0)
+    assert bf_idle == (0.0, 0.0, 0.0, 0.0)
+    st1, bf1 = A14.step_be_state_one(st_idle, 0x08, 155)  # D press in blockstun
+    assert bf1[0] == pytest.approx(1.0) and bf1[2] == 0.0 and bf1[3] == pytest.approx(0.5)
+    st2, bf2 = A14.step_be_state_one(st1, 0x00, 155)       # D release -> armed!
+    assert bf2[1] == pytest.approx(1.0) and bf2[2] == 1.0 and bf2[3] == pytest.approx(0.5)
+
+    # Diagonal 45-deg thin laser: AABB covers [-100, -100, 100, 100] centered at (500, 100),
+    # while player center is at (400, 150) — inside AABB but outside the 10px-thick diagonal beam!
+    f_l = [
+        w.Frame(seq=1, weather=21, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=100.0, action=155),
+            w.Fighter(character=18, face=-1, x=750.0, y=0.0, action=0),
+        )),
+        w.Frame(seq=2, weather=21, match_state=2, players=(
+            w.Fighter(character=5, face=1, x=400.0, y=100.0, action=155),
+            w.Fighter(character=18, face=-1, x=750.0, y=0.0, action=0),
+        )),
+    ]
+    e_l = [
+        w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14 | w.EXT_OBJ_V3, players=(
+            w.ExtFighter(frame_flags=0x00, card_count=5, hurt=((380, -200, 420, -100),)),
+            w.ExtFighter(frame_flags=0x00, card_count=5),
+        ), objects=((), (
+            w.ExtObject(
+                id=8801, x=500.0, y=100.0, vx=0.0, vy=0.0, frame=3, image=100,
+                frame_flags=0, attack_flags=0x2,  # overhead
+                action=851, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0, active=1,
+                attack=((400, -200, 600, 0),), collision_type=0, collision_limit=1,
+                sequence=0, pose=0,
+            ),
+            # High overhead hazard at dx=250 (detected by above_dx=300 V14 radar, missed by V13 200!)
+            w.ExtObject(
+                id=8802, x=650.0, y=350.0, vx=0.0, vy=0.0, frame=3, image=101,
+                frame_flags=0, attack_flags=0x2,
+                action=852, hp=0, hitstop=0, direction=-1, n_attack=1, n_hurt=0, active=1,
+                attack=((630, -370, 670, -330),), collision_type=0, collision_limit=1,
+                sequence=0, pose=0,
+            ),
+        )), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        w.Ext(seq=2, time=2, flags=w.EXT_OBJ_V2 | w.EXT_V14 | w.EXT_OBJ_V3, players=(
+            w.ExtFighter(frame_flags=0x00, card_count=5, hurt=((380, -200, 420, -100),)),
+            w.ExtFighter(frame_flags=0x00, card_count=5),
+        ), objects=((), ()), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+    ]
+    blk_l = make_synthetic_v14_block(f_l, e_l)
+    # Test pure 2D rotated quad helper directly for non-zero AABB difference:
+    # 45-deg thin ribbon along y=x, width ~10px -> AABB covers (0..100, 0..100), point (0, 100) has AABB dist 0, quad dist > 50!
+    d_diag = A14.pt_to_quad_dist_one(0.0, 100.0, -5.0, 5.0, 10.0, -10.0, 100.0, 100.0)
+    assert d_diag > 50.0
+
+    # Above cell at dx=250 detects overhead threat -> above_solid_hi_unblk == 1.0!
+    xa_l = A14.assemble_v14(blk_l, [0], [0], g_opp=[0], ready=[True])
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+    assert xa_l["rel"][0, rcol["above_solid_hi_unblk"]] == pytest.approx(1.0)
+    lv_l = LiveV14(); lv_l.new_segment(); lv_l.push(f_l[0], e_l[0])
+    xl_l = lv_l.features(0, lag=0, K=0, pending=())
+    np.testing.assert_allclose(xl_l["rel"], xa_l["rel"], atol=1e-6)
+    np.testing.assert_allclose(xl_l["obj_e"], xa_l["obj_e"], atol=1e-6)
+
+    # 5. LiveStepV14 strips combo aux heads while PolicyV14(aux=True) exposes them
+    net_aux = M14.PolicyV14(d=32, ff=64, d_fuse=32, d_slow=16, d_skip=8, aux=True).eval()
+    for k_c in ("combo_continue", "combo_finish", "combo_return", "oki_value", "cancel_branch"):
+        assert k_c in M14.AUX and k_c in net_aux.aux
+    live_step_eager = M14.LiveStepV14(net_aux)
+    assert not hasattr(live_step_eager.actor, "aux") and not hasattr(live_step_eager.actor, "h_bullet")
+    assert not any("aux" in nm for nm, _ in live_step_eager.named_parameters())
+    step_mod = M14.make_live_step_v14(net_aux, flat_input=False, greedy=True, freeze=True)
+    assert isinstance(step_mod, torch.jit.ScriptModule)
+
 
 

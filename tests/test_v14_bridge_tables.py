@@ -569,8 +569,8 @@ def test_weather_table_v14_split_effects_max_counter_and_aurora_fairness():
 
 def test_game_knowledge_v14_fflags_and_wakeup_helpers():
     kn = gk.knowledge()
-    # V13 KB_PER_FIGHTER untouched; V14 KB_PER_FIGHTER_V14 = 34 (14 V13 + 6 clean non-redundant V14 extra fflags)
-    assert gk.KB_PER_FIGHTER == 28 and gk.KB_PER_FIGHTER_V14 == 34
+    # V13 KB_PER_FIGHTER untouched; V14 KB_PER_FIGHTER_V14 = 38 (34 + 4 body proxy-attack telegraph features)
+    assert gk.KB_PER_FIGHTER == 28 and gk.KB_PER_FIGHTER_V14 == 38
     assert len(gk.FIGHTER_FFLAG_EXTRA_V14_SPECS) == 6
     assert 8 not in gk.FIGHTER_FFLAG_BITS_V14 and 19 not in gk.FIGHTER_FFLAG_BITS_V14
     assert 16 not in gk.FIGHTER_FFLAG_BITS_V14 and 17 not in gk.FIGHTER_FFLAG_BITS_V14
@@ -600,7 +600,7 @@ def test_game_knowledge_v14_fflags_and_wakeup_helpers():
         valid.tolist(), ch.tolist(), ac.tolist(), sq.tolist(), po.tolist(),
         sub.tolist(), exact.tolist(), ef.tolist(), use.tolist()
     )))
-    assert v14_np.shape == (2000, 34) and np.array_equal(v14_np, v14_py)
+    assert v14_np.shape == (2000, 38) and np.array_equal(v14_np, v14_py)
 
     # Youmu 208 Rokkon parry pose (char=5, act=608, seq=0, pose=6, ff=0x38001) activates ff_parry_any!
     parry_col = 8 + len(gk.FIGHTER_FFLAG_BITS) + gk.FIGHTER_FFLAG_EXTRA_V14.index("ff_parry_any")

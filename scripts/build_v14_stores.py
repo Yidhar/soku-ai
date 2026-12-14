@@ -7,7 +7,7 @@ Precomputes per-frame / per-object caches for one `extcols_v2` (or `extcols_v1`)
   - `obj_kn4.npy`         float16 [E, 4]       game_knowledge object properties per ext object row
   - `obj_act3.npy`        float16 [E, 3]       object_activation probabilities per ext object row
   - `labels_k0_seed14/`   compact per-frame K=0 `v14_action.build_labels_v14` + segment aux arrays
-  - `stores_v14.json`     schema version `"stores_v14.1"` and metadata
+  - `stores_v14.json`     schema version `"stores_v14.2"` and metadata
 
 Usage:
   python scripts/build_v14_stores.py --block /tmp/v14_work/part0_000/blk --workers 8
@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "python"))
 
 from soku_ai import assemble_v14 as AS14  # noqa: E402
 from soku_ai import bc_v13 as BC13  # noqa: E402
+from soku_ai import bc_v14 as BC14  # noqa: E402
 from soku_ai import v14_action as A14  # noqa: E402
 from soku_ai.blocks_v13 import Block  # noqa: E402
 from soku_ai.game_knowledge import knowledge  # noqa: E402
@@ -36,7 +37,7 @@ from soku_ai.opp_pred import ACTION_CLASS_V14_LUT  # noqa: E402
 from soku_ai.opponent_profile_v14 import profile_match_v14  # noqa: E402
 from soku_ai.wire_cache import playable_segments_from_cache  # noqa: E402
 
-STORES_VERSION = "stores_v14.1"
+STORES_VERSION = "stores_v14.2"
 DEFAULT_SEED = 14
 
 
@@ -125,6 +126,13 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
     risk_bits_arr = np.zeros((F, 2), dtype=np.uint8)  # bit0..2=risk[0..2], bit7=risk_ok
     hp60_arr = np.zeros((F, 2), dtype=np.float16)
     hp60_ok_arr = np.zeros((F, 2), dtype=bool)
+    combo_mask_arr = np.zeros((F, 2), dtype=bool)
+    combo_continue_arr = np.full((F, 2), -1, dtype=np.int8)
+    combo_finish_arr = np.full((F, 2), -1, dtype=np.int8)
+    combo_return_arr = np.zeros((F, 2), dtype=np.float16)
+    oki_value_arr = np.zeros((F, 2, 2), dtype=np.float16)
+    oki_ok_arr = np.zeros((F, 2), dtype=bool)
+    cancel_branch_arr = np.full((F, 2), -1, dtype=np.int8)
 
     kn = knowledge()
 
@@ -142,6 +150,7 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
             g0, g1 = f0 + ss, f0 + se
             L = L_raw - 1  # build_labels_v14 builds L = len(act) - 1 items (`g0 .. g1 - 2` plus tail frame `g1 - 1`)
             act_all = np.asarray(c.p_u16[g0:g1, :, 0], dtype=np.int64)
+            hits_all = np.asarray(c.p_u16[g0:g1, :, 8], dtype=np.int64)
             hp_all = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
             ext_ok_raw = np.asarray(x.ok[g0:g1], dtype=bool)
             g_all = np.arange(g0, g1, dtype=np.int64)
@@ -203,6 +212,18 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
                 hp60_arr[g0:g1, side] = np.where(ok60, (diff[j60] - diff) / 10000.0, 0.0).astype(np.float16)
                 hp60_ok_arr[g0:g1, side] = ok60
 
+                ct = BC14.compute_combo_aux_targets(
+                    act_all[:, side], hits_all[:, side], hp_all[:, side],
+                    act_all[:, opp], hp_all[:, opp], L_obs=L_raw,
+                )
+                combo_mask_arr[g0:g1, side] = ct["combo_mask"]
+                combo_continue_arr[g0:g1, side] = ct["combo_continue"].astype(np.int8)
+                combo_finish_arr[g0:g1, side] = ct["combo_finish"].astype(np.int8)
+                combo_return_arr[g0:g1, side] = ct["combo_return"].astype(np.float16)
+                oki_value_arr[g0:g1, side] = ct["oki_value"].astype(np.float16)
+                oki_ok_arr[g0:g1, side] = ct["oki_ok"]
+                cancel_branch_arr[g0:g1, side] = ct["cancel_branch"].astype(np.int8)
+
     n_w = max(1, int(workers))
     if n_w > 1 and len(block.matches) > 1:
         with ThreadPoolExecutor(max_workers=n_w) as ex:
@@ -241,6 +262,13 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
         ("risk_bits", risk_bits_arr),
         ("hp60", hp60_arr),
         ("hp60_ok", hp60_ok_arr),
+        ("combo_mask", combo_mask_arr),
+        ("combo_continue", combo_continue_arr),
+        ("combo_finish", combo_finish_arr),
+        ("combo_return", combo_return_arr),
+        ("oki_value", oki_value_arr),
+        ("oki_ok", oki_ok_arr),
+        ("cancel_branch", cancel_branch_arr),
     ):
         np.save(lab_dir / f"{name}.npy", arr)
 

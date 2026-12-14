@@ -258,7 +258,10 @@ def test_aux_card_legality_trains_card_emb_and_empty_pools_finite():
     assert st["card_slots_h"].shape == (T, B, M.N_HAND_SLOTS, M.D_CARD_SLOT_H)
     assert st["enemy"].shape == (T, B, 2 * M.D_EN)
     aux_out = net.aux_logits(feat, slot_h=st["card_slots_h"])
-    assert set(aux_out.keys()) == {"opp8", "opp15", "risk20", "hp60", "card_legality"}
+    assert set(aux_out.keys()) == {
+        "opp8", "opp15", "risk20", "hp60", "card_legality",
+        "combo_continue", "combo_finish", "combo_return", "oki_value", "cancel_branch",
+    }
     assert aux_out["card_legality"].shape == (T, B, M.N_HAND_SLOTS, M.N_CARD_LEG)
     b_logits = net.bullet_logits(st["enemy"])
     assert b_logits.shape == (T, B, M.N_BULLET)

@@ -33,6 +33,8 @@ ABOVE_DX = 300.0
 SECTORS = ("near", "above", "front", "behind")
 CELL_COLS = ("edge", "eta", "height", "count")
 RADAR_COLS = tuple(f"{s}_{g}_{c}" for s in SECTORS for g in ("graze", "solid") for c in CELL_COLS)
+CELL_COLS_V14 = ("edge", "eta", "hi_unblk", "lo_crush", "count")
+RADAR_COLS_V14 = tuple(f"{s}_{g}_{c}" for s in SECTORS for g in ("graze", "solid") for c in CELL_COLS_V14)
 EDGE_EMPTY = 1280.0     # value of an empty cell's edge distance (px)
 
 
@@ -91,6 +93,7 @@ def _sector(edge, cx, cy, near_px=NEAR_PX, above_px=ABOVE_PX, above_dx=ABOVE_DX)
 # The v13 spec's radar (docs/v13_architecture_spec.md 2.2B): near < 180 px, above dy > 100 (no horizontal limit),
 # front / behind by dx, and the third cell = whether any threat of the cell needs a specific guard.
 SPEC_RADAR = dict(near_px=180.0, above_px=100.0, above_dx=None, third="max")
+SPEC_RADAR_V14 = dict(near_px=180.0, above_px=100.0, above_dx=300.0)
 
 
 def threat_radar_one(objs, near_px=NEAR_PX, above_px=ABOVE_PX, above_dx=ABOVE_DX, third="height"):
@@ -157,3 +160,64 @@ def threat_radar(live, graze, cx, cy, edge, eta, rows, N, near_px=NEAR_PX, above
     np.minimum.at(flat, r * len(RADAR_COLS) + cell * nc + 1, eta[idx])
     np.add.at(flat, r * len(RADAR_COLS) + cell * nc + 3, 1.0)
     return out
+
+
+def threat_radar_v14(
+    live, graze, cx, cy, edge, eta, hi_unblk, lo_crush, rows, N,
+    near_px=180.0, above_px=100.0, above_dx=300.0,
+):
+    """float64 [N, 40]: V14 overhead/low split threat radar with `above_dx = 300.0` horizontal cap."""
+    live = np.asarray(live, dtype=np.bool_).reshape(-1)
+    graze = np.asarray(graze, dtype=np.bool_).reshape(-1)
+    cx, cy, edge, eta = (np.asarray(v, dtype=np.float64).reshape(-1) for v in (cx, cy, edge, eta))
+    hu = np.asarray(hi_unblk, dtype=np.float64).reshape(-1)
+    lc = np.asarray(lo_crush, dtype=np.float64).reshape(-1)
+    rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+    nc = len(CELL_COLS_V14)
+    out = np.zeros((N, len(RADAR_COLS_V14)), dtype=np.float64)
+    out[:, 0::nc] = EDGE_EMPTY
+    out[:, 1::nc] = ETA_NONE
+    idx = np.nonzero(live)[0]
+    if len(idx) == 0:
+        return out
+    horiz = np.ones(len(idx), np.bool_) if above_dx is None else (np.abs(cx[idx]) < above_dx)
+    sec = np.where(edge[idx] < near_px, 0, np.where((cy[idx] > above_px) & horiz, 1, np.where(cx[idx] >= 0.0, 2, 3)))
+    cell = 2 * sec + np.where(graze[idx], 0, 1)
+    r = rows[idx]
+    key = r * (2 * len(SECTORS)) + cell
+    order = np.lexsort((np.arange(len(idx)), edge[idx], key))
+    k_sorted = key[order]
+    first = np.ones(len(order), dtype=np.bool_)
+    first[1:] = k_sorted[1:] != k_sorted[:-1]
+    sel = order[first]
+    out[r[sel], cell[sel] * nc] = edge[idx][sel]
+    flat = out.reshape(-1)
+    base = r * len(RADAR_COLS_V14) + cell * nc
+    np.minimum.at(flat, base + 1, eta[idx])
+    np.maximum.at(flat, base + 2, hu[idx])
+    np.maximum.at(flat, base + 3, lc[idx])
+    np.add.at(flat, base + 4, 1.0)
+    return out
+
+
+def threat_radar_v14_one(objs, near_px=180.0, above_px=100.0, above_dx=300.0):
+    """RADAR_COLS_V14 (40 floats) pure-Python scalar twin of `threat_radar_v14`."""
+    nc = len(CELL_COLS_V14)
+    out = []
+    for _ in range(2 * len(SECTORS)):
+        out += [EDGE_EMPTY, ETA_NONE, 0.0, 0.0, 0.0]
+    for live, graze, cx, cy, edge, eta, hu, lc in objs:
+        if not live:
+            continue
+        cell = 2 * _sector(edge, cx, cy, near_px, above_px, above_dx) + (0 if graze else 1)
+        o = cell * nc
+        if out[o + 4] == 0.0 or edge < out[o]:
+            out[o] = edge
+        if eta < out[o + 1]:
+            out[o + 1] = eta
+        if hu > out[o + 2]:
+            out[o + 2] = hu
+        if lc > out[o + 3]:
+            out[o + 3] = lc
+        out[o + 4] += 1.0
+    return tuple(out)

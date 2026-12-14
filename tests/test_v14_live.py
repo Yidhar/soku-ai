@@ -671,6 +671,7 @@ def test_predict_v14_checkpoint_dispatch_greedy_parity_and_bo3_persistence(tmp_p
     h_pred = None
     hf_ref = torch.zeros(1, actor_eager.d, dtype=torch.float32)
     hs_ref = torch.zeros(1, actor_eager.d_slow, dtype=torch.float32)
+    be_st_ref = A14.BE_INIT_STATE
     pend = ((1, 0, 0x01), (0, 0, 0x02))
 
     for t in range(15):
@@ -686,14 +687,15 @@ def test_predict_v14_checkpoint_dispatch_greedy_parity_and_bo3_persistence(tmp_p
             assert btn in USE_D_BITS
             assert h_idx == 0
 
-        # Reference eager PolicyV14 forward (using shared A14.gru_extra_v14 with prev_face!)
+        # Reference eager PolicyV14 forward (using shared A14.gru_extra_v14 with prev_face + BE state!)
         lv_ref.push(f_t, e_t)
         x_ref = lv_ref.features(0, 2 if t >= 2 else len(lv_ref.seg), 2, pend)
         p0 = f_t.players[0]
         prev_fc = int(lv_ref.seg[-2][0].players[0].face) if len(lv_ref.seg) >= 2 else None
+        be_st_ref, be_f_ref = A14.step_be_state_one(be_st_ref, int(p0.buttons), int(p0.action))
         ex_buf = A14.gru_extra_v14(
             f_t, 0, float(x_ref["ext_ok"][0]), 2,
-            lag=min(2, max(len(lv_ref.seg) - 1, 0)), prev_face=prev_fc,
+            lag=min(2, max(len(lv_ref.seg) - 1, 0)), prev_face=prev_fc, be_feats=be_f_ref,
         )
         x_t = {
             k: torch.from_numpy(ex_buf if k == "extra" else np.asarray(x_ref[k]))
@@ -1131,7 +1133,7 @@ def test_v14_non_grazable_melee_live_threat_and_alice_3_849_pe():
     assert float(ba_d["obj_e"][0, :, live_col].max()) == 0.0
     assert float(ba_d["obj_b"][0, :, live_col].max()) == 0.0
 
-    # (c) Alice 3|849 startup bodies (301/302/304/307/418: im=314/294/323) enter PE; sparks (196) & anchor (360) stay out!
+    # (c) Alice 3|849 authentic startup bodies (301 jab, 302 6A, 418 66C) enter PE while companions stay in PB!
     doll_startup = w.ExtObject(
         id=9003, x=520.0, y=40.0, vx=-27.0, vy=0.0,
         frame=1, image=314, frame_flags=0, attack_flags=0x42000E,
@@ -1162,15 +1164,40 @@ def test_v14_non_grazable_melee_live_threat_and_alice_3_849_pe():
         action=849, hp=0, hitstop=0, direction=-1, n_attack=0, n_hurt=0,
         active=1, collision_type=0, collision_limit=0,
     )
-    ba_c, la_c = _run_case([doll_startup, doll_6a, doll_66c, doll_spark, doll_anchor])
-    assert int(ba_c["obj_e_mask"][0].sum()) == 3, "im=314/294/323 startup bodies enter PE (not sparks/anchor)"
-    assert int(la_c["obj_e_mask"][0].sum()) == 3
-    assert int(ba_c["obj_b_mask"][0].sum()) == 2, "sparks (im=196) & anchor (im=360) stay in PB, not PE"
-    assert int(la_c["obj_b_mask"][0].sum()) == 2
+
+    def _run_alice_case(opp_act, opp_pose, opp_frame, en_objs):
+        p1_c = w.Fighter(character=3, face=-1, x=560.0, y=0.0, hp=9500, spirit=1000, max_spirit=1000,
+                         action=opp_act, sequence=0, pose=opp_pose)
+        ef1_c = w.ExtFighter(frame=opp_frame, n_hurt=1, hurt=_pad5_boxes([(530, 0, 590, 110)]))
+        f_c = w.Frame(seq=1, weather=CLEAR, displayed_weather=CLEAR, weather_counter=0,
+                      scene_id=5, match_state=2, current_round=0, p1_wins=0, p2_wins=0, players=(p0, p1_c))
+        e_c = w.Ext(seq=1, time=100, flags=w.EXT_OBJ_V2 | w.EXT_V14, players=(ef0, ef1_c),
+                    objects=((), tuple(en_objs)), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))
+        blk = make_synthetic_v14_block([f_c], [e_c])
+        ba = A14.assemble_v14(blk, [0], [0], g_opp=[0], ready=[True])
+        lv = LiveV14()
+        lv.new_segment()
+        lv.push(f_c, e_c)
+        la = lv.features(0, 0, 0, ())
+        _assert_dicts_match(ba, [la], atol=0.0)
+        return ba, la
+
     raw_dx_col = A14.OBJ_COLS_V14.index("raw_dx_rel")
-    got_dx = sorted(round(float(ba_c["obj_e"][0, k, raw_dx_col]), 6) for k in range(3))
-    exp_dx = sorted(round((x_i - 400.0) / A14.X_MAX, 6) for x_i in (520.0, 530.0, 535.0))
-    assert got_dx == exp_dx
+    ba_301, la_301 = _run_alice_case(301, 2, 6, [doll_startup, doll_spark, doll_anchor])
+    assert int(ba_301["obj_e_mask"][0].sum()) == 1 and int(la_301["obj_e_mask"][0].sum()) == 1
+    assert int(ba_301["obj_b_mask"][0].sum()) == 2 and int(la_301["obj_b_mask"][0].sum()) == 2
+    assert round(float(ba_301["obj_e"][0, 0, raw_dx_col]), 6) == round((520.0 - 400.0) / A14.X_MAX, 6)
+
+    # On 302 lunge: im=294 (lim=1, fr=2) enters PE while companion im=314 (lim=0) stays strictly in PB
+    ba_302, la_302 = _run_alice_case(302, 3, 12, [doll_6a, doll_startup, doll_anchor])
+    assert int(ba_302["obj_e_mask"][0].sum()) == 1 and int(la_302["obj_e_mask"][0].sum()) == 1
+    assert int(ba_302["obj_b_mask"][0].sum()) == 2 and int(la_302["obj_b_mask"][0].sum()) == 2
+    assert round(float(ba_302["obj_e"][0, 0, raw_dx_col]), 6) == round((530.0 - 400.0) / A14.X_MAX, 6)
+
+    ba_418, la_418 = _run_alice_case(418, 0, 5, [doll_66c, doll_spark])
+    assert int(ba_418["obj_e_mask"][0].sum()) == 1 and int(la_418["obj_e_mask"][0].sum()) == 1
+    assert int(ba_418["obj_b_mask"][0].sum()) == 1 and int(la_418["obj_b_mask"][0].sum()) == 1
+    assert round(float(ba_418["obj_e"][0, 0, raw_dx_col]), 6) == round((535.0 - 400.0) / A14.X_MAX, 6)
 
 
 # ---- 6. P1-2 Overflow Parity, P1-3 Async Log, P1-4 Confirmed & Multi-Frame Rollback, P1-5 Router ---------

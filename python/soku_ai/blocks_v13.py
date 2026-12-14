@@ -58,7 +58,9 @@ class Block:
             self.has_v14 = False
         else:
             self.has_v14 = bool(np.any(arrays["v14_ok"]))
+        self.has_obj_v3 = bool(self.info.get("has_obj_v3", "o_sequence" in arrays))
         arrays["has_v14"] = self.has_v14
+        arrays["has_obj_v3"] = self.has_obj_v3
         # Zero-copy p_v14_<field> aliases alongside canonical p_<field> for ExtPlayerV14 columns
         for fname in V14_PLAYER_FIELDS:
             pkey = "p_" + fname

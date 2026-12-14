@@ -97,7 +97,8 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
 
     lives = {}
     last_h_slow = {}
-    rb_hist = {}  # side -> deque[(frame_time, h_fast_in, h_slow_in)] for P1-4 rollback rewind
+    be_states = {}
+    rb_hist = {}  # side -> deque[(frame_time, h_fast_in, h_slow_in, be_state_in)] for P1-4 rollback rewind
     step_box = {}
 
     if os.environ.get("SOKU_V14_LAZY_TRACE", "0") != "1":
@@ -150,19 +151,23 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
                     h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
             lv.new_segment()
             hist_q.clear()
+            be_state = A14.BE_INIT_STATE
             h_fast = torch.zeros(1, net.d, dtype=torch.float32)
         elif isinstance(h, tuple) and len(h) == 2:
             h_fast, h_slow = h
+            be_state = be_states.get(side, A14.BE_INIT_STATE)
             if bool(reset_match) or lv is None:
                 lv = lives[side] = LiveV14(kv)
                 lv.new_segment()
                 hist_q.clear()
+                be_state = A14.BE_INIT_STATE
                 if bool(reset_match):
                     h_fast = torch.zeros(1, net.d, dtype=torch.float32)
                     h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
             if h_fast is None:
                 lv.new_segment()
                 hist_q.clear()
+                be_state = A14.BE_INIT_STATE
                 h_fast = torch.zeros(1, net.d, dtype=torch.float32)
             if h_slow is None:
                 h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
@@ -171,16 +176,16 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
 
         cur_t = int(ext.time) if ext is not None else int(f.seq)
 
-        # P1-4: Rewind hidden states cleanly on replace_last / explicit rewind_to / silent rollback_depth >= 1.
+        # P1-4: Rewind hidden states + BE D-tap state cleanly on replace_last / rewind_to / silent rollback.
         if replace_last and hist_q:
-            _, h_fast, h_slow = hist_q.pop()
+            _, h_fast, h_slow, be_state = hist_q.pop()
         elif rewind_to is not None and hist_q:
             rt = int(rewind_to)
             rewound = None
             while hist_q and hist_q[-1][0] >= rt:
                 rewound = hist_q.pop()
             if rewound is not None:
-                _, h_fast, h_slow = rewound
+                _, h_fast, h_slow, be_state = rewound
         elif int(rollback_depth or 0) > 0 and hist_q:
             target_t = cur_t - int(rollback_depth)
             picked = hist_q[0]
@@ -189,10 +194,10 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
                     picked = item
                 else:
                     break
-            _, h_fast, h_slow = picked
+            _, h_fast, h_slow, be_state = picked
 
-        # Record pre-step hidden states in rollback ring buffer BEFORE advancing GRU.
-        hist_q.append((cur_t, h_fast, h_slow))
+        # Record pre-step hidden + BE state in rollback ring buffer BEFORE advancing GRU.
+        hist_q.append((cur_t, h_fast, h_slow, be_state))
 
         # P1-4: Feed confirmed Kind-7 snapshots into LiveV14's confirmed-only profile & public card trackers.
         if confirmed_frames:
@@ -221,10 +226,12 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
             x = lv.features(side, eff_lag, Kf, pend)
             lag_in = min(lag_i, max(len(lv.seg) - 1, 0))
 
-        # Populate preallocated extra [1, 32] via shared gru_extra_v14 (with P0-3 crossup face-flip zeroing!)
+        # Populate preallocated extra [1, 32] via shared gru_extra_v14 (P0-3 face-flip zeroing + A4.2 BE D-tap state!)
         p = f.players[side]
         prev_face = int(lv.seg[-2][0].players[side].face) if len(lv.seg) >= 2 else None
-        A14.gru_extra_v14(f, side, float(x["ext_ok"][0]), Kf, lag=lag_in, prev_face=prev_face, out=extra_buf)
+        be_state_next, be_feats = A14.step_be_state_one(be_state, int(p.buttons), int(p.action))
+        be_states[side] = be_state_next
+        A14.gru_extra_v14(f, side, float(x["ext_ok"][0]), Kf, lag=lag_in, prev_face=prev_face, out=extra_buf, be_feats=be_feats)
 
         vals = [
             extra_t if key == "extra" else torch.from_numpy(x[key])

@@ -19,6 +19,8 @@ import math
 import numpy as np
 
 from . import assemble_v14 as A
+from . import card_legality_v14 as CL14
+from . import object_triggers as OT
 from . import persistent_pe as PPE
 from . import tables_v14 as T
 from . import tail4 as T4
@@ -26,6 +28,7 @@ from .env import DIR
 from .features_v13 import flags as FL
 from .features_v13 import geometry as GEO
 from .features_v13 import threat as TH
+from .features_v13 import triggers as TRG
 from .game_knowledge import KB_PER_FIGHTER_V14, N_ACTIONS, NA, knowledge
 from .object_triggers import FC_ACT, FC_DIM, FC_FRAME, FC_LV0, FC_TS, FC_VIS, TS_MAX
 from .opponent_profile_v14 import OPP_PROFILE_DIM, LiveOpponentProfileV14
@@ -43,8 +46,9 @@ _X = A.X_MAX
 _BODY_DY = GEO.BODY_DY
 _ETA_NONE = GEO.ETA_NONE
 _EDGE_EMPTY = TH.EDGE_EMPTY
-_SPEC_NEAR = TH.SPEC_RADAR["near_px"]
-_SPEC_ABOVE = TH.SPEC_RADAR["above_px"]
+_SPEC_NEAR = TH.SPEC_RADAR_V14["near_px"]
+_SPEC_ABOVE = TH.SPEC_RADAR_V14["above_px"]
+_SPEC_ABOVE_DX = TH.SPEC_RADAR_V14["above_dx"]
 _CT_INDEX = TH._CT_INDEX
 _FLAG_BITS = FL.FLAG_BITS
 _ZERO_FIGHTER_V14 = [0.0] * A.FIGHTER_DIM_V14
@@ -409,41 +413,34 @@ def _hand_slots_one(
     ch_clip = 0 if char < 0 else (19 if char > 19 else char)
     motion_ch = _MOTION_OH_PY[ch_clip]
 
-    in_block = 150 <= act <= 166
-    in_right_gnd_block = 150 <= act <= 157
-    in_wu = act in _WU_SET
-    in_shot_cancel = 400 <= act <= 599
-    in_jump_start = 6 <= act <= 8
-    if ext_ok and e is not None:
-        can_act = (int(e.frame_flags) & 0x20) != 0
-        in_hs_atk = (300 <= act <= 599) and (int(e.hitstop) > 0)
-    else:
-        can_act = (act < 50) or (200 <= act <= 215 and act != 201 and act != 205) or (act == 218)
-        in_hs_atk = False
-    airborne = y > 0.0
-    mv_ctx_ok = can_act or in_hs_atk or in_shot_cancel or in_jump_start or in_block or in_wu
+    ff_i = int(e.frame_flags) if (ext_ok and e is not None) else 0
+    hs_i = int(e.hitstop) if (ext_ok and e is not None) else 0
     is_cloudy = (w_vis == CLOUDY)
     card_costs_ext = e.card_cost if (ext_ok and e is not None) else None
-    gnd_py = _CARD_GND_PY
+
+    if mv_active:
+        u0 = CL14.card_legality_hand_one(act, y, ff_i, hs_i, ext_ok, cards, (0, 0, 0, 0, 0), raw_valid, True)[0] if raw_valid[0] else False
+        rows = []
+        for k in range(5):
+            if not raw_valid[k]:
+                rows.append(_ZERO_CARD_SLOT)
+            else:
+                row = [0.0] * A.CARD_SLOT_DIM
+                row[A.CARD_STATIC_DIM] = 1.0
+                row[A.CARD_STATIC_DIM + 2] = 1.0
+                row[A.CARD_STATIC_DIM + 12] = 1.0
+                if k == 0 and u0:
+                    row[A.CARD_STATIC_DIM + 13] = 1.0
+                rows.append(row)
+        return rows, [0, 0, 0, 0, 0]
 
     rows = []
     cidx_out = [0, 0, 0, 0, 0]
+    aff_list = [False, False, False, False, False]
     for k in range(5):
         if not raw_valid[k]:
             rows.append(_ZERO_CARD_SLOT)
             continue
-        if mv_active:
-            # Mountain Vapor (M6): preserve slot_valid=1.0, affordable=1.0, mv_masked=1.0; usable_now=1.0 on slot 0 in legal contexts;
-            # ZERO card_idx, cost, all 62 static cols, and all skill-alignment cols!
-            row = [0.0] * A.CARD_SLOT_DIM
-            row[A.CARD_STATIC_DIM] = 1.0          # slot_valid
-            row[A.CARD_STATIC_DIM + 2] = 1.0      # affordable
-            row[A.CARD_STATIC_DIM + 12] = 1.0     # mv_masked
-            if k == 0 and mv_ctx_ok:
-                row[A.CARD_STATIC_DIM + 13] = 1.0 # usable_now (front slot blind cast)
-            rows.append(row)
-            continue
-
         cid = int(cards[k])
         ci = T.card_row(char, cid)
         cidx_out[k] = ci
@@ -459,6 +456,7 @@ def _hand_slots_one(
             base -= 1
         cs = 0 if base < 0 else (5 if base > 5 else base)
         aff = cs <= n_cards
+        aff_list[k] = aff
 
         slot_i = _CARD_SLOT_PY[ci]
         var_i = _CARD_VAR_PY[ci]
@@ -484,29 +482,6 @@ def _hand_slots_one(
                 var_rep = 1.0
 
         m_oh = motion_ch[slot_i if slot_i < 5 else 4] if is_skill else _ZERO_MOTION5
-
-        guard_ok = bool(_CARD_GUARD_PY[ci])
-        invul_or_rev = bool(_CARD_INVUL_PY[ci]) or bool(_CARD_REV_PY[ci])
-        air_ok = bool(_CARD_AIR_PY[ci])
-        ground_ok = bool(gnd_py[ci])
-        guard_only = guard_ok and (not ground_ok) and (not air_ok)
-
-        usable = 0.0
-        if aff:
-            if in_block:
-                guard_ctx_ok = guard_ok and (in_right_gnd_block or (act == 158 and (not airborne) and cid == 12))
-                if guard_ctx_ok or (can_act and (air_ok if airborne else ground_ok)):
-                    usable = 1.0
-            elif in_wu:
-                if invul_or_rev and (not guard_only) and ground_ok:
-                    usable = 1.0
-            elif can_act or in_hs_atk or in_shot_cancel:
-                if air_ok if airborne else ground_ok:
-                    usable = 1.0
-            elif in_jump_start:
-                if air_ok:
-                    usable = 1.0
-
         rows.append([
             *sem,
             1.0,
@@ -518,8 +493,13 @@ def _hand_slots_one(
             lv4_cap,
             *m_oh,
             0.0,
-            usable,
+            0.0,
         ])
+    usable_vec = CL14.card_legality_hand_one(act, y, ff_i, hs_i, ext_ok, cards, cidx_out, aff_list, False)
+    u_col = A.CARD_STATIC_DIM + 13
+    for k in range(5):
+        if usable_vec[k]:
+            rows[k][u_col] = 1.0
     return rows, cidx_out
 
 
@@ -613,22 +593,22 @@ def _object_section_one(
     opp_y_body = opp_y + _BODY_DY
     inv_x = 1.0 / _X
 
-    # Radar accumulator (32 floats = 8 cells x (edge, eta, guard_req, count))
+    # Radar accumulator (40 floats = 8 cells x (edge, eta, hi_unblk, lo_crush, count))
     radar = [
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
-        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
+        _EDGE_EMPTY, _ETA_NONE, 0.0, 0.0, 0.0,
     ]
 
     if not own_objs and not en_objs:
-        # Scale empty radar (edge -> 0, eta -> 0, guard -> 0, count -> 0)
+        # Scale empty radar (edge -> 0, eta -> 0, hi_unblk -> 0, lo_crush -> 0, count -> 0)
         return (
-            [0.0] * 32,
+            [0.0] * 40,
             [0.0, 0.0, 0.0, 0.0, 0.0],
             np.zeros((1, A.E_ENEMY, A.OBJ_DIM), dtype=np.float32),
             np.zeros((1, A.E_ENEMY), dtype=np.int64),
@@ -652,6 +632,9 @@ def _object_section_one(
     eta_none = _ETA_NONE
     spec_near = _SPEC_NEAR
     spec_above = _SPEC_ABOVE
+    spec_above_dx = _SPEC_ABOVE_DX
+    pt_quad_dist = A.pt_to_quad_dist_one
+    my_scr_y = -py_body
     inv_128 = 1.0 / 128.0
     inv_250 = 1.0 / 250.0
     inv_32 = 1.0 / 32.0
@@ -682,10 +665,11 @@ def _object_section_one(
             odir = int(eo.direction)
             sgn = 1.0 if odir > 0 else (-1.0 if odir < 0 else 0.0)
 
-            # Combined box_union + longest rotation edge in ONE loop!
+            # Combined box_union + longest rotation edge + exact oriented_edge in ONE loop!
             has_rot = 0
             bl = bt = br = bb = 0
             rot_ex = rot_ey = 0
+            oedge_min = 1e30
             if na_c > 0:
                 boxes = eo.attack
                 rb = eo.attack_rot_box
@@ -697,6 +681,7 @@ def _object_section_one(
                     best_l2 = 0
                     first_pt = True
                     n_rb = len(rb)
+                    has_any_rot = (arot != 0) and (n_rb > 0)
                     for i in range(na_c):
                         b_i = boxes[i]
                         l0, t0, r0, b0 = b_i[0], b_i[1], b_i[2], b_i[3]
@@ -724,9 +709,18 @@ def _object_section_one(
                             yb = t0 if t0 > y1 else y1
                             if y2 > yb: yb = y2
                             if y3 > yb: yb = y3
+                            d_box = pt_quad_dist(me_x, my_scr_y, float(l0), float(t0), float(p1x), float(p1y), float(p2x), float(p2y))
+                            if d_box < oedge_min:
+                                oedge_min = d_box
                         else:
                             xl, xr = (l0, r0) if l0 <= r0 else (r0, l0)
                             yt, yb = (t0, b0) if t0 <= b0 else (b0, t0)
+                            if has_any_rot:
+                                ex_b = xl - me_x if xl > me_x else (me_x - xr if me_x > xr else 0.0)
+                                ey_b = yt - my_scr_y if yt > my_scr_y else (my_scr_y - yb if my_scr_y > yb else 0.0)
+                                d_box = hypot(ex_b, ey_b)
+                                if d_box < oedge_min:
+                                    oedge_min = d_box
                         if first_pt:
                             bl, bt, br, bb = xl, yt, xr, yb
                             first_pt = False
@@ -797,28 +791,23 @@ def _object_section_one(
             if live:
                 if g_edge < spec_near:
                     sec = 0
-                elif g_dy > spec_above:
+                elif g_dy > spec_above and (g_dx if g_dx >= 0.0 else -g_dx) < spec_above_dx:
                     sec = 1
                 else:
                     sec = 2 if g_dx >= 0.0 else 3
                 cell = 2 * sec + (0 if ((oaf >> 22) & 1) else 1)
-                ro = cell * 4
-                # P2-2: guard_requirement_v14 (unblockable bit4 -> 2.0, guardCrush bit19 -> 1.5, hi/lo -> 1.0, mid -> 0.0)
-                if (oaf >> 4) & 1:
-                    greq = 2.0
-                elif (oaf >> 19) & 1:
-                    greq = 1.5
-                elif ((oaf >> 1) & 1) ^ ((oaf >> 2) & 1):
-                    greq = 1.0
-                else:
-                    greq = 0.0
-                if greq > radar[ro + 2]:
-                    radar[ro + 2] = greq
-                if radar[ro + 3] == 0.0 or g_edge < radar[ro]:
+                ro = cell * 5
+                hu = 2.0 if ((oaf >> 4) & 1) else (1.0 if (((oaf >> 1) & 1) and not ((oaf >> 2) & 1)) else 0.0)
+                lc = 1.5 if ((oaf >> 19) & 1) else (1.0 if (((oaf >> 2) & 1) and not ((oaf >> 1) & 1)) else 0.0)
+                if radar[ro + 4] == 0.0 or g_edge < radar[ro]:
                     radar[ro] = g_edge
                 if g_eta < radar[ro + 1]:
                     radar[ro + 1] = g_eta
-                radar[ro + 3] += 1.0
+                if hu > radar[ro + 2]:
+                    radar[ro + 2] = hu
+                if lc > radar[ro + 3]:
+                    radar[ro + 3] = lc
+                radar[ro + 4] += 1.0
 
             if radar_only:
                 continue
@@ -970,6 +959,13 @@ def _object_section_one(
                 odist_sort = 9999.0
                 og0 = og1 = og2 = og3 = 0.0
 
+            if boxed and active_i:
+                oe_raw = oedge_min if (has_rot and oedge_min < 1e29) else g_edge
+                v_oe = oe_raw * inv_x
+                oe_s = 0.0 if v_oe != v_oe else (-3.0 if v_oe < -3.0 else (8.0 if v_oe > 8.0 else v_oe))
+            else:
+                oe_s = 0.0
+
             tok = (
                 0.0 if is_own else 1.0,
                 float(active_i),
@@ -1004,6 +1000,7 @@ def _object_section_one(
                 ax0, ax1,
                 melee_ever,
                 og0, og1, og2, og3,
+                oe_s,
             )
 
             idx = len(toks)
@@ -1027,19 +1024,21 @@ def _object_section_one(
                 odist, odist_sort,
             ))
 
-            if ((ochar << 16) | oact) in tr_rkeys:
+            okey = (ochar << 16) | oact
+            if okey in tr_rkeys or (not is_own and okey in ((3 << 16) | 849, (4 << 16) | 848, (19 << 16) | 989)):
                 trig_append((
                     idx, oside,
                     (1, ochar, oact, oimg, ofr, na, nh, off, oaf, bl, bt, br, bb, has_rot, odir, coll, lim),
-                    ox, oy,
+                    ox, oy, is_own, int(getattr(eo, "sequence", -1)),
+                    (bl, bt, br, bb, has_rot, odir, active_i, na, coll, lim),
                 ))
 
-    # Scale radar (32 floats)
-    for c in range(0, 32, 4):
+    # Scale radar (40 floats)
+    for c in range(0, 40, 5):
         radar[c] = 1.0 - _clip(radar[c] / _EDGE_EMPTY, 0.0, 1.0)
         radar[c + 1] = 1.0 - _clip(radar[c + 1] / 60.0, 0.0, 1.0)
-        v3 = radar[c + 3] / 4.0
-        radar[c + 3] = 1.0 if v3 > 1.0 else v3
+        v4 = radar[c + 4] / 4.0
+        radar[c + 4] = 1.0 if v4 > 1.0 else v4
 
     if radar_only:
         return (
@@ -1053,9 +1052,10 @@ def _object_section_one(
             np.zeros((1, A.E_BACK), dtype=bool),
         )
 
-    # Evaluate trigger_rules_v14 ONLY on the few candidate objects whose (char, action) has a rule!
+    # Evaluate trigger_rules_v14 + proxy_windups on candidates whose (char, action) has a rule or proxy windup
     trig_armed_set = set()
     trig_eta_set = set()
+    trig_managed_set = set()
     if trig_cands:
         F = np.zeros((2, FC_DIM), dtype=np.int64)
         Fxy = np.zeros((2, 2), dtype=np.float64)
@@ -1079,35 +1079,71 @@ def _object_section_one(
         raw_sub = np.array([c[2] for c in trig_cands], dtype=np.int64)
         io = np.array([c[1] for c in trig_cands], dtype=np.int64)
         oxy = np.array([(c[3], c[4]) for c in trig_cands], dtype=np.float64)
-        t3 = tr.evaluate_ctx(raw_sub, (F, Fxy, io, 1 - io, oxy))
-        for k_c, cand in enumerate(trig_cands):
-            idx = cand[0]
-            armed = float(t3[k_c, 0])
-            t_eta = float(t3[k_c, 1])
-            kind_idx = int(round(float(t3[k_c, 2]) * 5.0))
-            if kind_idx < 0:
-                kind_idx = 0
-            elif kind_idx > 5:
-                kind_idx = 5
-            tk = toks[idx]
-            toks[idx] = (
-                tk[:49]
-                + (
-                    armed,
-                    t_eta,
-                    1.0 if kind_idx == 0 else 0.0,
-                    1.0 if kind_idx == 1 else 0.0,
-                    1.0 if kind_idx == 2 else 0.0,
-                    1.0 if kind_idx == 3 else 0.0,
-                    1.0 if kind_idx == 4 else 0.0,
-                    1.0 if kind_idx == 5 else 0.0,
-                )
-                + tk[57:]
+        if any(
+            (not c[5]) and (c[2][7] == 0 if False else (c[7][7] == 0 and c[7][8] >= 0 and c[2][1] in (3, 4, 19)))
+            for c in trig_cands
+        ):
+            oseq_sub = np.array([c[6] for c in trig_cands], dtype=np.int64)
+            t3, seq_hit = tr.evaluate_ctx(
+                raw_sub, (F, Fxy, io, 1 - io, oxy),
+                o_seq=oseq_sub, return_seq_resolved=True,
             )
-            if armed > 0.5:
-                trig_armed_set.add(idx)
-            if t_eta > 0.0:
-                trig_eta_set.add(idx)
+            kind_oh = TRG.trigger_kind_onehot(t3[:, 2], np.ones(len(t3), dtype=bool))
+            trig_full = np.concatenate((t3[:, :2].astype(np.float64), kind_oh), 1)
+            own_sub = np.array([c[5] for c in trig_cands], dtype=bool)
+            geo_sub = np.array([c[7] for c in trig_cands], dtype=np.int64)
+            managed_sub = OT.refine_proxy_triggers(
+                trig_full, geo_sub, own_sub, raw_sub[:, 1], raw_sub[:, 2],
+                raw_sub[:, 3], raw_sub[:, 4], raw_sub[:, 7], raw_sub[:, 8], F[io],
+                xp=np, seq_resolved=seq_hit,
+            )
+            for k_c, cand in enumerate(trig_cands):
+                idx = cand[0]
+                tr_row = trig_full[k_c]
+                armed = float(tr_row[0])
+                t_eta = float(tr_row[1])
+                tk = toks[idx]
+                toks[idx] = (
+                    tk[:49]
+                    + (armed, t_eta, float(tr_row[2]), float(tr_row[3]), float(tr_row[4]), float(tr_row[5]), float(tr_row[6]), float(tr_row[7]))
+                    + tk[57:]
+                )
+                if armed > 0.5:
+                    trig_armed_set.add(idx)
+                if t_eta > 0.0:
+                    trig_eta_set.add(idx)
+                if bool(managed_sub[k_c]):
+                    trig_managed_set.add(idx)
+        else:
+            oseq_sub = np.array([c[6] for c in trig_cands], dtype=np.int64) if any(c[6] >= 0 for c in trig_cands) else None
+            t3 = tr.evaluate_ctx(raw_sub, (F, Fxy, io, 1 - io, oxy), o_seq=oseq_sub)
+            for k_c, cand in enumerate(trig_cands):
+                idx = cand[0]
+                armed = float(t3[k_c, 0])
+                t_eta = float(t3[k_c, 1])
+                kind_idx = int(round(float(t3[k_c, 2]) * 5.0))
+                if kind_idx < 0:
+                    kind_idx = 0
+                elif kind_idx > 5:
+                    kind_idx = 5
+                tk = toks[idx]
+                toks[idx] = (
+                    tk[:49]
+                    + (
+                        armed, t_eta,
+                        1.0 if kind_idx == 0 else 0.0,
+                        1.0 if kind_idx == 1 else 0.0,
+                        1.0 if kind_idx == 2 else 0.0,
+                        1.0 if kind_idx == 3 else 0.0,
+                        1.0 if kind_idx == 4 else 0.0,
+                        1.0 if kind_idx == 5 else 0.0,
+                    )
+                    + tk[57:]
+                )
+                if armed > 0.5:
+                    trig_armed_set.add(idx)
+                if t_eta > 0.0:
+                    trig_eta_set.add(idx)
 
     # Partition into PE (legacy threats + trig_eta>0 + v14_all persistent carriers) and PB (own-setup tier 0 + non-decor + decor)
     pe_legacy = []
@@ -1128,17 +1164,20 @@ def _object_section_one(
             live, kn2, kn3, a_dorm, edge_dist, oact_id,
             odist, odist_sort,
         ) = row
-        t_hot = (idx in trig_armed_set) or ((idx in trig_eta_set) and (active_i != 0))
-        old_thr = (not is_own) and (live or a_dorm > 0.5 or kn2 > 0.5 or t_hot)
+        is_managed = idx in trig_managed_set
+        t_hot = (idx in trig_armed_set) or ((idx in trig_eta_set) and (active_i != 0) and (not is_managed))
+        forecast = ((a_dorm > 0.5) or (kn2 > 0.5)) and (not is_managed)
+        old_thr = (not is_own) and (live or forecast or t_hot)
         if old_thr:
-            pe_legacy.append((edge_dist, idx, oact_id))
+            tier_i = 0 if live else (1 if (idx in trig_armed_set) else 2)
+            pe_legacy.append((tier_i, edge_dist, idx, oact_id))
             continue
         is_ext = PPE.extra_one(
             is_own, active_i, na, coll, lim, ochar, oact, oimg, False, "v14_all",
-            frame=ofr, ff=off, af=oaf, hurt=nh,
+            frame=ofr, ff=off, af=oaf, hurt=nh, managed=is_managed,
         )
         if is_ext:
-            pe_extra.append((edge_dist, idx, oact_id))
+            pe_extra.append((2, edge_dist, idx, oact_id))
             continue
         if active_i:
             is_setup = (na > 0) or (nh > 0) or (ohp > 0) or (kn2 > 0.5) or (kn3 > 0.5) or (a_dorm > 0.5) or t_hot
@@ -1175,20 +1214,21 @@ def _object_section_one(
         best_os_near if (opp_known and own_setup_cnt > 0) else 0.0,
     ]
 
-    # PE: legacy first (sorted by edge), then extra carriers (sorted by edge), up to E_ENEMY=24;
+    # PE: 3-tier priority (live=0 > armed_proxy=1 > forecast/extra=2), sorted by edge within legacy then extra, up to E_ENEMY=24;
     # P1-2: ONLY unselected EXTRA carriers fall back to PB (overflowed legacy threats stay excluded, matching assemble_v14!)
-    pe_legacy.sort(key=lambda x: (x[0], x[1]))
-    pe_extra.sort(key=lambda x: (x[0], x[1]))
+    pe_legacy.sort(key=lambda x: (x[0], x[1], x[2]))
+    pe_extra.sort(key=lambda x: (x[1], x[2]))
     pe_all = pe_legacy + pe_extra
     pe_sel = pe_all[: A.E_ENEMY]
     if len(pe_all) > A.E_ENEMY:
         extra_start = A.E_ENEMY - len(pe_legacy)
         if extra_start < 0:
             extra_start = 0
-        for edge_dist, idx, oact_id in pe_extra[extra_start:]:
+        for _, edge_dist, idx, oact_id in pe_extra[extra_start:]:
             r = meta_rows[idx]
             if r[2]:  # active_i
-                t_hot = (idx in trig_armed_set) or (idx in trig_eta_set)
+                is_managed = idx in trig_managed_set
+                t_hot = (idx in trig_armed_set) or ((idx in trig_eta_set) and (not is_managed))
                 is_setup = (r[3] > 0) or (r[4] > 0) or (r[5] > 0) or (r[15] > 0.5) or (r[16] > 0.5) or (r[17] > 0.5) or t_hot
                 edge_sort = edge_dist if (isfinite(edge_dist) and edge_dist < 9999.0) else 9999.0
                 tier = 10000.0 if is_setup else 20000.0
@@ -1202,8 +1242,8 @@ def _object_section_one(
     obj_e_mask = np.zeros((1, A.E_ENEMY), dtype=bool)
     n_e = len(pe_sel)
     if n_e:
-        obj_e[0, :n_e] = [toks[idx] for _, idx, _ in pe_sel]
-        obj_e_act[0, :n_e] = [oact_id for _, _, oact_id in pe_sel]
+        obj_e[0, :n_e] = [toks[idx] for _, _, idx, _ in pe_sel]
+        obj_e_act[0, :n_e] = [oact_id for _, _, _, oact_id in pe_sel]
         obj_e_mask[0, :n_e] = True
 
     obj_b = np.zeros((1, A.E_BACK, A.OBJ_DIM), dtype=np.float32)

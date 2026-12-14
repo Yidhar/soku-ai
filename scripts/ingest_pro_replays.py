@@ -101,13 +101,15 @@ def wait_port_free(port: int, limit: float = 300.0):
             time.sleep(5)
 
 
-def validate_ext_packet_flags(ebody: bytes, frame_idx: int, *, require_v14: bool = True) -> int:
-    """Validate extension packet header flags (EXT_OBJ_V2 and optional EXT_V14). Returns flags int."""
+def validate_ext_packet_flags(ebody: bytes, frame_idx: int, *, require_v14: bool = True, require_obj_v3: bool = True) -> int:
+    """Validate extension packet header flags (EXT_OBJ_V2, optional EXT_V14, and optional EXT_OBJ_V3). Returns flags int."""
     flags = int(w.EXT_HEAD.unpack_from(ebody)[4])
     if not (flags & w.EXT_OBJ_V2):
         raise Failed("extension packet is not v2", f"frame {frame_idx} flags=0x{flags:x}")
     if require_v14 and not (flags & w.EXT_V14):
         raise Failed("extension packet missing EXT_V14", f"frame {frame_idx} flags=0x{flags:x}")
+    if require_v14 and require_obj_v3 and not (flags & w.EXT_OBJ_V3):
+        raise Failed("extension packet missing EXT_OBJ_V3", f"frame {frame_idx} flags=0x{flags:x}")
     return flags
 
 

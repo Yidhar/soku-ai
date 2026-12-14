@@ -688,16 +688,16 @@ class TestSMDPDualHorizonPPO:
         assert pulse.execution_kl_scale(2) == pytest.approx(1.0)
 
         # End-to-end differentiable PPOAdapterV14 + CriticV14 step with chunk=128 (tiny widths for fast CPU test)
-        # Uses live assemble_v14 Addendum A/B dims (self=182, opp=183, rel=78, card_slots=76, weather=47, obj=69, c_priv=26)!
+        # Uses live assemble_v14 Wave A ABI-lock dims (self=186, opp=187, rel=86, card_slots=76, weather=47, obj=70, c_priv=26)!
         torch.manual_seed(14)
         actor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
         assert (
-            actor.cfg["groups"]["self"] == 182
-            and actor.cfg["groups"]["opp"] == 183
-            and actor.cfg["groups"]["rel"] == 78
+            actor.cfg["groups"]["self"] == 186
+            and actor.cfg["groups"]["opp"] == 187
+            and actor.cfg["groups"]["rel"] == 86
             and actor.cfg["card_slot_dim"] == 76
             and actor.cfg["groups"]["weather"] == 47
-            and actor.cfg["obj_dim"] == 69
+            and actor.cfg["obj_dim"] == 70
         )
         anchor = M14.PolicyV14(d=64, ff=128, d_fuse=64, d_slow=32, d_skip=32, aux=False)
         anchor.load_state_dict(actor.state_dict())

@@ -62,6 +62,7 @@ EXT_OBJ_V2 = 0x01
 EXT_NET = 0x02
 EXT_CONFIRMED = 0x04
 EXT_V14 = 0x10
+EXT_OBJ_V3 = 0x20
 
 # The packed layouts of cpp/soku_bridge/wire.hpp (protocol.EXT_HEAD / EXT_PLAYER / EXT_OBJECT2 / EXT_PLAYER_V14).
 HEAD_DT = np.dtype([("time", "<u4"), ("stage", "u1"), ("stage2", "u1"), ("bgm", "u1"), ("flags", "u1"),
@@ -82,6 +83,7 @@ OBJ_DT = np.dtype([
     ("direction", "i1"), ("n_attack", "u1"), ("n_hurt", "u1"), ("hurt_rot", "u1"), ("attack_rot", "u1"),
     ("active", "u1"), ("collision_type", "u1"), ("collision_limit", "i1"), ("prev_collision_type", "u1"),
     ("prev_collision_limit", "i1"), ("graze_counter", "<i2"), ("projectile_hits", "<i2")])
+OBJ3_DT = np.dtype(list(OBJ_DT.descr) + [("sequence", "<u2"), ("pose", "<u2")])
 V14_PLAYER_DT = np.dtype([
     ("deck_remaining", "u1"), ("hand_card_used", "u1"), ("has_spotlight", "u1"),
     ("confusion_timer", "<i2"), ("magic_potion_timer", "<f4"), ("stopwatch_timer", "<i2"),
@@ -91,7 +93,7 @@ V14_PLAYER_DT = np.dtype([
     ("superarmor_damage_taken", "<i4"), ("skill_cancel_count", "u1"), ("skill_cancels_used", "u1", (5,)),
     ("river_mist_counter", "<i2"), ("river_mist_speed", "<f4"), ("spell_stop_counter", "<i2"),
 ])
-assert (HEAD_DT.itemsize, PLAYER_DT.itemsize, OBJ_DT.itemsize, V14_PLAYER_DT.itemsize) == (16, 528, 56, 62)
+assert (HEAD_DT.itemsize, PLAYER_DT.itemsize, OBJ_DT.itemsize, OBJ3_DT.itemsize, V14_PLAYER_DT.itemsize) == (16, 528, 56, 60, 62)
 assert not set(PLAYER_DT.names).intersection(V14_PLAYER_DT.names)
 NARROW = ("p_keys", "p_hurt", "p_attack", "p_attack_rot_box", "box")   # int32 in the packet, int16 when it fits
 POPCOUNT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
@@ -116,6 +118,9 @@ def parse_match(ext_path):
     counts = head["count"].astype(np.int64)
     E = int(counts.sum())
     objs = np.zeros(E, dtype=OBJ_DT)
+    o_seq = np.full(E, -1, dtype=np.int16)
+    o_pose = np.full(E, -1, dtype=np.int16)
+    has_any_obj3 = bool(T and (head["flags"] & EXT_OBJ_V3).any())
     box_start = np.zeros(E, dtype=np.int64)
     box_n = np.zeros((E, 3), dtype=np.uint8)
     boxes = []
@@ -124,15 +129,28 @@ def parse_match(ext_path):
     v14_players = np.zeros((T, 2), dtype=V14_PLAYER_DT) if has_any_v14 else None
     buf = blob.tobytes()
     e = nb = 0
-    rec = OBJ_DT.itemsize
+    rec2 = OBJ_DT.itemsize
+    rec3 = OBJ3_DT.itemsize
     v14_rec = 2 * V14_PLAYER_DT.itemsize
     flags_arr = head["flags"]
     for t in range(T):
         pos = int(body0[t]) + fixed
         end = int(offs[t + 1])
+        fl = int(flags_arr[t])
+        is_v3 = bool(fl & EXT_OBJ_V3)
         for _ in range(int(counts[t, 0] + counts[t, 1])):
-            o = np.frombuffer(buf, dtype=OBJ_DT, count=1, offset=pos)[0]
-            pos += rec
+            if is_v3:
+                o3 = np.frombuffer(buf, dtype=OBJ3_DT, count=1, offset=pos)[0]
+                pos += rec3
+                for fn in OBJ_DT.names:
+                    objs[e][fn] = o3[fn]
+                o_seq[e] = np.int16(min(int(o3["sequence"]), 32767))
+                o_pose[e] = np.int16(min(int(o3["pose"]), 32767))
+                o = objs[e]
+            else:
+                o = np.frombuffer(buf, dtype=OBJ_DT, count=1, offset=pos)[0]
+                pos += rec2
+                objs[e] = o
             nh, na = min(int(o["n_hurt"]), 5), min(int(o["n_attack"]), 5)
             nr = int(POPCOUNT[int(o["attack_rot"]) & ((1 << na) - 1)])
             n = nh + na + nr
@@ -144,7 +162,6 @@ def parse_match(ext_path):
                 pos += 16 * n
                 nb += n
             e += 1
-        fl = int(flags_arr[t])
         if fl & EXT_NET:
             pos += 8
             if fl & EXT_CONFIRMED:
@@ -174,6 +191,9 @@ def parse_match(ext_path):
             out["p_" + name] = v14_players[name]
     for name in OBJ_DT.names:
         out["o_" + name] = objs[name]
+    out["o_sequence"] = o_seq
+    out["o_pose"] = o_pose
+    out["_has_obj_v3"] = np.array([has_any_obj3], dtype=np.bool_)
     return out
 
 
@@ -186,7 +206,7 @@ def _work(job):
     np.savez(Path(scratch) / f"{stem}.npz", **cols)
     rng = {k: [int(cols[k].min()), int(cols[k].max())] for k in NARROW if cols[k].size}
     return stem, dict(frames=len(cols["time"]), objects=len(cols["o_id"]), boxes=len(cols["box"]),
-                      has_v14=bool(cols["v14_ok"].any()), range=rng)
+                      has_v14=bool(cols["v14_ok"].any()), has_obj_v3=bool(cols["_has_obj_v3"][0]), range=rng)
 
 
 def check_block(code, block, ext_dir, n, seed=0):
@@ -247,6 +267,9 @@ def check_block(code, block, ext_dir, n, seed=0):
                     r = a + i
                     for name in OBJ_DT.names:
                         eq("o_" + name, A["o_" + name][r], np.asarray(getattr(o, name), dtype=A["o_" + name].dtype))
+                    if "o_sequence" in A and (e.flags & w.EXT_OBJ_V3):
+                        eq("o_sequence", A["o_sequence"][r], np.int16(min(o.sequence, 32767)))
+                        eq("o_pose", A["o_pose"][r], np.int16(min(o.pose, 32767)))
                     eq("o_box_n", A["o_box_n"][r], (len(o.hurt), len(o.attack), len(o.attack_rot_box)))
                     b = int(A["o_box_start"][r])
                     want = [*o.hurt, *o.attack, *o.attack_rot_box]
@@ -293,6 +316,7 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
     good = {s: r for s, r in rep.items() if "error" not in r}
     n_v14 = sum(1 for r in good.values() if r.get("has_v14", False))
     has_v14 = n_v14 > 0
+    has_obj_v3 = any(r.get("has_obj_v3", False) for r in good.values())
     E = sum(r["objects"] for r in good.values())
     B = sum(r["boxes"] for r in good.values())
     lo = {k: min([r["range"][k][0] for r in good.values() if k in r["range"]] or [0]) for k in NARROW}
@@ -312,6 +336,9 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
             spec["p_" + n_] = (base.str, (F, 2, *shape))
     for n_ in OBJ_DT.names:
         spec["o_" + n_] = (OBJ_DT[n_].str, (E,))
+    if has_obj_v3:
+        spec["o_sequence"] = ("<i2", (E,))
+        spec["o_pose"] = ("<i2", (E,))
     arr = {k: np.lib.format.open_memmap(block / f"ext_{k}.npy", mode="w+", dtype=np.dtype(dt), shape=shape)
            for k, (dt, shape) in spec.items()}
     v14_keys = {"p_" + n_ for n_ in V14_PLAYER_DT.names}
@@ -344,7 +371,10 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
                         else:
                             arr[k][f0:f1] = z[k]
                     elif k.startswith("o_") and k != "o_box_start":
-                        arr[k][e_cur:e_cur + ne] = z[k]
+                        if k in ("o_sequence", "o_pose") and k not in z.files:
+                            arr[k][e_cur:e_cur + ne] = -1
+                        else:
+                            arr[k][e_cur:e_cur + ne] = z[k]
                 arr["o_box_start"][e_cur:e_cur + ne] = z["o_box_start"] + b_cur
                 arr["box"][b_cur:b_cur + nb] = z["box"]
             m.update(ext_objects=[e_cur, e_cur + ne], boxes=[b_cur, b_cur + nb])
@@ -363,7 +393,7 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
     ext_size = sum(p.stat().st_size for p in block.glob("ext_*.npy"))
     fmt = FORMAT_V2 if has_v14 else FORMAT_V1
     (block / "block.json").write_text(json.dumps(dict(
-        format=fmt, has_v14=has_v14, name=name, n_matches=len(man["shards"]), n_matches_with_ext=len(good),
+        format=fmt, has_v14=has_v14, has_obj_v3=has_obj_v3, name=name, n_matches=len(man["shards"]), n_matches_with_ext=len(good),
         n_matches_with_v14=n_v14, total_frames=F,
         total_objects=int(man["total_objects"]), ext_objects=E, boxes=B, bytes=size, ext_bytes=ext_size,
         dtypes={f"ext_{k}": [np.dtype(dt).str, list(shape[1:])] for k, (dt, shape) in spec.items()},

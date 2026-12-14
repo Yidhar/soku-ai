@@ -57,14 +57,14 @@ class Frame:
 # Carries V14 Actor-fair HUD/visual/skill/flight/charge fields plus CTDE Critic-only internal timers (clearly
 # separated; Actor must NEVER read CTDE-only fields). Older packets without EXT_V14 decode with Ext.v14 = None.
 EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 256, 0x01, 0x02
-EXT_CONFIRMED, EXT_TRUNCATED, EXT_V14, CONFIRMED_KIND = 0x04, 0x08, 0x10, 7
-EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14 = map(Struct, (
-    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h", "<4i", "<4BH2B", "<IB",
-    "<3Bhfh16sBh2f3hiB5Bhfh"))
-assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14)] == [
-    16, 528, 48, 56, 16, 8, 5, 62]
+EXT_CONFIRMED, EXT_TRUNCATED, EXT_V14, EXT_OBJ_V3, CONFIRMED_KIND = 0x04, 0x08, 0x10, 0x20, 7
+EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_OBJECT3, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14 = map(Struct, (
+    "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h",
+    "<I4f4IH2hb5BBbBb2h2H", "<4i", "<4BH2B", "<IB", "<3Bhfh16sBh2f3hiB5Bhfh"))
+assert [s.size for s in (EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_OBJECT3, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14)] == [
+    16, 528, 48, 56, 60, 16, 8, 5, 62]
 EXT_MIN = EXT_HEAD.size + 2*EXT_PLAYER.size
-EXT_MAX = (EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT2.size + 15*EXT_BOX.size)
+EXT_MAX = (EXT_MIN + 2*EXT_OBJ_CAP*(EXT_OBJECT3.size + 15*EXT_BOX.size)
            + EXT_NETB.size + EXT_CONFB.size + 2*EXT_PLAYER_V14.size)
 CONFIRMED_HEAD = Struct("<2I")   # kind 7: frame, frame body length; then the frame body and the extension body
 _NO_BOXES = ((0,0,0,0),)*5
@@ -121,6 +121,9 @@ class ExtObject:
     prev_collision_limit:int=0       # +0x1BC: collision_limit of the previous frame
     graze_counter:int=0              # GameObject +0x394 (the frame packet's Object.graze_count)
     projectile_hits:int=0            # GameObject +0x396 (SokuLib: otherProjectileHit)
+    # EXT_OBJ_V3 only (-1 in v1/v2 packets):
+    sequence:int=-1                  # AnimationObject::frameState.sequenceId (+0x13E u16)
+    pose:int=-1                      # AnimationObject::frameState.poseId (+0x140 u16)
 
 @dataclass(frozen=True)
 class ExtNet:
@@ -215,7 +218,12 @@ def encode_ext(e):
             nh,na,rot=_ext_boxes(o)
             if (len(o.hurt),len(o.attack),len(o.attack_rot_box))!=(nh,na,len(rot)): raise ValueError("ext object boxes")
             v=astuple(o)
-            data.extend(EXT_OBJECT2.pack(*v[:18],*v[21:27]) if e.flags&EXT_OBJ_V2 else EXT_OBJECT.pack(*v[:18]))
+            if e.flags&EXT_OBJ_V3:
+                data.extend(EXT_OBJECT3.pack(*v[:18],*v[21:27],max(0,v[27])&0xFFFF,max(0,v[28])&0xFFFF))
+            elif e.flags&EXT_OBJ_V2:
+                data.extend(EXT_OBJECT2.pack(*v[:18],*v[21:27]))
+            else:
+                data.extend(EXT_OBJECT.pack(*v[:18]))
             for b in (*o.hurt,*o.attack,*o.attack_rot_box): data.extend(EXT_BOX.pack(*b))
     if bool(e.flags&EXT_NET)!=(e.net is not None) or (e.flags&EXT_CONFIRMED and not e.flags&EXT_NET):
         raise ValueError("ext net block")
@@ -248,7 +256,8 @@ def decode_ext(seq,data):
         v=EXT_PLAYER.unpack_from(data,offset)
         boxes=[tuple(tuple(v[9+20*g+4*i:13+20*g+4*i]) for i in range(5)) for g in range(3)]
         ps.append(ExtFighter(*v[:9],*boxes,*v[69:78],v[78:83],*v[83:95],v[95:103],v[103]))
-    pos=EXT_MIN; objects=[]; rec=EXT_OBJECT2 if flags&EXT_OBJ_V2 else EXT_OBJECT
+    pos=EXT_MIN; objects=[]
+    rec=EXT_OBJECT3 if flags&EXT_OBJ_V3 else (EXT_OBJECT2 if flags&EXT_OBJ_V2 else EXT_OBJECT)
     for n in (n0,n1):
         objs=[]
         for _ in range(n):

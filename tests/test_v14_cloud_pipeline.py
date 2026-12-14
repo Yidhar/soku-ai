@@ -27,14 +27,15 @@ from soku_ai.blocks_v13 import Block  # noqa: E402
 from soku_ai.wire_cache import CACHE_SCHEMA_VERSION  # noqa: E402
 
 
-def _make_on_disk_v14_block(bdir: Path, *, seed: int = 123) -> Path:
-    """Create a valid on-disk `extcols_v2` (RawWireCache + ext_* + v14) block with 2 matches & objects."""
+def _make_on_disk_v14_block(
+    bdir: Path, *, seed: int = 123, pids: tuple[tuple[int, int], tuple[int, int]] = ((1001, 2002), (3003, 4004)),
+) -> Path:
+    """Create a valid on-disk `extcols_v2` (RawWireCache + ext_* + v14 + ExtObjV3) block with 2 matches & objects."""
     bdir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
     F = 240  # Two matches of 120 frames each
     m_ranges = [(0, 120), (120, 240)]
-    pids = [(1001, 2002), (3003, 4004)]
 
     # RawWireCache arrays
     frame_seq = np.concatenate([np.arange(1, 121, dtype=np.int32), np.arange(1, 121, dtype=np.int32)])
@@ -143,7 +144,7 @@ def _make_on_disk_v14_block(bdir: Path, *, seed: int = 123) -> Path:
     ext_arrs = {k: np.zeros(sh, dtype=dt) for k, (dt, sh) in ext_specs.items()}
     ext_arrs["ok"][:] = True
     ext_arrs["v14_ok"][:] = True
-    ext_arrs["flags"][:] = BCB.EXT_OBJ_V2 | BCB.EXT_V14
+    ext_arrs["flags"][:] = BCB.EXT_OBJ_V2 | BCB.EXT_V14 | BCB.EXT_OBJ_V3
     ext_arrs["p_card_count"][:, :] = 5
     ext_arrs["p_card_cost"][:, :, 0] = 2
     ext_arrs["p_deck_remaining"][:, :] = 15
@@ -206,10 +207,13 @@ def _make_on_disk_v14_block(bdir: Path, *, seed: int = 123) -> Path:
 def test_ingest_v14_packet_gating_and_chunk_claims(tmp_path):
     """EXT_V14 packet gate rejects legacy V13 packets; pro/rated manifests & atomic claims work."""
     head_v13 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2, 0, 0, 0, 0)
-    head_v14 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2 | W.EXT_V14, 0, 0, 0, 0)
-    head_no_v2 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_V14, 0, 0, 0, 0)
+    head_no_obj3 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2 | W.EXT_V14, 0, 0, 0, 0)
+    head_v14 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2 | W.EXT_V14 | W.EXT_OBJ_V3, 0, 0, 0, 0)
+    head_no_v2 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_V14 | W.EXT_OBJ_V3, 0, 0, 0, 0)
 
-    assert INGEST.validate_ext_packet_flags(head_v14, 0, require_v14=True) == (W.EXT_OBJ_V2 | W.EXT_V14)
+    assert INGEST.validate_ext_packet_flags(head_v14, 0, require_v14=True) == (W.EXT_OBJ_V2 | W.EXT_V14 | W.EXT_OBJ_V3)
+    with pytest.raises(INGEST.Failed, match="missing EXT_OBJ_V3"):
+        INGEST.validate_ext_packet_flags(head_no_obj3, 5, require_v14=True)
     with pytest.raises(INGEST.Failed, match="missing EXT_V14"):
         INGEST.validate_ext_packet_flags(head_v13, 12, require_v14=True)
     with pytest.raises(INGEST.Failed, match="not v2"):
@@ -290,21 +294,33 @@ def test_build_v14_stores_and_assemble_parity(tmp_path):
 
 
 def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
-    """RollingBlockRing unpacks .npy.zst cleanly without altering sources; train_bc_v14_stream resumes atomically."""
+    """RollingBlockRing unpacks .npy.zst cleanly; static val_000 & zero-overlap split_manifest work without fallback."""
     zst_root = tmp_path / "blocks_zst"
-    b0 = _make_on_disk_v14_block(zst_root / "b000", seed=1)
+    b0 = _make_on_disk_v14_block(zst_root / "pro_000", seed=1, pids=((101, 102), (101, 901)))
     BVS.build_stores_for_block(b0, seed=14, workers=1)
-    b1 = _make_on_disk_v14_block(zst_root / "b001", seed=2)
+    b1 = _make_on_disk_v14_block(zst_root / "pro_001", seed=2, pids=((102, 103), (103, 101)))
     BVS.build_stores_for_block(b1, seed=14, workers=1)
+    v0 = _make_on_disk_v14_block(zst_root / "val_000", seed=3, pids=((901, 902), (902, 101)))
+    BVS.build_stores_for_block(v0, seed=14, workers=1)
+
+    split_path = tmp_path / "split_manifest.json"
+    split_path.write_text(json.dumps({
+        "schema_version": "split_v14.1",
+        "seed": 14,
+        "target_val_frac": 0.25,
+        "val_pids": [901, 902],
+        "anon_val_ids": [],
+    }), encoding="utf-8")
 
     n0 = CEX.compress_dir_zst(b0)
     n1 = CEX.compress_dir_zst(b1)
-    assert n0 > 0 and n1 > 0
+    nv = CEX.compress_dir_zst(v0)
+    assert n0 > 0 and n1 > 0 and nv > 0
     assert not list(b0.rglob("*.npy"))
     assert len(list(b0.rglob("*.npy.zst"))) == n0
 
     # Verify RollingBlockRing decompression & rotation leaves .zst intact
-    ring = ST14.RollingBlockRing(zst_root, ring_dir=tmp_path / "ring_test", ring_blocks=1, seed=14)
+    ring = ST14.RollingBlockRing([b0, b1], ring_dir=tmp_path / "ring_test", ring_blocks=1, seed=14)
     try:
         assert len(ring.current_dirs) == 1
         blk_unpacked = Block(ring.current_dirs[0], mmap=True)
@@ -315,10 +331,11 @@ def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
     finally:
         ring.close()
 
-    # Train 4 steps + atomic checkpoint + resume to 6 steps
+    # Train 4 steps + atomic checkpoint + resume to 6 steps (auto-separating val_000 + split_manifest)
     ckpt_dir = tmp_path / "ckpts"
     res1 = ST14.train_bc_v14_stream(
         blocks_dir=zst_root,
+        split_manifest=split_path,
         out_dir=ckpt_dir,
         ring_dir=tmp_path / "train_ring1",
         ring_blocks=1,
@@ -337,6 +354,7 @@ def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
         device="cpu",
     )
     assert res1["steps"] == 4 and np.isfinite(res1["final_loss"])
+    assert res1["val_metrics"] and np.isfinite(res1["val_metrics"]["total"])
     assert (ckpt_dir / "latest.pt").is_file()
     assert (ckpt_dir / "step_000002.pt").is_file()
     assert (ckpt_dir / "final.pt").is_file()
@@ -346,6 +364,7 @@ def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
 
     res2 = ST14.train_bc_v14_stream(
         blocks_dir=zst_root,
+        split_manifest=split_path,
         out_dir=ckpt_dir,
         ring_dir=tmp_path / "train_ring2",
         ring_blocks=1,
@@ -365,6 +384,56 @@ def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
     )
     assert res2["steps"] == 6 and np.isfinite(res2["final_loss"])
     assert (ckpt_dir / "final_calibrated.pt").is_file()
+
+
+def test_zero_overlap_split_and_no_leakage_fallback(tmp_path):
+    """Verify Train+Val->drop, make_v14_split zero overlap, build_chunk_specs routing, and strict no-fallback errors."""
+    import make_v14_split as MVS
+
+    sm_path = tmp_path / "split.json"
+    rows = [
+        {"id": "m_tt1", "sha256": "01", "p1_pid": 1, "p2_pid": 2, "p1_char": 0, "p2_char": 1},
+        {"id": "m_tt2", "sha256": "02", "p1_pid": 2, "p2_pid": 3, "p1_char": 2, "p2_char": 3},
+        {"id": "m_vv1", "sha256": "03", "p1_pid": 90, "p2_pid": 91, "p1_char": 4, "p2_char": 5},
+        {"id": "m_vv2", "sha256": "04", "p1_pid": 91, "p2_pid": 92, "p1_char": 6, "p2_char": 7},
+        {"id": "m_tv1", "sha256": "05", "p1_pid": 1, "p2_pid": 90, "p1_char": 8, "p2_char": 9},
+    ]
+    built = MVS.build_zero_overlap_split(rows, val_frac=0.40, seed=14, max_drop_frac=0.40)
+    assert built["stats"]["pid_overlap"] == 0
+    sm_path.write_text(json.dumps({
+        "schema_version": "split_v14.1",
+        "val_pids": [90, 91],
+        "anon_val_ids": [],
+    }), encoding="utf-8")
+    sm = ST14.load_split_manifest(sm_path)
+    assert ST14.match_split_role({"p1_pid": 1, "p2_pid": 2}, split_manifest=sm) == "train"
+    assert ST14.match_split_role({"p1_pid": 90, "p2_pid": 91}, split_manifest=sm) == "val"
+    assert ST14.match_split_role({"p1_pid": 1, "p2_pid": 90}, split_manifest=sm) == "drop"
+    assert ST14.match_split_role({"p1_pid": 90, "p2_pid": 1}, split_manifest=sm) == "drop"
+
+    pro_man = tmp_path / "pro.jsonl"
+    pro_man.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    specs = CEX.build_chunk_specs(pro_man, tmp_path / "src", chunk_size=10, split_manifest=sm_path)
+    by_name = {s.name: s.ids for s in specs}
+    assert by_name["pro_000"] == ["m_tt1", "m_tt2"]
+    assert by_name["val_000"] == ["m_vv1"] or set(by_name["val_000"]) >= {"m_vv1"}
+    # Cross-split match m_tv1 MUST be dropped from BOTH train & val chunks!
+    all_ids = [i for ids in by_name.values() for i in ids]
+    assert "m_tv1" not in all_ids
+
+    # _SlotSource(training=False) on train-only ring raises RuntimeError (NO silent fallback!)
+    train_blk = _make_on_disk_v14_block(tmp_path / "train_only", seed=9, pids=((1, 2), (2, 3)))
+    ring = ST14.RollingBlockRing([train_blk], ring_dir=tmp_path / "ring_fail", ring_blocks=1, seed=14)
+    try:
+        with pytest.raises(RuntimeError, match="refusing silent train/val fallback"):
+            ST14._SlotSource(
+                ring.active_manifest, val_frac=0.5, split_seed=14, sample_seed=1,
+                split_manifest=sm_path, training=False,
+            )
+        with pytest.raises(RuntimeError, match="refusing fallback to training matches"):
+            ST14.collect_val_episodes(ring, val_frac=0.5, split_manifest=sm, seed=14)
+    finally:
+        ring.close()
 
 
 def test_multiprocess_stream_loader_and_cli_help(tmp_path):

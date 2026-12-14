@@ -92,7 +92,26 @@ FIGHTER_AFLAG_BITS = (1, 13, 14, 15, 19, 22)
 FIGHTER_DYN_NAMES = ("resolved", "pos_exact", "attack_now", "attack_ahead", "until_attack", "active_left",
                      "seq_left", "seq_loops")
 KB_PER_FIGHTER = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_BITS) + len(FIGHTER_AFLAG_BITS)              # 28
-KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_MASKS_V14) + len(FIGHTER_AFLAG_BITS)     # 34
+PROXY_ATK_COLS_V14 = ("proxy_attack_expected", "proxy_startup_rem", "proxy_reach_fwd", "proxy_graze_class")
+# Static body proxy-attack telegraph table for puppet/trap starters whose attack boxes live on spawned objects:
+# (char, action) -> (expected=1.0, startup_frames, reach_fwd_px, graze_class=1.0)
+PROXY_ATTACK_TABLE_V14 = {
+    (3, 301): (1.0, 10.0, 160.0, 1.0),
+    (3, 302): (1.0, 16.0, 220.0, 1.0),
+    (3, 304): (1.0, 13.0, 150.0, 1.0),
+    (3, 307): (1.0, 14.0, 160.0, 1.0),
+    (3, 308): (1.0, 16.0, 210.0, 1.0),
+    (3, 309): (1.0, 14.0, 150.0, 1.0),
+    (3, 408): (1.0, 16.0, 240.0, 1.0),
+    (3, 418): (1.0, 18.0, 260.0, 1.0),
+    (4, 307): (1.0, 14.0, 150.0, 1.0),
+    (4, 309): (1.0, 12.0, 140.0, 1.0),
+    (4, 408): (1.0, 16.0, 200.0, 1.0),
+    (19, 303): (1.0, 14.0, 160.0, 1.0),
+    (19, 304): (1.0, 14.0, 180.0, 1.0),
+    (19, 305): (1.0, 14.0, 150.0, 1.0),
+}
+KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_MASKS_V14) + len(FIGHTER_AFLAG_BITS) + 4  # 38
 KB_DIM = 2 * KB_PER_FIGHTER                                                                     # 56 (me, opp)
 # The numeric block tail of a v12 model with game knowledge: A of me, A of the opponent, B of me, B of the opponent.
 KN_NUMERIC_DIM = 2 * NA + KB_DIM                                                                # 120
@@ -116,6 +135,11 @@ _FLAG_MASKS_V14[1, :len(FIGHTER_AFLAG_BITS)] = [1 << b for b in FIGHTER_AFLAG_BI
 _ZERO_KB_V14 = [0.0] * KB_PER_FIGHTER_V14
 _FLAG_SEL_V14 = np.r_[np.arange(len(FIGHTER_FFLAG_MASKS_V14)),
                       len(FIGHTER_FFLAG_MASKS_V14) + np.arange(len(FIGHTER_AFLAG_BITS))]
+_PROXY_ATK_LUT_V14 = np.zeros((N_CHARS, N_ACTIONS, 4), dtype=np.float64)
+_PROXY_ATK_PY_V14 = {}
+for (_pch, _pac), (_pexp, _pst, _preach, _pgrz) in PROXY_ATTACK_TABLE_V14.items():
+    _PROXY_ATK_LUT_V14[_pch, _pac] = (_pexp, _pst, _preach / 640.0, _pgrz)
+    _PROXY_ATK_PY_V14[(_pch << 16) | _pac] = (float(_pexp), float(_pst), float(_preach) / 640.0, float(_pgrz))
 
 
 def _gkey(char, action, seq, pose):
@@ -344,10 +368,12 @@ class GameKnowledge:
         return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER)
 
     def fighter_v14(self, valid, char, action, seq, pose, sub, sub_exact, ext_frame, use_ext):
-        """float32 [N, KB_PER_FIGHTER_V14 (34)]: V14 fighter knowledge with clean non-redundant extra fflags."""
+        """float32 [N, KB_PER_FIGHTER_V14 (38)]: V14 fighter knowledge with clean extra fflags + proxy-attack telegraph."""
         valid = np.asarray(valid, dtype=np.bool_)
-        key = (np.asarray(char, dtype=np.int64) << 48) | (np.asarray(action, dtype=np.int64) << 32) \
-            | (np.asarray(seq, dtype=np.int64) << 16) | np.asarray(pose, dtype=np.int64)
+        ch_a = np.asarray(char, dtype=np.int64)
+        ac_a = np.asarray(action, dtype=np.int64)
+        sq_a = np.asarray(seq, dtype=np.int64)
+        key = (ch_a << 48) | (ac_a << 32) | (sq_a << 16) | np.asarray(pose, dtype=np.int64)
         idx = np.minimum(np.searchsorted(self.keys, key), len(self.keys) - 1)
         known = valid & (self.keys[idx] == key)
         r = self.rows[idx]
@@ -370,13 +396,23 @@ class GameKnowledge:
         out[:, 6] = np.where(loop, 0.0, np.clip((total - t) / 60.0, 0.0, 2.0))
         out[:, 7] = loop
         nd = len(FIGHTER_DYN_NAMES)
-        out[:, nd:] = (r[:, P_FFLAGS:P_AFLAGS + 1, None] & _FLAG_MASKS_V14).reshape(len(key), -1)[:, _FLAG_SEL_V14] != 0
+        fl_end = nd + len(FIGHTER_FFLAG_MASKS_V14) + len(FIGHTER_AFLAG_BITS)
+        out[:, nd:fl_end] = (r[:, P_FFLAGS:P_AFLAGS + 1, None] & _FLAG_MASKS_V14).reshape(len(key), -1)[:, _FLAG_SEL_V14] != 0
+        # 4-dim body proxy-attack telegraph (pre-hitbox warning for puppet/trap starters)
+        ok_ca = (ch_a >= 0) & (ch_a < N_CHARS) & (ac_a >= 0) & (ac_a < N_ACTIONS)
+        pr = _PROXY_ATK_LUT_V14[np.where(ok_ca, ch_a, 0), np.where(ok_ca, ac_a, 0)]
+        is_pr = ok_ca & (pr[:, 0] > 0.5)
+        out[:, fl_end] = np.where(is_pr, 1.0, 0.0)
+        out[:, fl_end + 1] = np.where(is_pr & (sq_a == 0), np.clip((pr[:, 1] - t) / 60.0, 0.0, 1.0), 0.0)
+        out[:, fl_end + 2] = np.where(is_pr, pr[:, 2], 0.0)
+        out[:, fl_end + 3] = np.where(is_pr, pr[:, 3], 0.0)
         out[~known] = 0.0
         return out.astype(np.float32)
 
     def fighter_rows_v14(self, rows):
-        """float32 [N, KB_PER_FIGHTER_V14 (34)]: plain-Python twin of `fighter_v14` (exact parity for live_v14)."""
+        """float32 [N, KB_PER_FIGHTER_V14 (38)]: plain-Python twin of `fighter_v14` (exact parity for live_v14)."""
         out = []
+        pr_get = _PROXY_ATK_PY_V14.get
         for valid, char, action, seq, pose, sub, sub_exact, ef, use_ext in rows:
             r = self._row_of_key.get((char << 48) | (action << 32) | (seq << 16) | pose) if valid else None
             if r is None:
@@ -391,13 +427,24 @@ class GameKnowledge:
             atk = r[P_ATK] != 0
             nxt = r[P_NEXT]
             ff, af = r[P_FFLAGS], r[P_AFLAGS]
+            pr = pr_get((int(char) << 16) | int(action))
+            if pr is None:
+                p0 = p1 = p2 = p3 = 0.0
+            else:
+                p0, st_f, p2, p3 = pr
+                if int(seq) == 0:
+                    rem = (st_f - t) / 60.0
+                    p1 = 0.0 if rem < 0.0 else (1.0 if rem > 1.0 else rem)
+                else:
+                    p1 = 0.0
             out.append([
                 1.0, float(ext_ok or bool(sub_exact)), float(atk), float(atk or nxt >= 0),
                 min(max((nxt - t) / 60.0, 0.0), 2.0) if (not atk and nxt >= 0) else 0.0,
                 min(max((r[P_RUN_END] - t) / 30.0, 0.0), 2.0) if atk else 0.0,
                 0.0 if loop else min(max((total - t) / 60.0, 0.0), 2.0),
                 float(loop),
-            ] + [float((ff & m) != 0) for m in FIGHTER_FFLAG_MASKS_V14] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS])
+            ] + [float((ff & m) != 0) for m in FIGHTER_FFLAG_MASKS_V14] + [float(af >> b & 1) for b in FIGHTER_AFLAG_BITS]
+                + [p0, p1, p2, p3])
         return np.asarray(out, dtype=np.float64).astype(np.float32).reshape(-1, KB_PER_FIGHTER_V14)
 
     def pose_seq_remaining(self, char: int, action: int, sequence: int, pose: int, sub: int = 0) -> int:

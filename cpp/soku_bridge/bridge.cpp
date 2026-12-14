@@ -334,11 +334,11 @@ unsigned extObjects(BYTE*& w,const BYTE* player,u16& total,unsigned cap=extObjCa
  auto* node=rd<const BYTE*>(head,0);
  for(unsigned i=0;i<size&&node&&node!=head&&total<65535;i++,node=rd<const BYTE*>(node,0)){
   ++total;if(sent>=cap)continue;
-  ++sent;ExtObj e{};auto* o=rd<const BYTE*>(node,8);ExtBoxes b;
+  ++sent;ExtObjV3 e{};auto* o=rd<const BYTE*>(node,8);ExtBoxes b;
   if(o){
    e.id=u32(reinterpret_cast<uintptr_t>(o));
    e.x=rd<u32>(o,0xEC);e.y=rd<u32>(o,0xF0);e.vx=rd<u32>(o,0xF4);e.vy=rd<u32>(o,0xF8);e.dir=rd<i8>(o,0x104);
-   e.action=rd<u16>(o,0x13C);e.frame=rd<u32>(o,0x144);
+   e.action=rd<u16>(o,0x13C);e.sequence=rd<u16>(o,0x13E);e.pose=rd<u16>(o,0x140);e.frame=rd<u32>(o,0x144);
    if(auto* fd=rd<const BYTE*>(o,0x150)){e.image=rd<u32>(fd,0x0A);e.fflags=rd<u32>(fd,0x4C);e.aflags=rd<u32>(fd,0x50);}
    e.hp=rd<i16>(o,0x184);e.hitstop=rd<i16>(o,0x196);e.active=rd<u32>(o,0x34C)!=0;
    extBoxes(o,b);e.nAttack=b.nAttack;e.nHurt=b.nHurt;e.hurtRot=b.hurtRot;e.attackRot=b.attackRot;
@@ -356,12 +356,12 @@ unsigned extObjects(BYTE*& w,const BYTE* player,u16& total,unsigned cap=extObjCa
  return sent;
 }
 // Worst-case size of an extension body (without the packet header, including optional ExtPlayerV14[2]).
-constexpr size_t extBodyMax=sizeof(ExtHead)+2*sizeof(ExtPlayer)+2*extObjCap*(sizeof(ExtObj)+15*sizeof(ExtBox))+2*sizeof(ExtPlayerV14);
+constexpr size_t extBodyMax=sizeof(ExtHead)+2*sizeof(ExtPlayer)+2*extObjCap*(sizeof(ExtObjV3)+15*sizeof(ExtBox))+2*sizeof(ExtPlayerV14);
 // The extension body prefix (ExtHead, ExtPlayer[2], object records) of the game as it is now, into `out`;
 // at most `objCap` objects per player. Returns its length. Allocates nothing (also runs inside giuroll's callbacks).
 size_t buildExt(BYTE* out,S::BattleManager& bm,const S::KeyInput* const injected[2],unsigned objCap,u8 flags){
  ExtHead head{};ExtPlayer players[2]{};
- head.flags=u8(extObjV2|flags);                         // object records in the 56-byte v2 layout
+ head.flags=u8(extObjV2|extObjV3|flags);                // object records in the 60-byte v3 layout
  head.time=*reinterpret_cast<const u32*>(0x008985D8);  // SWRS_ADDR_TIMECOUNT
  head.stage=*reinterpret_cast<const u8*>(0x008971CE);  // SWRS_ADDR_STAGENUMBER, what the tool calls stage_number
  head.stage2=*reinterpret_cast<const u8*>(0x00899D0C); // SWRS_ADDR_STAGENUMBER2 (the tool never reads it)

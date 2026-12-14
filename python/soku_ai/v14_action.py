@@ -586,40 +586,20 @@ def cancellable_window_mask_batch(
     if card_id is None:
         return base_win
 
+    from . import card_legality_v14 as CL14
     from . import tables_v14 as T
 
     cid_a = np.broadcast_to(np.asarray(card_id, dtype=np.int64), act.shape)
     ch_a = np.zeros_like(act) if char is None else np.broadcast_to(np.asarray(char, dtype=np.int64), act.shape)
     cidx = T.card_index(ch_a, cid_a)
-    has_card = (cid_a >= 0) & (cid_a < T.NO_CARD)
-    valid_card = has_card & (cidx > 0)
-    guard_ok = T.CARD_USABLE_IN_GUARD_V14[cidx] != 0
-    invul_or_rev = (T.CARD_INVINCIBLE_V14[cidx] != 0) | (T.CARD_IS_REVERSAL_V14[cidx] != 0)
-    air_ok = T.CARD_HAS_AIR_ACT_V14[cidx] != 0
-    ground_ok = T.CARD_HAS_GROUND_ACT_V14[cidx] != 0
-    guard_only = guard_ok & (~ground_ok) & (~air_ok)
-    wu_ok = invul_or_rev & (~guard_only) & ground_ok
-    airborne = np.zeros_like(in_block) if y is None else (np.broadcast_to(np.asarray(y, dtype=np.float64), act.shape) > 0.0)
-    normal_ok = np.where(airborne, air_ok, ground_ok)
-    guard_ctx_ok = guard_ok & (in_right_gnd_block | ((act == 158) & (~airborne) & (cid_a == 12)))
-    ctx_ok = np.where(
-        in_block,
-        guard_ctx_ok | (can_act & normal_ok),
-        np.where(
-            in_wu,
-            wu_ok,
-            np.where(
-                can_act | hs_cancel | in_shot,
-                normal_ok,
-                np.where(in_jmp, air_ok, False),
-            ),
-        ),
-    )
-    res = valid_card & ctx_ok
-    if mv_active is not None:
-        mv_a = np.broadcast_to(np.asarray(mv_active, dtype=bool), act.shape)
-        res = np.where(mv_a, has_card & base_win, res)
-    return res
+    ff_a = np.zeros_like(act) if frame_flags is None else np.broadcast_to(np.asarray(frame_flags, dtype=np.int64), act.shape)
+    hs_a = np.zeros_like(act) if hitstop is None else np.broadcast_to(np.asarray(hitstop, dtype=np.int64), act.shape)
+    eok_a = np.zeros(act.shape, dtype=bool) if ext_ok is None else np.broadcast_to(np.asarray(ext_ok, dtype=bool), act.shape)
+    mv_a = np.zeros(act.shape, dtype=bool) if mv_active is None else np.broadcast_to(np.asarray(mv_active, dtype=bool), act.shape)
+    y_a = np.zeros(act.shape, dtype=np.float64) if y is None else np.broadcast_to(np.asarray(y, dtype=np.float64), act.shape)
+    return CL14.card_legality_np(
+        act, y_a, ff_a, hs_a, eok_a, cid_a, cidx, np.ones(act.shape, dtype=bool), mv_a, mv_front_only=False,
+    )["usable_now"]
 
 
 def _ego_dir_batch(kx, ky, face) -> np.ndarray:

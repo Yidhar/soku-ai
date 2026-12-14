@@ -38,6 +38,8 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from ingest_pro_replays import normalize_manifest_row  # noqa: E402
+from soku_ai import bc_v14_stream as ST14  # noqa: E402
+from soku_ai import protocol as W  # noqa: E402
 
 
 @dataclasses.dataclass
@@ -66,32 +68,74 @@ def build_chunk_specs(
     rated_src: Path | None = None,
     include_rated: bool = False,
     chunk_size: int = 1000,
+    split_manifest: Path | None = None,
 ) -> list[ChunkSpec]:
-    """Deterministically partition pro (and optional rated) manifests into `chunk_size` chunks."""
+    """Deterministically partition pro (and optional rated) manifests into `chunk_size` chunks.
+
+    When `split_manifest` is supplied, `(Train, Val)` cross-split matches (`role == 'drop'`)
+    are excluded cleanly and `'val'` matches are routed into dedicated `val_000..` chunks
+    separate from `pro_000..` / `rated_000..`.
+    """
     csize = max(1, int(chunk_size))
+    sm = ST14.load_split_manifest(split_manifest) if split_manifest is not None else None
     specs: list[ChunkSpec] = []
-    pro_rows = _load_rows(Path(pro_manifest))
-    for i in range(0, len(pro_rows), csize):
-        grp = pro_rows[i : i + csize]
-        specs.append(ChunkSpec(
-            name=f"pro_{i // csize:03d}",
-            kind="pro",
-            manifest_path=Path(pro_manifest),
-            src_root=Path(pro_src),
-            ids=[str(r["id"]) for r in grp],
-        ))
-    if include_rated and rated_manifest is not None and Path(rated_manifest).is_file():
-        rated_rows = _load_rows(Path(rated_manifest))
-        r_src = Path(rated_src) if rated_src is not None else Path(rated_manifest).parent / "raw"
-        for i in range(0, len(rated_rows), csize):
-            grp = rated_rows[i : i + csize]
+
+    def _emit_kind(rows: list[dict[str, Any]], *, manifest_p: Path, src_p: Path, train_prefix: str, val_prefix: str, train_kind: str) -> None:
+        if sm is None:
+            for i in range(0, len(rows), csize):
+                grp = rows[i : i + csize]
+                specs.append(ChunkSpec(
+                    name=f"{train_prefix}_{i // csize:03d}",
+                    kind=train_kind,
+                    manifest_path=manifest_p,
+                    src_root=src_p,
+                    ids=[str(r["id"]) for r in grp],
+                ))
+            return
+        train_rows: list[dict[str, Any]] = []
+        val_rows: list[dict[str, Any]] = []
+        dropped = 0
+        for r in rows:
+            role = ST14.match_split_role(r, split_manifest=sm)
+            if role == "train":
+                train_rows.append(r)
+            elif role == "val":
+                val_rows.append(r)
+            else:
+                dropped += 1
+        if dropped > 0:
+            print(f"[split] {train_kind}: train={len(train_rows)} val={len(val_rows)} drop={dropped}", flush=True)
+        for i in range(0, len(train_rows), csize):
+            grp = train_rows[i : i + csize]
             specs.append(ChunkSpec(
-                name=f"rated_{i // csize:03d}",
-                kind="rated",
-                manifest_path=Path(rated_manifest),
-                src_root=r_src,
+                name=f"{train_prefix}_{i // csize:03d}",
+                kind=train_kind,
+                manifest_path=manifest_p,
+                src_root=src_p,
                 ids=[str(r["id"]) for r in grp],
             ))
+        for i in range(0, len(val_rows), csize):
+            grp = val_rows[i : i + csize]
+            specs.append(ChunkSpec(
+                name=f"{val_prefix}_{i // csize:03d}",
+                kind=f"{train_kind}_val",
+                manifest_path=manifest_p,
+                src_root=src_p,
+                ids=[str(r["id"]) for r in grp],
+            ))
+
+    pro_rows = _load_rows(Path(pro_manifest))
+    _emit_kind(
+        pro_rows, manifest_p=Path(pro_manifest), src_p=Path(pro_src),
+        train_prefix="pro", val_prefix="val", train_kind="pro",
+    )
+    if include_rated and rated_manifest is not None and Path(rated_manifest).is_file():
+        rated_rows = _load_rows(Path(rated_manifest))
+        r_src = Path(rated_src) if rated_src is not None else Path(rated_manifest).parent
+        _emit_kind(
+            rated_rows, manifest_p=Path(rated_manifest), src_p=r_src,
+            train_prefix="rated", val_prefix="val_rated", train_kind="rated",
+        )
     return specs
 
 
@@ -335,7 +379,7 @@ def ensure_staged_manifests(stage_dir: Path, local_data_dir: Path, *, include_ra
             print(f"[stage] unpacking {r_tar} -> {local_data_dir}", flush=True)
             _unpack_tar_zst(r_tar, local_data_dir)
         rated_man = r_dir / "manifest.jsonl"
-        rated_src = r_dir / "raw"
+        rated_src = r_dir
 
     return pro_dir / "manifest.jsonl", pro_dir / "src", rated_man, rated_src
 
@@ -505,7 +549,12 @@ def write_hf_index(shared_root: Path, hf_repo: str | None) -> dict[str, Any]:
     """Scan `<shared>/blocks_zst/*/_DONE.json`, write `index.json`, and upload to HF `blocks/index.json`."""
     blocks_root = shared_root / "blocks_zst"
     done_files = sorted(blocks_root.glob("*/_DONE.json"))
-    entries = [json.loads(p.read_text(encoding="utf-8")) for p in done_files]
+    entries = []
+    for p in done_files:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        cname = str(rec.get("chunk", p.parent.name))
+        rec.setdefault("split", "val" if cname.startswith("val_") else "train")
+        entries.append(rec)
     index = dict(
         version="soku_v14_extcols_v2_index.1",
         total_blocks=len(entries),
@@ -596,6 +645,11 @@ def run_smoke(
     blk = Block(smoke_blk, mmap=True)
     v14_ok_sum = int(sum(int(blk.x.v14_ok[m["frame_start"] : m["frame_end"]].sum()) for m in blk.matches))
     assert v14_ok_sum > 0, "smoke failed: v14_ok sum == 0"
+    flags_arr = np.asarray(blk.x.flags, dtype=np.uint8)
+    assert bool(((flags_arr & W.EXT_OBJ_V3) != 0).any()), "smoke failed: missing EXT_OBJ_V3 flag in extracted frames"
+    assert hasattr(blk.x, "o_sequence") and hasattr(blk.x, "o_pose"), "smoke failed: missing ExtObjV3 o_sequence/o_pose columns"
+    st_meta = json.loads((smoke_blk / "stores_v14" / "stores_v14.json").read_text(encoding="utf-8"))
+    assert st_meta.get("version") == "stores_v14.2", f"unexpected stores version: {st_meta.get('version')}"
     # Verify stores_v14 parity on sample frames
     g = min(blk.n_frames, 32)
     idx = list(range(0, g, max(1, g // 8)))[:8]
@@ -619,7 +673,7 @@ def run_smoke(
     shutil.rmtree(smoke_blk, ignore_errors=True)
     shutil.rmtree(smoke_ring, ignore_errors=True)
     shutil.rmtree(smoke_out, ignore_errors=True)
-    out = dict(smoke=info, cv_prefixes=cv_prefixes, v14_ok_frames=v14_ok_sum, stores_max_diff=round(max_diff, 6), bc_5step=res)
+    out = dict(smoke=info, cv_prefixes=cv_prefixes, v14_ok_frames=v14_ok_sum, ext_obj_v3=True, stores_version=st_meta["version"], stores_max_diff=round(max_diff, 6), bc_5step=res)
     print(json.dumps(out, indent=2), flush=True)
     return out
 
@@ -638,6 +692,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-fail-rate", type=float, default=0.25)
     p.add_argument("--reclaim-stale", type=float, default=14400.0)
     p.add_argument("--include-rated", action="store_true")
+    p.add_argument("--split-manifest", type=Path, default=None, help="optional split_manifest_v14.json (defaults to <shared>/stage/split_manifest_v14.json if present)")
     p.add_argument("--chunks", nargs="+", default=None, help="optional explicit chunk names to process")
     p.add_argument("--seed", type=int, default=14)
     p.add_argument("--smoke", type=int, default=0, help="run N-match smoke gate and exit")
@@ -666,12 +721,18 @@ def main(argv=None) -> int:
     pro_man, pro_src, rated_man, rated_src = ensure_staged_manifests(
         stage_dir, a.local_data_dir, include_rated=bool(a.include_rated),
     )
+    sm_path = a.split_manifest
+    if sm_path is None:
+        cand_sm = stage_dir / "split_manifest_v14.json"
+        if cand_sm.is_file():
+            sm_path = cand_sm
     specs = build_chunk_specs(
         pro_man, pro_src,
         rated_manifest=rated_man,
         rated_src=rated_src,
         include_rated=bool(a.include_rated),
         chunk_size=a.chunk_size,
+        split_manifest=sm_path,
     )
     if a.chunks:
         want = set(a.chunks)

@@ -31,6 +31,7 @@ float32), so both paths evaluate the same integers.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 import math
 from pathlib import Path
@@ -71,6 +72,119 @@ FC_VIS, FC_ACT, FC_SEQ, FC_POSE, FC_FRAME, FC_TS, FC_LV0 = range(7)
 FC_DIM = FC_LV0 + 5
 TS_MAX = 120
 LV_MAX = 6
+
+
+@lru_cache(maxsize=8)
+def _reisen_847_lut(device):
+    """Owner seq 0, final five animation frames before first box (game_knowledge_v2, char 10).
+    Each row is [owner pose, expected clone image, clone frame flags]. Only observed normals.
+    """
+    lut = np.full((31, 24, 3), -1, dtype=np.int64)
+    lut[300 - 300, 1:6] = [[1, 86, 1], [2, 87, 1], [3, 88, 1], [4, 89, 1], [4, 89, 1]]
+    lut[301 - 300, 6:11] = [[3, 94, 65], [4, 95, 65], [4, 95, 65], [5, 96, 65], [5, 96, 65]]
+    lut[302 - 300, 8:13] = [[2, 129, 65], [2, 129, 65], [2, 129, 65], [2, 129, 65], [2, 129, 65]]
+    lut[303 - 300, 1:6] = [[0, 538, 2], [0, 538, 2], [1, 124, 2], [1, 124, 2], [1, 124, 2]]
+    lut[304 - 300, 5:10] = [[2, 167, 66], [2, 167, 66], [2, 167, 66], [3, 168, 66], [3, 168, 66]]
+    lut[305 - 300, 7:12] = [[2, 102, 65], [3, 103, 65], [3, 103, 65], [4, 104, 65], [4, 104, 65]]
+    lut[306 - 300, 3:8] = [[1, 140, 68], [2, 141, 68], [2, 141, 68], [3, 142, 68], [3, 142, 68]]
+    lut[307 - 300, 8:13] = [[4, 179, 68], [4, 179, 68], [4, 179, 68], [5, 180, 68], [5, 180, 68]]
+    lut[308 - 300, 19:24] = [[8, 151, 68], [8, 151, 68], [9, 152, 68], [9, 152, 68], [9, 152, 68]]
+    lut[309 - 300, 5:10] = [[2, 158, 68], [3, 159, 68], [4, 160, 68], [5, 161, 68], [5, 161, 68]]
+    lut[320 - 300, 2:7] = [[2, 87, 1], [2, 87, 1], [3, 88, 1], [4, 89, 1], [4, 89, 1]]
+    lut[321 - 300, 3:8] = [[1, 93, 65], [2, 94, 65], [2, 94, 65], [3, 95, 65], [3, 95, 65]]
+    lut[322 - 300, 9:14] = [[2, 102, 65], [3, 103, 65], [3, 103, 65], [4, 104, 65], [4, 104, 65]]
+    lut[330 - 300, 1:6] = [[1, 86, 1], [2, 87, 1], [3, 88, 1], [4, 89, 1], [4, 89, 1]]
+    if device is None:
+        return lut
+    import torch
+    return torch.as_tensor(lut, device=device)
+
+
+def _reisen_847(candidate, action, seq, pose, age, img, frame, flags, attack_flags, limit):
+    """No 41-frame timer. A fresh clone mirrors its owner, with collision limit zero even before contact."""
+    cpu = isinstance(action, np.ndarray)
+    if cpu and not candidate.any():
+        return candidate
+    lut = _reisen_847_lut(None if cpu else action.device)
+    ref = lut[action.clip(300, 330) - 300, age.clip(0, 23)]
+    return (
+        candidate & (action >= 300) & (action <= 330) & (seq == 0) & (age >= 0) & (age < 24)
+        & (frame == 0) & (limit == 0) & (attack_flags == 0)
+        & (pose == ref[:, 0]) & (img == ref[:, 1]) & (flags == ref[:, 2])
+    )
+
+
+def proxy_windups(raw, own, char, act, image, frame, flags, attack_flags, owner):
+    """Exact observable melee proxy windup predicate ported from production V13."""
+    action, seq, pose = owner[:, FC_ACT], owner[:, FC_SEQ], owner[:, FC_POSE]
+    age = owner[:, FC_FRAME]
+    img = image & 0xFFFF
+    alice = (char == 3) & (act == 849)
+    patch = (char == 4) & (act == 848) & (action == 309)
+    suwa = (char == 19) & (act == 989) & ((action == 303) | (action == 304))
+    alice = alice & ((action == 301) | (action == 302) | (action == 304) | (action == 307))
+    coll, limit = raw[:, 8], raw[:, 9]
+    managed = (~own & (owner[:, FC_VIS] != 0) & (raw[:, 7] == 0) & (coll >= 0)
+               & (alice | patch | suwa))
+    eligible = managed & (raw[:, 6] != 0) & (coll == 0)
+    start = (frame >= 1) & (frame <= 5)
+    first = (frame == 1) | (frame == 2)
+    jab = ((action == 301) & (seq == 0) & (limit == 0)
+           & (((img == 314) & first & (pose == 2) & ((age == 6) | (age == 7)))
+              | ((img == 316) & ((frame == 0) | (frame == 1)) & ((pose == 2) | (pose == 3))
+                 & ((age == 8) | (age == 9)))))
+    lunge = (((seq == 0) & ((pose == 3) | (pose == 4)) & ((action == 302) | (action == 307)))
+             | ((action == 302) & (seq == 1) & ((pose == 1) | (pose == 2))))
+    low = ((action == 304) & (seq == 0) & (pose >= 4) & (pose <= 6)
+           & ((first & (img == 314)) | ((frame >= 3) & (img == 316))))
+    doll = (alice & (flags == 0) & (attack_flags == 0x42000E)
+            & (jab | ((limit == 1) & start & ((lunge & (img == 294)) | low))))
+    book = (patch & (seq == 0) & ((pose == 4) | (pose == 5)) & (limit == 0)
+            & (frame >= 1) & (frame <= 3) & (img == frame + 617)
+            & (flags == 0) & (attack_flags == 9230))
+    frog_a = ((action == 303) & (pose == 5) & first & (img == 178)
+              & (flags == 0x1000000) & (attack_flags == 197644))
+    frog_b = ((action == 304) & ((pose == 5) | (pose == 6)) & (flags == 0) & (attack_flags == 0)
+              & ((first & (img == frame + 672)) | (((frame == 3) | (frame == 4)) & (img == 675))))
+    frog = suwa & (seq == 0) & (limit == 1) & (frog_a | frog_b)
+    return managed, eligible & (doll | book | frog)
+
+
+def refine_proxy_triggers(
+    trig, raw, own, char, act, image, frame, flags, attack_flags, owner,
+    *, xp=np, seq_resolved=None,
+):
+    """Refine V14 trigger tensor [E, 8] (`armed, eta, 6 kind bits`) using proxy_windups; returns `managed` mask.
+
+    When `seq_resolved` is provided (exact ExtObjV3 sequenceId known for a row), rows with exact engine
+    sequence phase keep their exact `seq_resolved` trigger value while still remaining in `managed` if
+    unarmed companion FX so stale `act3`/`kn4`/`persistent_pe` cannot admit companion clones into PE.
+    """
+    managed, armed = proxy_windups(raw, own, char, act, image, frame, flags, attack_flags, owner)
+    override = managed if seq_resolved is None else (managed & ~seq_resolved)
+    if (xp is np and not np.any(managed)) or not len(raw):
+        return managed
+    trig[:, 0] = xp.where(override, armed, trig[:, 0])
+    trig[:, 1] = xp.where(override, 0.0, trig[:, 1])
+    arm_ov = armed & override
+    trig[:, 2:] = xp.where(arm_ov[:, None], 0.0, trig[:, 2:])
+    k = 2 + round(TRIGGER_KIND["owner"] * 5)
+    trig[:, k] = xp.where(arm_ov, 1.0, trig[:, k])
+    return managed
+
+
+def proxy_admission(own, live, act3, kn, trig, managed=None, active=None):
+    """Exclude filtered companion/FX proxies (`managed & ~armed`) from stale act3/kn4 PE admission."""
+    forecast = (act3[:, 1] > 0.5) | (kn[:, 2] > 0.5)
+    if managed is not None:
+        forecast = forecast & ~managed
+    eta_hot = trig[:, 1] > 0.0
+    if active is not None:
+        eta_hot = eta_hot & (active != 0)
+    if managed is not None:
+        eta_hot = eta_hot & ~managed
+    trig_hot = (trig[:, 0] > 0.5) | eta_hot
+    return ~own & (live | forecast | trig_hot)
 
 
 def _ranges(lst):
@@ -150,6 +264,16 @@ class TriggerRules:
                 if ph.get("s") == "A":
                     anim_pairs.add((add(ph, cls), ch))
         self._seq_phase = seq_phase
+        if seq_phase:
+            s_keys = sorted((ch << 32) | (ac << 16) | sq for (ch, ac, sq) in seq_phase)
+            self._seq3_keys = np.asarray(s_keys, dtype=np.int64)
+            self._seq3_phase = np.asarray(
+                [seq_phase[(k >> 32, (k >> 16) & 0xFFFF, k & 0xFFFF)] for k in s_keys],
+                dtype=np.int64,
+            )
+        else:
+            self._seq3_keys = np.zeros(0, dtype=np.int64)
+            self._seq3_phase = np.zeros(0, dtype=np.int64)
         o = np.argsort(rule_keys)
         self.rule_keys = np.asarray(rule_keys, dtype=np.int64)[o]
         self.rule_default = np.asarray(rule_default, dtype=np.int64)[o]
@@ -294,9 +418,12 @@ class TriggerRules:
         self._any_lv = bool((self.p_tlv[:, 0] >= 0).any())
 
     # -- phase of each object ----------------------------------------------------------------------------
-    def phase_ids(self, raw):
-        """int64 [E]: phase id of each OBJ_RAW_COLS row (0: no rule / not matched): the agreed phase of its
-        candidate poses (image, frame counter, then flags), else its kind's default phase."""
+    def phase_ids(self, raw, o_seq=None, return_seq_resolved: bool = False):
+        """int64 [E]: phase id of each OBJ_RAW_COLS row (0: no rule / not matched).
+
+        When `o_seq` (ExtObjV3 engine sequenceId, `-1` for legacy) is supplied, rows with `o_seq >= 0`
+        present in `(char, act, o_seq)` bypass image/frame ambiguity directly via `_seq3_keys`.
+        """
         kn = self.kn
         ch, act, img, fr = raw[:, 1], raw[:, 2], raw[:, 3], raw[:, 4]
         gk = (ch << 40) | (act << 20) | (img & 0xFFFF)
@@ -304,11 +431,24 @@ class TriggerRules:
         np.minimum(gi, len(kn._gkeys) - 1, out=gi)
         ph = np.where(kn._gkeys[gi] == gk, self._g_const[gi], -1)
         ph[raw[:, 0] == 0] = 0
-        sp = ph < 0
+
+        seq_hit = np.zeros(len(raw), dtype=bool)
+        if o_seq is not None and len(self._seq3_keys) > 0:
+            sq_a = np.asarray(o_seq, dtype=np.int64)
+            has_sq = (raw[:, 0] != 0) & (sq_a >= 0) & (sq_a < 65536)
+            if has_sq.any():
+                k3 = (ch << 32) | (act << 16) | np.clip(sq_a, 0, 65535)
+                si = np.searchsorted(self._seq3_keys, k3)
+                si_c = np.minimum(si, len(self._seq3_keys) - 1)
+                seq_hit = has_sq & (self._seq3_keys[si_c] == k3)
+                if seq_hit.any():
+                    ph[seq_hit] = self._seq3_phase[si_c[seq_hit]]
+
+        sp = (ph < 0) & (~seq_hit)
         if sp.any():
             i = np.nonzero(sp)[0]
             ph[i] = self._resolve(ph[i], gi[i], raw[i])
-        return ph
+        return (ph, seq_hit) if return_seq_resolved else ph
 
     def phases(self, ch, act, img, fr, ff, af):
         """`phase_ids` from separate columns (all objects matched)."""
@@ -375,15 +515,13 @@ class TriggerRules:
         object positions."""
         return self.evaluate_ctx(raw, (F, Fxy, io, iop, oxy))
 
-    def evaluate_ctx(self, raw, ctx):
-        """`evaluate` with ctx = the tuple (F, Fxy, io, iop, oxy), or a function (raw, need_pos) -> that tuple,
-        called only when an object's phase needs the fighters (oxy may then be None unless need_pos: only the
-        distance phases read positions)."""
+    def evaluate_ctx(self, raw, ctx, o_seq=None, return_seq_resolved: bool = False):
+        """`evaluate` with ctx = the tuple (F, Fxy, io, iop, oxy), or a function (raw, need_pos) -> that tuple."""
         E = raw.shape[0]
         out = np.zeros((E, TRIG_DIM), dtype=np.float32)
         if E == 0:
-            return out
-        ph = self.phase_ids(raw)
+            return (out, np.zeros(0, dtype=bool)) if return_seq_resolved else out
+        ph, seq_hit = self.phase_ids(raw, o_seq=o_seq, return_seq_resolved=True)
         armed = self._p_live[ph] + self._p_auto[ph] * (raw[:, 5] > 0)
         cond = self._p_cond[ph]
         if cond.any():
@@ -401,7 +539,7 @@ class TriggerRules:
             out[:, 1] = np.minimum(eta * (1.0 / ETA_FRAMES), ETA_MAX)
         out[:, 0] = armed
         out[:, 2] = self.p_kind[ph]
-        return out
+        return (out, seq_hit) if return_seq_resolved else out
 
     def _level(self, ph, F, own):
         return np.clip(F[own, FC_LV0 + self.p_slot[ph]], 0, 4)

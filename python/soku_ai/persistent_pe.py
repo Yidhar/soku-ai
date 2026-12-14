@@ -178,12 +178,11 @@ def _carrier_match_mask(raw, char, act, image, setting, frame, ff, af, hurt):
         | ((char == 16) & (act == 802))
         | ((char == 18) & (act == 821))
     )
-    # Alice 3|849 (Shanghai melee doll) startup covering 100% of 301/302/304/307/408/418:
-    #   - 301/302/304/307/408: im in {294, 314, 315, 316}, limit in {0, 1}, ff == 0, af == 0x42000E, hurt == 0, frame <= 8
-    #   - 418 (66C drill):     im in {322, 323, 324, 325}, limit == 0, ff in {0, 0x42}, af == 0x404, hurt == 0, frame <= 20
-    # Strictly excludes decorative sparks (im=196, im=195) and anchor (im=360).
+    # Alice 3|849 (Shanghai melee doll): 408/418 stay in persistent_pe;
+    # 301/302/304/307 melee doll windups are handled by proxy_windups / ExtObjV3 o_sequence and excluded via `~managed`
+    # in extra_mask so companion dolls NEVER enter PE while Alice 408 (`managed=False`) still works.
     shanghai = (char == 3) & (act == 849) & (hurt == 0) & (
-        ((ff == 0) & (af == 0x42000E) & (zero | first)
+        ((ff == 0) & (af == 0x42000E) & (limit <= 1)
          & ((im == 294) | (im == 314) | (im == 315) | (im == 316)) & (frame <= 8))
         | (((ff == 0) | (ff == 0x42)) & (af == 0x404) & zero
            & ((im == 322) | (im == 323) | (im == 324) | (im == 325)) & (frame <= 20))
@@ -274,13 +273,15 @@ def _carrier_match_mask(raw, char, act, image, setting, frame, ff, af, hurt):
     return ((ct == 0) & hit) | reisen_clone | suwako_codebox
 
 
-def extra_mask(own, raw, char, act, image, old, setting, frame=None, ff=None, af=None, hurt=None):
+def extra_mask(own, raw, char, act, image, old, setting, frame=None, ff=None, af=None, hurt=None, managed=None):
     """Same boolean algebra on numpy and torch arrays (dtype widened before call on device pipeline).
-    No ID-only alias across owners; no future lookahead."""
+    No ID-only alias across owners; no future lookahead; managed proxy windups are never re-admitted."""
     mode(setting)
     if setting == "off":
         return old & ~old
     eligible = (~own & ~old & (raw[:, 6] != 0) & (raw[:, 7] == 0))
+    if managed is not None:
+        eligible = eligible & ~managed
     return eligible & _carrier_match_mask(raw, char, act, image, setting, frame, ff, af, hurt)
 
 
@@ -346,7 +347,7 @@ def _carrier_match_one(
     if (char, act) in COLLISION_ONLY:
         return True
     if char == 3 and act == 849 and hurt == 0:
-        if (ff == 0 and af == 0x42000E and limit in (0, 1) and im in (294, 314, 315, 316) and frame <= 8):
+        if (ff == 0 and af == 0x42000E and limit <= 1 and im in (294, 314, 315, 316) and frame <= 8):
             return True
         if (ff in (0, 0x42) and af == 0x404 and limit == 0 and im in (322, 323, 324, 325) and frame <= 20):
             return True
@@ -447,10 +448,10 @@ def _carrier_match_one(
 def extra_one(
     own: bool, active: int, n_attack: int, ct: int, limit: int,
     char: int, act: int, image: int, old: bool, setting: str,
-    frame: int = 0, ff: int = 0, af: int = 0, hurt: int = 0,
+    frame: int = 0, ff: int = 0, af: int = 0, hurt: int = 0, managed: bool = False,
 ) -> bool:
     """Plain-Python scalar twin of `extra_mask` for fast live_v14 object filtering (exact parity)."""
-    if setting == "off" or own or old or active == 0 or n_attack != 0:
+    if setting == "off" or own or old or managed or active == 0 or n_attack != 0:
         return False
     if setting not in _ACTIVE_MODES:
         raise ValueError(f"invalid persistent_pe mode {setting!r}")
@@ -470,14 +471,18 @@ def own_setup_one(
     return _carrier_match_one(ct, limit, char, act, image, setting, frame, ff, af, hurt)
 
 
-def admit(samp, edge, old, extra, n, cap, xp=np):
+def admit(samp, edge, old, extra, n, cap, xp=np, tier=None):
     """Return selected PE mask and stable order key. Legacy entries always win.
+    When `tier` is provided, sorts by `(samp, extra, tier, edge)` so live (0) > armed_proxy (1) > forecast (2).
     Unselected extras remain eligible for the normal PB draw."""
     if xp is np:
-        if not extra.any():
+        if tier is None and not extra.any():
             return old, edge
         idx = np.flatnonzero(old | extra)
-        order = idx[np.lexsort((edge[idx], extra[idx], samp[idx]))]
+        if not len(idx):
+            return old, edge
+        keys = (edge[idx], extra[idx], samp[idx]) if tier is None else (edge[idx], tier[idx], extra[idx], samp[idx])
+        order = idx[np.lexsort(keys)]
         group = samp[order]
         pos = np.arange(len(order)) - np.searchsorted(group, group, side="left")
         selected = old.copy()
@@ -487,12 +492,14 @@ def admit(samp, edge, old, extra, n, cap, xp=np):
             return old, edge
         idx = xp.nonzero(old | extra, as_tuple=True)[0]
         order = idx[xp.argsort(edge[idx], stable=True)]
+        if tier is not None:
+            order = order[xp.argsort(tier[order].long(), stable=True)]
         order = order[xp.argsort(extra[order].long(), stable=True)]
         order = order[xp.argsort(samp[order], stable=True)]
         group = samp[order]
         pos = xp.arange(len(order), device=edge.device) - xp.searchsorted(group, group, right=False)
         selected = old.clone()
         rank = xp.zeros_like(edge)
-    selected[order] = old[order] | (pos < cap)
+    selected[order] = old[order] | (~old[order] & (pos < cap))
     rank[order] = pos if xp is np else pos.to(edge.dtype)
     return selected, rank
