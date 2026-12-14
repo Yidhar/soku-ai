@@ -35,29 +35,14 @@ SSH_KEY_WIN = r"C:\Users\yidhar\.ssh\id_rsa"
 
 
 def _run_wsl_bash(script: str, *, timeout: float = 120.0) -> str:
-    if os.name == "nt":
-        proc = subprocess.run(
-            ["wsl", "--", "bash", "-s"],
-            input=script,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            encoding="utf-8",
-            errors="replace",
-        )
-    else:
-        proc = subprocess.run(
-            ["bash", "-s"],
-            input=script,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            encoding="utf-8",
-            errors="replace",
-        )
+    payload = script.replace("\r\n", "\n").encode("utf-8")
+    cmd = ["wsl", "--", "bash", "-s"] if os.name == "nt" else ["bash", "-s"]
+    proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=timeout)
+    out_s = proc.stdout.decode("utf-8", errors="replace")
+    err_s = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
-        raise RuntimeError(f"nebius command failed (rc={proc.returncode}):\n{proc.stderr or proc.stdout}")
-    return proc.stdout
+        raise RuntimeError(f"nebius command failed (rc={proc.returncode}):\n{err_s or out_s}")
+    return out_s
 
 
 def nebius_cmd(
