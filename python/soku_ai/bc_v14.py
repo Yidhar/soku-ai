@@ -1833,3 +1833,88 @@ def train_bc_v14(
         result["checkpoint"] = str(out_path)
 
     return result
+
+
+def main(argv=None) -> int:
+    """CLI entrypoint for streaming V14 Config C BC pretraining (`python -m soku_ai.bc_v14`)."""
+    import argparse
+    import json
+    from .bc_v14_stream import train_bc_v14_stream
+
+    p = argparse.ArgumentParser(description="Train V14 Config C BC actor with RollingBlockRing streaming.")
+    p.add_argument("--blocks", required=True, nargs="+", help="block directory or parent of blocks (raw or .npy.zst)")
+    p.add_argument("--out", required=True, type=Path, help="checkpoint and metrics output directory")
+    p.add_argument("--ring-dir", type=Path, default=None, help="local directory for unpacked rolling ring")
+    p.add_argument("--ring-blocks", type=int, default=12)
+    p.add_argument("--rotate-every", type=int, default=500)
+    p.add_argument("--steps", type=int, default=130_000)
+    p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--chunk", type=int, default=CHUNK_BC_V14)
+    p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--warmup", type=int, default=2000)
+    p.add_argument("--min-lr", type=float, default=1e-5)
+    p.add_argument("--weight-decay", type=float, default=1e-2)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--h-dropout", type=float, default=0.25)
+    p.add_argument("--onset-weight", type=float, default=MAX_ONSET_WEIGHT)
+    p.add_argument("--bf16", action="store_true")
+    p.add_argument("--compile", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--save-every", type=int, default=1000)
+    p.add_argument("--save-minutes", type=float, default=15.0)
+    p.add_argument("--val-every", type=int, default=2000)
+    p.add_argument("--val-batches", type=int, default=40)
+    p.add_argument("--val-frac", type=float, default=0.05)
+    p.add_argument("--seed", type=int, default=14)
+    p.add_argument("--calibrate-final", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--d", type=int, default=None)
+    p.add_argument("--ff", type=int, default=None)
+    p.add_argument("--d-fuse", type=int, default=None)
+    p.add_argument("--d-slow", type=int, default=None)
+    p.add_argument("--d-skip", type=int, default=None)
+    p.add_argument("--device", default=None)
+    a = p.parse_args(argv)
+
+    summary = train_bc_v14_stream(
+        blocks_dir=a.blocks if len(a.blocks) > 1 else a.blocks[0],
+        out_dir=a.out,
+        ring_dir=a.ring_dir,
+        ring_blocks=a.ring_blocks,
+        rotate_every=a.rotate_every,
+        steps=a.steps,
+        batch_size=a.batch,
+        chunk=a.chunk,
+        num_workers=a.workers,
+        lr=a.lr,
+        warmup=a.warmup,
+        min_lr=a.min_lr,
+        weight_decay=a.weight_decay,
+        grad_clip=a.grad_clip,
+        h_dropout=a.h_dropout,
+        base_onset_weight=a.onset_weight,
+        bf16=a.bf16,
+        compile_model=a.compile,
+        resume=a.resume,
+        save_every=a.save_every,
+        save_minutes=a.save_minutes,
+        val_every=a.val_every,
+        val_batches=a.val_batches,
+        val_frac=a.val_frac,
+        seed=a.seed,
+        calibrate_final=a.calibrate_final,
+        d=a.d,
+        ff=a.ff,
+        d_fuse=a.d_fuse,
+        d_slow=a.d_slow,
+        d_skip=a.d_skip,
+        device=a.device,
+    )
+    print(json.dumps(summary, indent=2, default=str), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())
+

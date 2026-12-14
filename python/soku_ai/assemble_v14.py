@@ -28,6 +28,8 @@ Strict Actor vs CTDE Critic separation:
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from . import persistent_pe as PPE
@@ -1023,7 +1025,9 @@ def _empty_pools_v14(N):
     )
 
 
-def _object_knowledge_v14(of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr=None):
+def _object_knowledge_v14(
+    of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr=None, *, pre_kn4=None, pre_act3=None,
+):
     """(kn [E, 4], act3 [E, 3], trig [E, 2+6]) using V14 trigger_rules_v14() (fixed Reisen 10|847)."""
     from .model_v12 import OBJ_RAW_COLS, object_activation
     from .object_triggers import FC_DIM, trigger_rules_v14
@@ -1044,8 +1048,16 @@ def _object_knowledge_v14(of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr
     ff_a = o("frame_flags")
     af_a = o("attack_flags")
 
-    act3 = object_activation(m, ochar, act_a, fr_a, na_a).astype(np.float64)
-    kn4 = kn.objects(m, ochar, act_a, img_a, fr_a, ff_a, af_a).astype(np.float64)
+    act3 = (
+        object_activation(m, ochar, act_a, fr_a, na_a).astype(np.float64)
+        if pre_act3 is None
+        else np.asarray(pre_act3, dtype=np.float64)
+    )
+    kn4 = (
+        kn.objects(m, ochar, act_a, img_a, fr_a, ff_a, af_a).astype(np.float64)
+        if pre_kn4 is None
+        else np.asarray(pre_kn4, dtype=np.float64)
+    )
 
     rawv12 = np.stack((
         np.ones(E, np.int64), ochar, act_a, img_a, fr_a, na_a,
@@ -1089,6 +1101,8 @@ def object_section_v14(
     tr=None,
     opp_xy=None,
     opp_known=None,
+    pre_kn4=None,
+    pre_act3=None,
 ):
     """V14 object tokens [OBJ_DIM=69], PE(24)/PB(32) pools, scaled threat radar, and 5-dim causal own-setup summary."""
     mx, my = me4[:, 0], me4[:, 1]
@@ -1100,6 +1114,10 @@ def object_section_v14(
             a[keep] for a in (samp, own, oside, raw, rot_edges, ochar, oxyv, geo)
         )
         of = {k: v[keep] for k, v in of.items()}
+        if pre_kn4 is not None:
+            pre_kn4 = pre_kn4[keep]
+        if pre_act3 is not None:
+            pre_act3 = pre_act3[keep]
 
     o = lambda n: of[n]
     af_o = o("attack_flags") & 0xFFFFFFFF
@@ -1144,7 +1162,10 @@ def object_section_v14(
 
     ct = TH.contact_inputs(raw)
     kn_obj = knowledge() if kn is None else kn
-    kn4, act3, trig = _object_knowledge_v14(of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn_obj, tr=tr)
+    kn4, act3, trig = _object_knowledge_v14(
+        of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn_obj, tr=tr,
+        pre_kn4=pre_kn4, pre_act3=pre_act3,
+    )
 
     gs = geo.copy()
     gs[:, 1] /= X_MAX
@@ -1317,7 +1338,46 @@ def _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=None, op_eff
 
 # ---- Shared core assembly (actor-fair vs CTDE critic) ---------------------------------------------------------
 
+def _stores_v14(block):
+    """Lazily open precomputed `<block.root>/stores_v14` mmap arrays when completed, else None."""
+    cached = getattr(block, "_stores_v14", None)
+    if cached is not None:
+        return cached or None
+    root = getattr(block, "root", None)
+    if root is None:
+        try:
+            block._stores_v14 = False
+        except Exception:
+            pass
+        return None
+    sdir = Path(root) / "stores_v14"
+    if not (sdir / "stores_v14.json").exists():
+        try:
+            block._stores_v14 = False
+        except Exception:
+            pass
+        return None
+    stores = {}
+    for key, fname in (
+        ("opp_prof", "opp_prof_v14.npy"),
+        ("pub_cards", "pub_cards_v14.npy"),
+        ("obj_kn4", "obj_kn4.npy"),
+        ("obj_act3", "obj_act3.npy"),
+    ):
+        p = sdir / fname
+        if p.exists():
+            stores[key] = np.load(p, mmap_mode="r")
+    try:
+        block._stores_v14 = stores or False
+    except Exception:
+        pass
+    return stores or None
+
+
 def _lookup_per_match_profile(block, g, sides):
+    st = _stores_v14(block)
+    if st is not None and "opp_prof" in st:
+        return np.asarray(st["opp_prof"][g, sides], dtype=np.float32)
     N = len(g)
     out = np.zeros((N, OPP_PROFILE_DIM), dtype=np.float32)
     km = block.match_of(g)
@@ -1330,6 +1390,9 @@ def _lookup_per_match_profile(block, g, sides):
 
 
 def _lookup_per_match_pub_cards(block, g, sides):
+    st = _stores_v14(block)
+    if st is not None and "pub_cards" in st:
+        return np.asarray(st["pub_cards"][g, sides], dtype=np.float32)
     N = len(g)
     out = np.zeros((N, 4), dtype=np.float32)
     km = block.match_of(g)
@@ -1522,10 +1585,14 @@ def _assemble_core(
     F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=me_eff_sk, op_eff_sk=op_eff_sk)
     me4 = np.stack((mx, my, mvx, mvy), 1)
     opp_xy = np.stack((ox, oy), 1)
+    st_v14 = _stores_v14(block)
+    pre_kn4 = st_v14["obj_kn4"][orow] if (st_v14 is not None and "obj_kn4" in st_v14 and len(orow)) else None
+    pre_act3 = st_v14["obj_act3"][orow] if (st_v14 is not None and "obj_act3" in st_v14 and len(orow)) else None
     radar_s, pools, own_sum = object_section_v14(
         of, raw, rot_edges, ochar, oxyv, samp, own, oside, F_ctx, Fxy, me4, face, N,
         drop_enemy_px=drop_enemy_px, persistent_pe="v14_all",
         opp_xy=opp_xy, opp_known=opp_known,
+        pre_kn4=pre_kn4, pre_act3=pre_act3,
     )
 
     if opp_prev_ok is None:

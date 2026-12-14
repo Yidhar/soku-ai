@@ -1,0 +1,394 @@
+"""Offline tests for V14 cloud extraction, stores_v14 parity, RollingBlockRing, and bc_v14_stream resume."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import build_cache_blocks as BCB  # noqa: E402
+import build_v14_stores as BVS  # noqa: E402
+import cloud_extract_v14 as CEX  # noqa: E402
+import ingest_pro_replays as INGEST  # noqa: E402
+from soku_ai import assemble_v14 as AS14  # noqa: E402
+from soku_ai import bc_v14_stream as ST14  # noqa: E402
+from soku_ai import protocol as W  # noqa: E402
+from soku_ai.blocks_v13 import Block  # noqa: E402
+from soku_ai.wire_cache import CACHE_SCHEMA_VERSION  # noqa: E402
+
+
+def _make_on_disk_v14_block(bdir: Path, *, seed: int = 123) -> Path:
+    """Create a valid on-disk `extcols_v2` (RawWireCache + ext_* + v14) block with 2 matches & objects."""
+    bdir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+
+    F = 240  # Two matches of 120 frames each
+    m_ranges = [(0, 120), (120, 240)]
+    pids = [(1001, 2002), (3003, 4004)]
+
+    # RawWireCache arrays
+    frame_seq = np.concatenate([np.arange(1, 121, dtype=np.int32), np.arange(1, 121, dtype=np.int32)])
+    frame_meta = np.zeros((F, 9), dtype=np.int32)
+    frame_meta[:, 0] = 21  # CLEAR
+    frame_meta[:, 1] = 21
+    frame_meta[:, 5] = 2   # sub_mode == 2
+    for (f0, f1) in m_ranges:
+        # Playable segment [10..115) inside match
+        frame_meta[f0 + 10 : f0 + 115, 6] = 2   # active round state
+        frame_meta[f0 + 115 :, 7] = 2           # p1 wins at end of match
+
+    p_f32 = np.zeros((F, 2, 4), dtype=np.float32)
+    p_f32[:, 0, 0] = 480.0
+    p_f32[:, 1, 0] = 780.0
+    p_u16 = np.zeros((F, 2, 13), dtype=np.uint16)
+    p_u16[:, :, 0] = 0       # neutral action
+    p_u16[20:40, 0, 0] = 300
+    p_u16[50:65, 1, 0] = 50
+    p_u16[:, :, 4] = 1000    # spirit
+    p_cards = np.full((F, 2, 5), 0xFFFF, dtype=np.uint16)
+    p_cards[:, :, 0] = 200
+    p_cards[:, :, 1] = 100
+    p_i16 = np.full((F, 2, 3), 10000, dtype=np.int16)
+    p_i16[:, :, 1] = 0
+    p_i16[:, :, 2] = 0
+    # Slight HP change for hp60 / risk coverage
+    p_i16[45:, 1, 0] = 9200
+    p_i8 = np.zeros((F, 2, 7), dtype=np.int8)
+    p_i8[:, 0, 0] = 1
+    p_i8[:, 1, 0] = -1
+    p_i8[:120, 0, 1] = 0     # Reimu
+    p_i8[:120, 1, 1] = 5     # Youmu
+    p_i8[120:, 0, 1] = 18    # Utsuho
+    p_i8[120:, 1, 1] = 3     # Alice
+    # Inject small non-zero key presses so intents & dir changes exist
+    p_i8[22:26, 0, 2] = 1
+    p_i8[22:26, 0, 4] = 0x01
+    p_i8[35:37, 0, 4] = 0x20  # UseCard rising edge
+
+    obj_offsets = np.zeros(F + 1, dtype=np.int64)
+    raw_arrays = dict(
+        frame_seq=frame_seq,
+        frame_meta=frame_meta,
+        p_f32=p_f32,
+        p_u16=p_u16,
+        p_cards=p_cards,
+        p_i16=p_i16,
+        p_i8=p_i8,
+        obj_offsets=obj_offsets,
+        obj_f32=np.zeros((0, 6), dtype=np.float32),
+        obj_u8=np.zeros((0, 4), dtype=np.uint8),
+        obj_i16=np.zeros(0, dtype=np.int16),
+    )
+    for k, arr in raw_arrays.items():
+        np.save(bdir / f"{k}.npy", arr, allow_pickle=False)
+
+    shards_meta = []
+    for mi, ((f0, f1), (p1_pid, p2_pid)) in enumerate(zip(m_ranges, pids)):
+        shards_meta.append(dict(
+            match_id=f"m_{mi:03d}",
+            stem=f"m_{mi:03d}",
+            path=f"m_{mi:03d}.npz",
+            idx=mi,
+            frame_start=f0,
+            frame_end=f1,
+            obj_start=0,
+            obj_end=0,
+            num_frames=f1 - f0,
+            num_objects=0,
+            p1_char=int(p_i8[f0, 0, 1]),
+            p2_char=int(p_i8[f0, 1, 1]),
+            elo=1850 + 50 * mi,
+            p1_pid=p1_pid,
+            p2_pid=p2_pid,
+        ))
+    (bdir / "manifest.json").write_text(
+        json.dumps(dict(schema_version=CACHE_SCHEMA_VERSION, wire_version=W.VERSION, total_frames=F, total_objects=0, shards=shards_meta), indent=1),
+        encoding="utf-8",
+    )
+
+    # Extension columns (`extcols_v2` schema)
+    ext_specs = dict(
+        ok=(bool, (F,)),
+        v14_ok=(bool, (F,)),
+        time=(np.uint32, (F,)),
+        stage=(np.uint8, (F, 3)),
+        flags=(np.uint8, (F,)),
+        obj_total=(np.uint16, (F, 2)),
+        obj_start=(np.uint32, (F, 2)),
+        obj_count=(np.uint16, (F, 2)),
+    )
+    E = 40
+    for dt_struct, prefix, leading in (
+        (BCB.PLAYER_DT, "p_", (F, 2)),
+        (BCB.V14_PLAYER_DT, "p_", (F, 2)),
+        (BCB.OBJ_DT, "o_", (E,)),
+    ):
+        for fname in dt_struct.names:
+            sdt = dt_struct.fields[fname][0]
+            ext_specs[f"{prefix}{fname}"] = (sdt.base.type, leading + tuple(sdt.shape))
+    ext_specs["o_box_start"] = (np.uint32, (E,))
+    ext_specs["o_box_n"] = (np.uint8, (E, 3))
+    ext_specs["box"] = (np.int16, (E, 4))
+
+    ext_arrs = {k: np.zeros(sh, dtype=dt) for k, (dt, sh) in ext_specs.items()}
+    ext_arrs["ok"][:] = True
+    ext_arrs["v14_ok"][:] = True
+    ext_arrs["flags"][:] = BCB.EXT_OBJ_V2 | BCB.EXT_V14
+    ext_arrs["p_card_count"][:, :] = 5
+    ext_arrs["p_card_cost"][:, :, 0] = 2
+    ext_arrs["p_deck_remaining"][:, :] = 15
+    ext_arrs["p_combo_rate"][:, :] = 1.0
+    ext_arrs["p_speed_power"][:, :] = 1.0
+    ext_arrs["p_attack_power"][:, :] = 1.0
+    ext_arrs["p_defense_power"][:, :] = 1.0
+    # Attach 1 enemy projectile to frames 20..60 on side 1
+    ext_arrs["obj_count"][20:60, 1] = 1
+    ext_arrs["obj_start"][20:60, 1] = np.arange(E, dtype=np.uint32)
+    ext_arrs["obj_start"][60:, :] = E
+    ext_arrs["o_id"][:] = np.arange(100, 100 + E, dtype=np.uint32)
+    ext_arrs["o_x"][:] = 560.0 + rng.uniform(-30, 30, size=E).astype(np.float32)
+    ext_arrs["o_y"][:] = 20.0
+    ext_arrs["o_vx"][:] = -12.0
+    ext_arrs["o_action"][:] = 815
+    ext_arrs["o_active"][:] = 1
+    ext_arrs["o_n_attack"][:] = 1
+    ext_arrs["o_attack_flags"][:] = 0x1
+    ext_arrs["o_collision_type"][:] = 0
+    ext_arrs["o_collision_limit"][:] = 1
+    ext_arrs["o_box_start"][:] = np.arange(E, dtype=np.uint32)
+    ext_arrs["o_box_n"][:, 1] = 1  # 1 attack box each
+    ext_arrs["box"][:] = np.array([-20, 40, 20, 0], dtype=np.int16)
+
+    for k, arr in ext_arrs.items():
+        np.save(bdir / f"ext_{k}.npy", arr, allow_pickle=False)
+
+    matches_meta = {}
+    for mi, ((f0, f1), (p1_pid, p2_pid)) in enumerate(zip(m_ranges, pids)):
+        matches_meta[f"m_{mi:03d}"] = dict(
+            frames=[f0, f1],
+            p1_pid=p1_pid,
+            p2_pid=p2_pid,
+            ext=True,
+            v14=True,
+            replay_nondeterministic=False,
+            ext_objects=[0, E] if mi == 0 else [E, E],
+            boxes=[0, E] if mi == 0 else [E, E],
+        )
+
+    block_json = dict(
+        format="extcols_v2",
+        has_v14=True,
+        name=bdir.name,
+        n_matches=len(m_ranges),
+        n_matches_with_ext=len(m_ranges),
+        n_matches_with_v14=len(m_ranges),
+        total_frames=F,
+        total_objects=0,
+        ext_objects=E,
+        boxes=E,
+        dtypes={f"ext_{k}": [np.dtype(dt).str, list(sh[1:])] for k, (dt, sh) in ext_specs.items()},
+        matches=matches_meta,
+    )
+    (bdir / "block.json").write_text(json.dumps(block_json, indent=1), encoding="utf-8")
+    return bdir
+
+
+def test_ingest_v14_packet_gating_and_chunk_claims(tmp_path):
+    """EXT_V14 packet gate rejects legacy V13 packets; pro/rated manifests & atomic claims work."""
+    head_v13 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2, 0, 0, 0, 0)
+    head_v14 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_OBJ_V2 | W.EXT_V14, 0, 0, 0, 0)
+    head_no_v2 = W.EXT_HEAD.pack(0, 0, 0, 0, W.EXT_V14, 0, 0, 0, 0)
+
+    assert INGEST.validate_ext_packet_flags(head_v14, 0, require_v14=True) == (W.EXT_OBJ_V2 | W.EXT_V14)
+    with pytest.raises(INGEST.Failed, match="missing EXT_V14"):
+        INGEST.validate_ext_packet_flags(head_v13, 12, require_v14=True)
+    with pytest.raises(INGEST.Failed, match="not v2"):
+        INGEST.validate_ext_packet_flags(head_no_v2, 3, require_v14=True)
+    assert INGEST.validate_ext_packet_flags(head_v13, 0, require_v14=False) == W.EXT_OBJ_V2
+
+    pro_row = INGEST.normalize_manifest_row({
+        "id": 42, "p1_char": 5, "p2_char": 18, "p1_elo": 2100, "sha256": "aa", "file": "42.rep",
+    })
+    rated_row = INGEST.normalize_manifest_row({
+        "id": 99, "serverCharacter": 3, "clientCharacter": 13, "serverUserElo": 1950, "sha256": "bb", "file": "99.rep",
+    })
+    assert pro_row["p1_char"] == 5 and rated_row["p1_char"] == 3 and rated_row["p2_char"] == 13
+    assert rated_row["p1_elo"] == 1950 and rated_row["p1_pid"] == 0
+
+    pro_man = tmp_path / "pro.jsonl"
+    pro_man.write_text("\n".join(json.dumps({**pro_row, "id": i, "sha256": f"{99 - i:06d}"}) for i in range(5)) + "\n")
+    specs = CEX.build_chunk_specs(pro_man, tmp_path / "src", chunk_size=2)
+    assert [s.name for s in specs] == ["pro_000", "pro_001", "pro_002"]
+    assert [len(s.ids) for s in specs] == [2, 2, 1]
+
+    claims = tmp_path / "claims"
+    blocks = tmp_path / "blocks"
+    c1 = CEX.try_claim_chunk(claims, blocks, "pro_000")
+    assert c1 is not None and c1.is_file()
+    assert CEX.try_claim_chunk(claims, blocks, "pro_000") is None  # mutually exclusive
+    (blocks / "pro_001").mkdir(parents=True)
+    (blocks / "pro_001" / "_DONE.json").write_text("{}", encoding="utf-8")
+    assert CEX.try_claim_chunk(claims, blocks, "pro_001") is None  # completed skipped
+
+
+def test_build_v14_stores_and_assemble_parity(tmp_path):
+    """stores_v14 precomputation speeds assemble_v14 & assemble_episode_v14 with numeric parity at K=0 & K=3."""
+    bdir = _make_on_disk_v14_block(tmp_path / "blk")
+    info = BVS.build_stores_for_block(bdir, seed=14, workers=2)
+    assert info["complete"] is True and info["version"] == BVS.STORES_VERSION
+    assert (bdir / "stores_v14" / "opp_prof_v14.npy").is_file()
+    assert (bdir / "stores_v14" / "labels_k0_seed14" / "intent.npy").is_file()
+
+    # 1. assemble_v14 parity with stores_v14 on vs off
+    blk_fast = Block(bdir, mmap=True)
+    blk_slow = Block(bdir, mmap=True)
+    blk_slow._stores_v14 = False
+
+    g_me = np.arange(15, 75, dtype=np.int64)
+    g_opp = np.maximum(10, g_me - 3)
+    sides = np.zeros(len(g_me), dtype=np.int64)
+    out_fast = AS14.assemble_v14(blk_fast, g_me, sides, g_opp=g_opp)
+    out_slow = AS14.assemble_v14(blk_slow, g_me, sides, g_opp=g_opp)
+
+    for k in out_fast:
+        af, as_ = out_fast[k], out_slow[k]
+        if np.issubdtype(af.dtype, np.floating):
+            np.testing.assert_allclose(af, as_, atol=2e-3, rtol=1e-3, err_msg=f"float mismatch on {k}")
+        else:
+            np.testing.assert_array_equal(af, as_, err_msg=f"exact mismatch on {k}")
+
+    # 2. assemble_episode_v14 parity (K=0 and K=3) with vs without stores_v14
+    m0 = blk_fast.matches[0]
+    for fixed_k in (0, 3):
+        ep_fast = ST14.assemble_episode_v14(
+            blk_fast, m0, 0, rng=np.random.default_rng(7), seed=14,
+            sample_net_lag=False, fixed_k=fixed_k, use_stores=True,
+        )
+        ep_slow = ST14.assemble_episode_v14(
+            blk_slow, m0, 0, rng=np.random.default_rng(7), seed=14,
+            sample_net_lag=False, fixed_k=fixed_k, use_stores=False,
+        )
+        assert ep_fast is not None and ep_slow is not None
+        assert ep_fast.x_seq["self"].shape == ep_slow.x_seq["self"].shape
+        for k in ("self", "opp", "rel", "card_slots", "card_global", "opp_profile", "extra", "pend", "ids", "obj_e", "obj_e_mask"):
+            if np.issubdtype(ep_fast.x_seq[k].dtype, np.floating):
+                np.testing.assert_allclose(ep_fast.x_seq[k], ep_slow.x_seq[k], atol=2e-3, rtol=1e-3, err_msg=f"K={fixed_k} x[{k}]")
+            else:
+                np.testing.assert_array_equal(ep_fast.x_seq[k], ep_slow.x_seq[k], err_msg=f"K={fixed_k} x[{k}]")
+        for k in ("sup", "h_sup", "intent", "dir", "chord", "opp8", "opp15", "risk_ok", "hp60_ok", "bullet", "card_legality_mask"):
+            np.testing.assert_array_equal(ep_fast.tg_seq[k], ep_slow.tg_seq[k], err_msg=f"K={fixed_k} tg[{k}]")
+
+
+def test_rolling_block_ring_zst_and_stream_resume(tmp_path):
+    """RollingBlockRing unpacks .npy.zst cleanly without altering sources; train_bc_v14_stream resumes atomically."""
+    zst_root = tmp_path / "blocks_zst"
+    b0 = _make_on_disk_v14_block(zst_root / "b000", seed=1)
+    BVS.build_stores_for_block(b0, seed=14, workers=1)
+    b1 = _make_on_disk_v14_block(zst_root / "b001", seed=2)
+    BVS.build_stores_for_block(b1, seed=14, workers=1)
+
+    n0 = CEX.compress_dir_zst(b0)
+    n1 = CEX.compress_dir_zst(b1)
+    assert n0 > 0 and n1 > 0
+    assert not list(b0.rglob("*.npy"))
+    assert len(list(b0.rglob("*.npy.zst"))) == n0
+
+    # Verify RollingBlockRing decompression & rotation leaves .zst intact
+    ring = ST14.RollingBlockRing(zst_root, ring_dir=tmp_path / "ring_test", ring_blocks=1, seed=14)
+    try:
+        assert len(ring.current_dirs) == 1
+        blk_unpacked = Block(ring.current_dirs[0], mmap=True)
+        assert blk_unpacked.has_v14 and len(blk_unpacked.matches) == 2
+        g1 = ring.rotate()
+        assert g1 == 1
+        assert len(list(b0.rglob("*.npy.zst"))) == n0
+    finally:
+        ring.close()
+
+    # Train 4 steps + atomic checkpoint + resume to 6 steps
+    ckpt_dir = tmp_path / "ckpts"
+    res1 = ST14.train_bc_v14_stream(
+        blocks_dir=zst_root,
+        out_dir=ckpt_dir,
+        ring_dir=tmp_path / "train_ring1",
+        ring_blocks=1,
+        rotate_every=2,
+        steps=4,
+        batch_size=2,
+        chunk=16,
+        num_workers=0,
+        save_every=2,
+        val_every=2,
+        val_batches=2,
+        val_frac=0.5,
+        seed=14,
+        calibrate_final=False,
+        d=32, ff=64, d_fuse=32, d_slow=16, d_skip=8,
+        device="cpu",
+    )
+    assert res1["steps"] == 4 and np.isfinite(res1["final_loss"])
+    assert (ckpt_dir / "latest.pt").is_file()
+    assert (ckpt_dir / "step_000002.pt").is_file()
+    assert (ckpt_dir / "final.pt").is_file()
+
+    ck = torch.load(ckpt_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert ck["step"] == 4 and ck["arch"] == "config_c"
+
+    res2 = ST14.train_bc_v14_stream(
+        blocks_dir=zst_root,
+        out_dir=ckpt_dir,
+        ring_dir=tmp_path / "train_ring2",
+        ring_blocks=1,
+        rotate_every=2,
+        steps=6,
+        batch_size=2,
+        chunk=16,
+        num_workers=0,
+        save_every=2,
+        val_every=0,
+        val_frac=0.5,
+        resume=True,
+        seed=14,
+        calibrate_final=True,
+        d=32, ff=64, d_fuse=32, d_slow=16, d_skip=8,
+        device="cpu",
+    )
+    assert res2["steps"] == 6 and np.isfinite(res2["final_loss"])
+    assert (ckpt_dir / "final_calibrated.pt").is_file()
+
+
+def test_multiprocess_stream_loader_and_cli_help(tmp_path):
+    """Multiprocess StreamChunkLoader (`num_workers=2`) yields finite synced batches and closes cleanly."""
+    bdir = _make_on_disk_v14_block(tmp_path / "blocks" / "b000")
+    BVS.build_stores_for_block(bdir, seed=14, workers=1)
+    ring = ST14.RollingBlockRing(tmp_path / "blocks", ring_dir=tmp_path / "ring", ring_blocks=1, seed=14)
+    loader = ST14.StreamChunkLoader(ring.active_manifest, batch_size=4, chunk=16, num_workers=2, val_frac=0.0, seed=14)
+    try:
+        x, tg, hf0, hs0, sw = loader.next_batch(device="cpu")
+        assert x["self"].shape[:2] == (16, 4)
+        assert tg["sup"].shape == (16, 4)
+        assert sw.shape == (16, 4)
+        assert hf0.shape[0] == 4 and hs0.shape[0] == 4
+        x2, _, _, _, _ = loader.next_batch(device="cpu")
+        assert x2["self"].shape[:2] == (16, 4)
+    finally:
+        loader.close()
+        ring.close()
+
+    env = dict(**{k: v for k, v in __import__("os").environ.items()})
+    env["PYTHONPATH"] = str(ROOT / "python")
+    proc = subprocess.run(
+        [sys.executable, "-m", "soku_ai.bc_v14", "--help"],
+        capture_output=True, text=True, env=env, check=True,
+    )
+    assert "--ring-blocks" in proc.stdout and "--calibrate-final" in proc.stdout
