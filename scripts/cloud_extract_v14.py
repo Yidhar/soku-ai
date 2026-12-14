@@ -352,7 +352,7 @@ def setup_wine_runtime(stage_dir: Path, rt_root: Path, n_workers: int) -> tuple[
         if (wp / "system.reg").is_file():
             continue
         wp.mkdir(parents=True, exist_ok=True)
-        wenv = dict(os.environ, **env_updates, WINEPREFIX=str(wp), WINEARCH="win32", WINEDLLOVERRIDES="mscoree,mshtml=")
+        wenv = {**os.environ, **env_updates, "WINEPREFIX": str(wp), "WINEARCH": "win32", "WINEDLLOVERRIDES": "mscoree,mshtml="}
         subprocess.run(["wineboot", "-i"], env=wenv, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["wineserver", "-w"], env=wenv, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
