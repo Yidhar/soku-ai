@@ -596,6 +596,7 @@ def run_smoke(
     seed: int,
 ) -> dict[str, Any]:
     """Extract `n_matches` pro replays, verify EXT_V14 + stores_v14 + 5-step BC stream check."""
+    import numpy as np
     from soku_ai import assemble_v14 as AS14
     from soku_ai.bc_v14_stream import train_bc_v14_stream
     from soku_ai.blocks_v13 import Block
