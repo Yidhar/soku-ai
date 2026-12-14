@@ -461,3 +461,110 @@ def test_multiprocess_stream_loader_and_cli_help(tmp_path):
         capture_output=True, text=True, env=env, check=True,
     )
     assert "--ring-blocks" in proc.stdout and "--calibrate-final" in proc.stdout
+
+
+def test_wave_a7_anon_split_oki_finish_and_k_alignment(tmp_path):
+    """Verify Wave A7 fixes:
+      - Anonymous match split identity preserved across make_v14_split -> stem-only / sha256 Block.matches
+      - Post-combo oki_value measured from combo end (ignoring combo damage) & combo_finish uses limit>=100
+      - K>0 be_pre oversampling shifts cleanly & align_my_cast_legality_for_k remaps CycleCard rotations and masks consumed hands."""
+    import make_v14_split as MVS
+    from soku_ai import bc_v14 as BC14
+    from soku_ai import model_v14 as M14
+
+    # 1. Anonymous val preservation across sha256 AND stem-only Block.matches
+    anon_rows = [
+        {"id": f"anon_{i}", "sha256": f"sha_anon_{i:04d}", "p1_pid": 0, "p2_pid": 0, "p1_char": i % 20, "p2_char": (i + 1) % 20}
+        for i in range(40)
+    ]
+    split = MVS.build_zero_overlap_split(anon_rows, val_frac=0.25, seed=14, max_drop_frac=0.20)
+    sm_p = tmp_path / "anon_split.json"
+    sm_p.write_text(json.dumps(split), encoding="utf-8")
+    sm = ST14.load_split_manifest(sm_p)
+    val_count = 0
+    for r in anon_rows:
+        r0 = ST14.match_split_role(r, split_manifest=sm)
+        r_sha = ST14.match_split_role({"p1_pid": 0, "p2_pid": 0, "stem": r["id"], "sha256": r["sha256"]}, split_manifest=sm)
+        r_stem = ST14.match_split_role({"p1_pid": 0, "p2_pid": 0, "stem": r["id"]}, split_manifest=sm)
+        assert r0 == r_sha == r_stem
+        if r0 == "val":
+            val_count += 1
+    assert val_count > 0
+
+    # 2. User counterexample: frame 1..69 deals +1000 dmg, combo ends frame 70, frame 108 self takes -500 -> oki_value == -0.1 (NOT +0.2)!
+    L_tot = 220
+    act_m = np.zeros(L_tot, dtype=np.int64)
+    hits_m = np.zeros(L_tot, dtype=np.int64)
+    hp_m = np.full(L_tot, 10000, dtype=np.int64)
+    act_o = np.zeros(L_tot, dtype=np.int64)
+    hp_o = np.full(L_tot, 10000, dtype=np.int64)
+    lim_o = np.zeros(L_tot, dtype=np.int64)
+
+    act_o[1:70] = 50
+    hits_m[1:70] = 1
+    hits_m[20:70] = 2
+    hp_o[20:] = 9000   # +1000 dealt during combo
+    act_o[70] = 180    # air-tech at combo end
+    lim_o[65:71] = 100 # true LIM100
+    hp_m[108:] = 9500  # opponent punishes after combo end (-500 net)
+
+    ct = BC14.compute_combo_aux_targets(act_m, hits_m, hp_m, act_o, hp_o, limit_o=lim_o, L_obs=L_tot)
+    assert bool(ct["oki_ok"][1]) is True
+    assert float(ct["oki_value"][1, 0]) == pytest.approx(-500.0 / 5000.0)
+    assert float(ct["oki_value"][1, 1]) == pytest.approx(-500.0 / 5000.0)
+    assert int(ct["combo_finish"][1]) == 1  # LIM100 via real limit>=100 (even with hits==2 < 4!)
+
+    # Knockdown vs low-limit air-tech vs KO
+    lim_o2 = np.zeros(L_tot, dtype=np.int64)
+    lim_o2[65:71] = 40
+    ct_air = BC14.compute_combo_aux_targets(act_m, hits_m, hp_m, act_o, hp_o, limit_o=lim_o2, L_obs=L_tot)
+    assert int(ct_air["combo_finish"][1]) == 3  # air-tech (limit < 100)
+    act_o_kd = act_o.copy(); act_o_kd[70] = 97
+    ct_kd = BC14.compute_combo_aux_targets(act_m, hits_m, hp_m, act_o_kd, hp_o, limit_o=lim_o2, L_obs=L_tot)
+    assert int(ct_kd["combo_finish"][1]) == 2
+    hp_o_ko = hp_o.copy(); hp_o_ko[70:] = 0
+    ct_ko = BC14.compute_combo_aux_targets(act_m, hits_m, hp_m, act_o_kd, hp_o_ko, limit_o=lim_o2, L_obs=L_tot)
+    assert int(ct_ko["combo_finish"][1]) == 0 and bool(ct_ko["oki_ok"][1]) is False
+
+    # 3. K=4 be_pre oversampling shift + CycleCard remap & consumed-hand mask in align_my_cast_legality_for_k
+    bdir = _make_on_disk_v14_block(tmp_path / "k4_blk")
+    blk = Block(bdir, mmap=False)
+    K_seg = 4
+    L = 30
+    t_obs = np.arange(L, dtype=np.int64)
+    g_me = 10 + t_obs
+    s_off = int(AS14.CARD_STATIC_DIM)
+    cs_t = np.zeros((L, 10, int(AS14.CARD_SLOT_DIM)), dtype=np.float32)
+
+    # Mock match cards on segment [10..60): t=5 rotated 1 slot left by CycleCard; t=6 consumed card (unmappable!)
+    me_cards_seg = np.tile(np.array([101, 203, 102, 103, 104], dtype=np.int64), (50, 1))
+    # Inject CycleCard rotation at t=5 + K_seg (=9): [203, 102, 103, 104, 101] (front=203, Reimu cost=3 on card 203)
+    me_cards_seg[5 + K_seg] = [203, 102, 103, 104, 101]
+    blk.cache.p_cards[10 + 5 + K_seg, 0] = [203, 102, 103, 104, 101]
+    blk.x.p_card_cost[10 + 5 + K_seg, 0, 0] = 3
+    # Consumed hand at t=6 + K_seg (=10): only 4 cards left -> ambiguous/consumed -> m1_my False!
+    me_cards_seg[6 + K_seg] = [203, 102, 103, 104, 0xFFFF]
+    blk.cache.p_cards[10 + 6 + K_seg, 0] = [203, 102, 103, 104, 0xFFFF]
+    blk.x.p_card_cost[10 + 6 + K_seg, 0, 0] = 3
+
+    shifted_intent = np.zeros(L, dtype=np.int64)
+    shifted_intent[5] = M14.USE_CARD_INTENT
+    shifted_intent[6] = M14.USE_CARD_INTENT
+    card_ready = np.ones(L, dtype=bool)
+    my_ch1, m1_my = BC14.align_my_cast_legality_for_k(
+        blk, g_me, 0, K_seg, cs_t, me_cards_seg, t_obs, shifted_intent, card_ready, s_off,
+    )
+    # At t=5, execution slots [0,1,2] ([203,102,103]) remap back to decision slots [1,2,3] at t!
+    assert bool(m1_my[5].all()) is True
+    assert my_ch1[5].tolist() == [False, True, True, True, False]
+    # At t=6, hand size changed -> cleanly masked out!
+    assert bool(m1_my[6].any()) is False
+
+    # K_seg=4 be_pre oversampling shifts blockstun window backward by 4 decision frames
+    act_be = np.zeros(50, dtype=np.int64)
+    act_be[20:36] = 155
+    act_be[36:42] = 220  # BE onset at u=36 -> execution window u=24..35 -> decision window t=20..31!
+    be0 = BC14.compute_be_pre_mask(act_be, L_obs=len(act_be))
+    be4 = be0[K_seg : K_seg + 40]
+    assert bool(be4[20]) is True and bool(be4[31]) is True and bool(be4[32]) is False
+

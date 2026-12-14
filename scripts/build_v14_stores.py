@@ -212,9 +212,12 @@ def build_stores_for_block(block_dir: str | Path, *, seed: int = DEFAULT_SEED, w
                 hp60_arr[g0:g1, side] = np.where(ok60, (diff[j60] - diff) / 10000.0, 0.0).astype(np.float16)
                 hp60_ok_arr[g0:g1, side] = ok60
 
+                limit_all = np.asarray(c.p_u16[g0:g1, :, 6], dtype=np.int64) if c.p_u16.shape[2] > 6 else None
                 ct = BC14.compute_combo_aux_targets(
                     act_all[:, side], hits_all[:, side], hp_all[:, side],
-                    act_all[:, opp], hp_all[:, opp], L_obs=L_raw,
+                    act_all[:, opp], hp_all[:, opp],
+                    limit_o=limit_all[:, opp] if limit_all is not None else None,
+                    L_obs=L_raw,
                 )
                 combo_mask_arr[g0:g1, side] = ct["combo_mask"]
                 combo_continue_arr[g0:g1, side] = ct["combo_continue"].astype(np.int8)

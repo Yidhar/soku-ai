@@ -775,21 +775,22 @@ def _object_section_one(
             else:
                 live = False
 
-            # P2-1: smooth V14 geo_eta (unify closing > 0.0 + edge/12.0 on live walls within 0 < edge < 240 & closing <= 1.0)
+            # P2-1 + Wave A7.6: smooth V14 geo_eta & radar using exact rotated-quad `eff_edge`
+            eff_edge = oedge_min if (boxed and has_rot and oedge_min < 1e29) else g_edge
             if boxed:
-                if g_edge <= 0.0:
+                if eff_edge <= 0.0:
                     g_eta = 0.0
-                elif live and g_edge < 240.0 and g_clos <= 1.0:
-                    g_eta = g_edge / 12.0
+                elif live and eff_edge < 240.0 and g_clos <= 1.0:
+                    g_eta = eff_edge / 12.0
                 elif g_clos > 0.0:
-                    g_eta = g_edge / g_clos
+                    g_eta = eff_edge / g_clos
                 else:
                     g_eta = eta_none
             else:
                 g_eta = eta_none
 
             if live:
-                if g_edge < spec_near:
+                if eff_edge < spec_near:
                     sec = 0
                 elif g_dy > spec_above and (g_dx if g_dx >= 0.0 else -g_dx) < spec_above_dx:
                     sec = 1
@@ -799,8 +800,8 @@ def _object_section_one(
                 ro = cell * 5
                 hu = 2.0 if ((oaf >> 4) & 1) else (1.0 if (((oaf >> 1) & 1) and not ((oaf >> 2) & 1)) else 0.0)
                 lc = 1.5 if ((oaf >> 19) & 1) else (1.0 if (((oaf >> 2) & 1) and not ((oaf >> 1) & 1)) else 0.0)
-                if radar[ro + 4] == 0.0 or g_edge < radar[ro]:
-                    radar[ro] = g_edge
+                if radar[ro + 4] == 0.0 or eff_edge < radar[ro]:
+                    radar[ro] = eff_edge
                 if g_eta < radar[ro + 1]:
                     radar[ro + 1] = g_eta
                 if hu > radar[ro + 2]:
@@ -977,7 +978,7 @@ def _object_section_one(
                 gc_s,
                 ph_s,
                 1.0 if live else 0.0,
-                1.0 if (boxed and g_edge <= 0.0) else 0.0,
+                1.0 if (boxed and eff_edge <= 0.0) else 0.0,
                 obj_age,
                 gs0, gs1, gs2, gs3, gs4, gs5, gs6, gs7, gs8, gs9,
                 ct0, ct1, ct2, ct3, ct4, ct5, ct6, ct7,
@@ -1005,7 +1006,7 @@ def _object_section_one(
 
             idx = len(toks)
             toks_append(tok)
-            edge_dist = g_edge if boxed else hypot(ox - me_x, oy - me_y)
+            edge_dist = eff_edge if boxed else hypot(ox - me_x, oy - me_y)
             if oact == 1016:
                 oact_id = frog_id
             elif oact == 1020:
@@ -1031,6 +1032,7 @@ def _object_section_one(
                     (1, ochar, oact, oimg, ofr, na, nh, off, oaf, bl, bt, br, bb, has_rot, odir, coll, lim),
                     ox, oy, is_own, int(getattr(eo, "sequence", -1)),
                     (bl, bt, br, bb, has_rot, odir, active_i, na, coll, lim),
+                    int(getattr(eo, "pose", -1)),
                 ))
 
     # Scale radar (40 floats)
@@ -1084,9 +1086,10 @@ def _object_section_one(
             for c in trig_cands
         ):
             oseq_sub = np.array([c[6] for c in trig_cands], dtype=np.int64)
+            opose_sub = np.array([c[8] for c in trig_cands], dtype=np.int64)
             t3, seq_hit = tr.evaluate_ctx(
                 raw_sub, (F, Fxy, io, 1 - io, oxy),
-                o_seq=oseq_sub, return_seq_resolved=True,
+                o_seq=oseq_sub, o_pose=opose_sub, return_seq_resolved=True,
             )
             kind_oh = TRG.trigger_kind_onehot(t3[:, 2], np.ones(len(t3), dtype=bool))
             trig_full = np.concatenate((t3[:, :2].astype(np.float64), kind_oh), 1)
@@ -1115,8 +1118,10 @@ def _object_section_one(
                 if bool(managed_sub[k_c]):
                     trig_managed_set.add(idx)
         else:
-            oseq_sub = np.array([c[6] for c in trig_cands], dtype=np.int64) if any(c[6] >= 0 for c in trig_cands) else None
-            t3 = tr.evaluate_ctx(raw_sub, (F, Fxy, io, 1 - io, oxy), o_seq=oseq_sub)
+            has_any_sp = any((c[6] >= 0 or c[8] >= 0) for c in trig_cands)
+            oseq_sub = np.array([c[6] for c in trig_cands], dtype=np.int64) if has_any_sp else None
+            opose_sub = np.array([c[8] for c in trig_cands], dtype=np.int64) if has_any_sp else None
+            t3 = tr.evaluate_ctx(raw_sub, (F, Fxy, io, 1 - io, oxy), o_seq=oseq_sub, o_pose=opose_sub)
             for k_c, cand in enumerate(trig_cands):
                 idx = cand[0]
                 armed = float(t3[k_c, 0])

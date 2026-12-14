@@ -278,7 +278,7 @@ def check_block(code, block, ext_dir, n, seed=0):
     return checked
 
 
-def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nondet, check):
+def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nondet, check, split_manifest=None):
     py_dir = str(Path(code) / "python")
     if py_dir not in sys.path:
         sys.path.insert(0, py_dir)
@@ -342,6 +342,10 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
     arr = {k: np.lib.format.open_memmap(block / f"ext_{k}.npy", mode="w+", dtype=np.dtype(dt), shape=shape)
            for k, (dt, shape) in spec.items()}
     v14_keys = {"p_" + n_ for n_ in V14_PLAYER_DT.names}
+    sm_obj = None
+    if split_manifest is not None:
+        from soku_ai import bc_v14_stream as ST14
+        sm_obj = ST14.load_split_manifest(split_manifest)
     matches = {}
     e_cur = b_cur = 0
     for sh in man["shards"]:
@@ -349,9 +353,15 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
         f0, f1 = int(sh["frame_start"]), int(sh["frame_end"])
         with np.load(shards_dir / f"{stem}.npz", allow_pickle=False) as z:
             pids = [int(z["p1_pid"]) if "p1_pid" in z.files else 0, int(z["p2_pid"]) if "p2_pid" in z.files else 0]
+            rep_sha = str(z["rep_sha256"].item()) if "rep_sha256" in z.files else ""
         m_has_v14 = bool(stem in good and good[stem].get("has_v14", False))
         m = dict(frames=[f0, f1], p1_pid=pids[0], p2_pid=pids[1], ext=stem in good, v14=m_has_v14,
                  replay_nondeterministic=stem in nondet)
+        if rep_sha:
+            m["sha256"] = rep_sha
+        if sm_obj is not None:
+            m["split_role"] = ST14.match_split_role(dict(m, stem=stem), split_manifest=sm_obj)
+            m["split_version"] = sm_obj.get("schema_version", "split_v14.1")
         if stem in rep and "error" in rep[stem]:
             m["ext_error"] = rep[stem]["error"]
         if stem in good:
@@ -398,6 +408,16 @@ def build_block(code, name, stems, shards_dir, ext_dir, out_root, workers, nonde
         total_objects=int(man["total_objects"]), ext_objects=E, boxes=B, bytes=size, ext_bytes=ext_size,
         dtypes={f"ext_{k}": [np.dtype(dt).str, list(shape[1:])] for k, (dt, shape) in spec.items()},
         int16_ranges={k: [lo[k], hi[k]] for k in NARROW}, matches=matches), indent=1), encoding="utf8")
+    if sm_obj is not None:
+        from soku_ai.blocks_v13 import Block
+        from soku_ai import bc_v14_stream as ST14
+        reloaded = Block(block, mmap=False)
+        for mr in reloaded.matches:
+            recomp = ST14.match_split_role(mr, split_manifest=sm_obj)
+            if recomp != mr.get("split_role"):
+                raise RuntimeError(
+                    f"block {name} split_role mismatch on {mr.get('stem')}: stored={mr.get('split_role')!r} != recomputed={recomp!r}"
+                )
     checked = check_block(code, block, ext_dir, check) if check and good else 0
     shutil.rmtree(work, ignore_errors=True)
     return dict(name=name, format=fmt, has_v14=has_v14, matches=len(man["shards"]), with_ext=len(good),
@@ -421,6 +441,7 @@ def main():
     p.add_argument("--check", type=int, default=400, help="frames per block re-decoded and compared (0: none)")
     p.add_argument("--require-ext", action="store_true", help="leave out matches without an extension file")
     p.add_argument("--nondeterministic", type=Path, help="file of match ids whose replay did not repeat byte for byte")
+    p.add_argument("--split-manifest", type=Path, default=None, help="optional split_manifest_v14.json to persist & verify split_role")
     p.add_argument("--upload", help="command run with the block directory appended; the block is deleted on success")
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
@@ -438,7 +459,7 @@ def main():
         name = f"{a.prefix}_{i:03d}"
         if name in done:
             continue
-        r = build_block(a.code, name, st, a.shards, a.ext, a.out, a.workers, nondet, a.check)
+        r = build_block(a.code, name, st, a.shards, a.ext, a.out, a.workers, nondet, a.check, split_manifest=a.split_manifest)
         if a.upload:
             rc = subprocess.call(f'{a.upload} "{a.out / name}"', shell=True)
             r["uploaded"] = rc == 0

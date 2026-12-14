@@ -229,12 +229,17 @@ def build_zero_overlap_split(
         return val_pids, val_m, drop_m
 
     def _eval_split(val_pids_cand: set[int]) -> tuple[dict[str, Any], frozenset[str]]:
-        anon_val: set[str] = set()
+        anon_val_keys: set[str] = set()
+        anon_val_all_ids: set[str] = set()
         for r in anon_rows:
             k = _anon_key(r)
             if _is_anon_val(k, val_frac=val_frac, seed=seed):
-                anon_val.add(k)
-        anon_frozen = frozenset(anon_val)
+                anon_val_keys.add(k)
+                for ak in (r.get("sha256"), r.get("id"), r.get("stem")):
+                    if ak is not None and str(ak) != "":
+                        anon_val_all_ids.add(str(ak))
+        anon_frozen = frozenset(anon_val_keys)
+        anon_all_frozen = frozenset(anon_val_all_ids)
 
         train_pids_seen: set[int] = set()
         val_pids_seen: set[int] = set()
@@ -294,7 +299,7 @@ def build_zero_overlap_split(
             "val_char_counts": {str(i): val_chars[i] for i in range(20)},
             "train_char_counts": {str(i): train_chars[i] for i in range(20)},
         }
-        return stats, anon_frozen
+        return stats, anon_all_frozen
 
     best_score: tuple[float, int, float] | None = None
     best_result: tuple[set[int], dict[str, Any], frozenset[str]] | None = None

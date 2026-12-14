@@ -123,7 +123,7 @@ def match_split_role(
         if p1 != 0 or p2 != 0:
             pid = p1 if p1 != 0 else p2
             return "val" if (pid in val_pids) else "train"
-        for key in (match_meta.get("sha256"), match_meta.get("stem"), match_meta.get("id")):
+        for key in (match_meta.get("sha256"), match_meta.get("stem"), match_meta.get("id"), match_meta.get("match_id")):
             if key is not None and str(key) in anon_ids:
                 return "val"
         return "train"
@@ -488,7 +488,7 @@ def assemble_episode_v14(
             bullet = np.asarray(st_lab["bullet_cls"][g0:g_obs_end, side], dtype=np.int64)
             bullet_threat = (bullet >= 0) & (bullet <= 1) & ~((act_o_obs >= 300) & (act_o_obs < 700))
             act_seg_m = np.asarray(c.p_u16[g0:g1, side, 0], dtype=np.int64)
-            be_pre = BC14.compute_be_pre_mask(act_seg_m, L_obs=L)
+            be_pre = BC14.compute_be_pre_mask(act_seg_m, L_obs=L_raw)[K_seg : K_seg + L]
             if "combo_mask" in st_lab:
                 combo_extra = dict(
                     combo_mask=np.asarray(st_lab["combo_mask"][g0:g_obs_end, side], dtype=bool),
@@ -503,7 +503,11 @@ def assemble_episode_v14(
                 hits_m_seg = np.asarray(c.p_u16[g0:g1, side, 8], dtype=np.int64)
                 hp_seg = np.asarray(c.p_i16[g0:g1, :, 0], dtype=np.int64)
                 act_o_seg = np.asarray(c.p_u16[g0:g1, opp, 0], dtype=np.int64)
-                combo_extra = BC14.compute_combo_aux_targets(act_seg_m, hits_m_seg, hp_seg[:, side], act_o_seg, hp_seg[:, opp], L_obs=L)
+                limit_o_seg = np.asarray(c.p_u16[g0:g1, opp, 6], dtype=np.int64) if c.p_u16.shape[2] > 6 else None
+                combo_extra = BC14.compute_combo_aux_targets(
+                    act_seg_m, hits_m_seg, hp_seg[:, side], act_o_seg, hp_seg[:, opp],
+                    limit_o=limit_o_seg, L_obs=L,
+                )
             aux_tg = dict(
                 opp8=np.asarray(st_lab["opp8"][g0:g_obs_end, side], dtype=np.int64),
                 opp15=np.asarray(st_lab["opp15"][g0:g_obs_end, side], dtype=np.int64),
@@ -517,7 +521,7 @@ def assemble_episode_v14(
                 **combo_extra,
             )
         else:
-            aux_tg = BC14._compute_segment_aux_targets(block, g0, g1, side, L, AS14)
+            aux_tg = BC14._compute_segment_aux_targets(block, g0, g1, side, L, AS14, K_shift=K_seg)
 
         cs = xb["card_slots"]
         slot_raw_valid = cs[:, :, s_off + 0] > 0.5
@@ -533,19 +537,17 @@ def assemble_episode_v14(
         op_dep, op_kn = BC14._card_departure_horizons(op_cards_seg, op_ref_idx, no_card, (10, 30, 60))
 
         ch0 = np.concatenate((my_dep[30], op_dep[30]), axis=1)
-        my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & card_ready
-        my_cost0 = np.maximum(np.rint(cs[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
-        my_ch1 = np.zeros((L, 5), dtype=bool)
-        my_ch1[:, 0] = my_cast_legal
-        for sq in range(1, 5):
-            my_ch1[:, sq] = my_cast_legal & (sq < my_cost0)
+        my_ch1, m1_my = BC14.align_my_cast_legality_for_k(
+            block, g_me, side, K_seg, cs, me_cards_seg, t_obs,
+            shifted["intent"], card_ready, s_off,
+        )
         op_ch1 = op_dep[10] & usable_now[:, 5:10]
         ch1 = np.concatenate((my_ch1, op_ch1), axis=1)
         ch2 = np.concatenate((my_dep[60], op_dep[60]), axis=1)
         card_leg = np.stack((ch0, ch1, ch2), axis=-1).astype(np.float32)
 
         m0 = slot_vis_valid & np.concatenate((my_kn[30], op_kn[30]), axis=1)
-        m1 = slot_vis_valid & np.concatenate((np.ones((L, 5), dtype=bool), op_kn[10]), axis=1)
+        m1 = slot_vis_valid & np.concatenate((m1_my, op_kn[10]), axis=1)
         m2 = slot_vis_valid & np.concatenate((my_kn[60], op_kn[60]), axis=1)
         card_leg_mask = np.stack((m0, m1, m2), axis=-1)
 

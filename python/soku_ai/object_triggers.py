@@ -156,12 +156,12 @@ def refine_proxy_triggers(
 ):
     """Refine V14 trigger tensor [E, 8] (`armed, eta, 6 kind bits`) using proxy_windups; returns `managed` mask.
 
-    When `seq_resolved` is provided (exact ExtObjV3 sequenceId known for a row), rows with exact engine
-    sequence phase keep their exact `seq_resolved` trigger value while still remaining in `managed` if
-    unarmed companion FX so stale `act3`/`kn4`/`persistent_pe` cannot admit companion clones into PE.
+    Always governs unboxed enemy melee proxies (`3|849`, `4|848`, `19|989`): `seq_resolved`
+    must NEVER bypass `proxy_windups` because knowing `o_seq` alone does not distinguish active
+    windup frames from already-spent/blocked/companion objects.
     """
     managed, armed = proxy_windups(raw, own, char, act, image, frame, flags, attack_flags, owner)
-    override = managed if seq_resolved is None else (managed & ~seq_resolved)
+    override = managed
     if (xp is np and not np.any(managed)) or not len(raw):
         return managed
     trig[:, 0] = xp.where(override, armed, trig[:, 0])
@@ -204,7 +204,7 @@ def _in(a, lo, hi):
 
 class TriggerRules:
     def __init__(self, path=None, kn=None, v14: bool = False):
-        from .game_knowledge import P_IMAGE, P_LOOP, P_OFF, P_SEQ_ATK, P_TOTAL, knowledge
+        from .game_knowledge import P_ATK, P_IMAGE, P_LOOP, P_NEXT, P_OFF, P_SEQ_ATK, P_TOTAL, knowledge
         p = Path(path) if path is not None else Path(__file__).with_name(TRIGGERS_FILE)
         with open(p, encoding="utf-8") as fh:
             raw = json.load(fh)
@@ -274,6 +274,15 @@ class TriggerRules:
         else:
             self._seq3_keys = np.zeros(0, dtype=np.int64)
             self._seq3_phase = np.zeros(0, dtype=np.int64)
+        # Precompute finite post-attack/trailing object poses (P_ATK==0, P_NEXT<0, P_LOOP==0) so
+        # ExtObjV3 (o_seq, o_pose) never lets owner-action/sequence rules re-arm dead/recovery poses.
+        dead_obj = (
+            ((keys >> 32) & 0xFFFF >= 800)
+            & (rows[:, P_ATK] == 0)
+            & (rows[:, P_NEXT] < 0)
+            & (rows[:, P_LOOP] == 0)
+        )
+        self._dead_pose4_keys = np.asarray(keys[dead_obj], dtype=np.int64)
         o = np.argsort(rule_keys)
         self.rule_keys = np.asarray(rule_keys, dtype=np.int64)[o]
         self.rule_default = np.asarray(rule_default, dtype=np.int64)[o]
@@ -418,11 +427,13 @@ class TriggerRules:
         self._any_lv = bool((self.p_tlv[:, 0] >= 0).any())
 
     # -- phase of each object ----------------------------------------------------------------------------
-    def phase_ids(self, raw, o_seq=None, return_seq_resolved: bool = False):
+    def phase_ids(self, raw, o_seq=None, o_pose=None, return_seq_resolved: bool = False):
         """int64 [E]: phase id of each OBJ_RAW_COLS row (0: no rule / not matched).
 
-        When `o_seq` (ExtObjV3 engine sequenceId, `-1` for legacy) is supplied, rows with `o_seq >= 0`
-        present in `(char, act, o_seq)` bypass image/frame ambiguity directly via `_seq3_keys`.
+        When `o_seq` / `o_pose` (ExtObjV3 engine sequenceId & pose, `-1` for legacy) are supplied:
+          1) finite non-looping trailing poses (`P_ATK==0, P_NEXT<0, P_LOOP==0`) with `na==0` are
+             forced to phase `0` (`seq_resolved=True`) so dead/post-attack poses are never re-armed;
+          2) otherwise `(char, act, o_seq)` resolves directly via `_seq3_keys`.
         """
         kn = self.kn
         ch, act, img, fr = raw[:, 1], raw[:, 2], raw[:, 3], raw[:, 4]
@@ -443,6 +454,24 @@ class TriggerRules:
                 seq_hit = has_sq & (self._seq3_keys[si_c] == k3)
                 if seq_hit.any():
                     ph[seq_hit] = self._seq3_phase[si_c[seq_hit]]
+
+        if o_seq is not None and o_pose is not None and len(self._dead_pose4_keys) > 0:
+            sq_a = np.asarray(o_seq, dtype=np.int64)
+            po_a = np.asarray(o_pose, dtype=np.int64)
+            has_sp = (
+                (raw[:, 0] != 0)
+                & (raw[:, 5] == 0)
+                & (sq_a >= 0) & (sq_a < 65536)
+                & (po_a >= 0) & (po_a < 65536)
+            )
+            if has_sp.any():
+                k4 = (ch << 48) | (act << 32) | (np.clip(sq_a, 0, 65535) << 16) | np.clip(po_a, 0, 65535)
+                di = np.searchsorted(self._dead_pose4_keys, k4)
+                di_c = np.minimum(di, len(self._dead_pose4_keys) - 1)
+                dead_hit = has_sp & (self._dead_pose4_keys[di_c] == k4)
+                if dead_hit.any():
+                    ph[dead_hit] = 0
+                    seq_hit = seq_hit | dead_hit
 
         sp = (ph < 0) & (~seq_hit)
         if sp.any():
@@ -515,13 +544,13 @@ class TriggerRules:
         object positions."""
         return self.evaluate_ctx(raw, (F, Fxy, io, iop, oxy))
 
-    def evaluate_ctx(self, raw, ctx, o_seq=None, return_seq_resolved: bool = False):
+    def evaluate_ctx(self, raw, ctx, o_seq=None, o_pose=None, return_seq_resolved: bool = False):
         """`evaluate` with ctx = the tuple (F, Fxy, io, iop, oxy), or a function (raw, need_pos) -> that tuple."""
         E = raw.shape[0]
         out = np.zeros((E, TRIG_DIM), dtype=np.float32)
         if E == 0:
             return (out, np.zeros(0, dtype=bool)) if return_seq_resolved else out
-        ph, seq_hit = self.phase_ids(raw, o_seq=o_seq, return_seq_resolved=True)
+        ph, seq_hit = self.phase_ids(raw, o_seq=o_seq, o_pose=o_pose, return_seq_resolved=True)
         armed = self._p_live[ph] + self._p_auto[ph] * (raw[:, 5] > 0)
         cond = self._p_cond[ph]
         if cond.any():
@@ -537,8 +566,15 @@ class TriggerRules:
             eta = np.zeros(E, dtype=np.float64)
             self._conditional(c, pc, n, raw[c, 4], raw[c, 1], F, Fxy, own, opp, oxy, armed, eta)
             out[:, 1] = np.minimum(eta * (1.0 / ETA_FRAMES), ETA_MAX)
-        out[:, 0] = armed
         out[:, 2] = self.p_kind[ph]
+        # Never re-arm exhausted/spent collision objects without attack boxes (na==0 & coll>0 & limit==0)
+        if raw.shape[1] >= 17:
+            spent = (raw[:, 5] == 0) & (raw[:, 15] > 0) & (raw[:, 16] == 0)
+            if spent.any():
+                armed[spent] = 0.0
+                out[spent, 1] = 0.0
+                out[spent, 2] = 0.0
+        out[:, 0] = armed
         return (out, seq_hit) if return_seq_resolved else out
 
     def _level(self, ph, F, own):

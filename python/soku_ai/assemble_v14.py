@@ -1151,7 +1151,7 @@ def _empty_pools_v14(N):
 
 def _object_knowledge_v14(
     of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=None, tr=None, *,
-    pre_kn4=None, pre_act3=None, own=None, o_seq=None, return_managed=False,
+    pre_kn4=None, pre_act3=None, own=None, o_seq=None, o_pose=None, return_managed=False,
 ):
     """(kn [E, 4], act3 [E, 3], trig [E, 2+6]) using V14 trigger_rules_v14() (fixed Reisen 10|847)."""
     from .model_v12 import OBJ_RAW_COLS, object_activation
@@ -1197,7 +1197,7 @@ def _object_knowledge_v14(
     iop = 2 * samp + (1 - oside)
     t3, seq_hit = tr.evaluate_ctx(
         rawv12, (F_flat, Fxy_flat, io, iop, oxyv[:, :2]),
-        o_seq=o_seq, return_seq_resolved=True,
+        o_seq=o_seq, o_pose=o_pose, return_seq_resolved=True,
     )
     kind = TRG.trigger_kind_onehot(t3[:, 2], np.ones(E, dtype=bool))
     trig = np.concatenate((t3[:, :2].astype(np.float64), kind), 1)
@@ -1241,6 +1241,7 @@ def object_section_v14(
     pre_kn4=None,
     pre_act3=None,
     o_seq=None,
+    o_pose=None,
     o_oriented_edge=None,
 ):
     """V14 object tokens [OBJ_DIM=70], PE(24)/PB(32) pools, scaled 40d threat radar, and 5-dim causal own-setup summary."""
@@ -1259,6 +1260,8 @@ def object_section_v14(
             pre_act3 = pre_act3[keep]
         if o_seq is not None:
             o_seq = o_seq[keep]
+        if o_pose is not None:
+            o_pose = o_pose[keep]
         if o_oriented_edge is not None:
             o_oriented_edge = o_oriented_edge[keep]
 
@@ -1276,9 +1279,9 @@ def object_section_v14(
     )
     live = (~own) & (active_o != 0) & (na_o > 0) & (af_o != 0) & ((coll_o < 0) | (lim_o > 0) | (coll_o == 0) | multi_hit)
 
-    # P2-1: smooth V14 geo_eta (unify closing > 0.0 + smooth edge/12.0 on live walls within 0 < edge < 240 & closing <= 1.0)
+    # P2-1 + Wave A7.6: smooth V14 geo_eta & radar using exact rotated-quad `eff_edge` (AABB unchanged for unrotated)
     boxed_g = geo[:, 0] > 0.0
-    edge_g = geo[:, 5]
+    edge_g = np.where(boxed_g, o_oriented_edge, geo[:, 5]) if o_oriented_edge is not None else geo[:, 5]
     clos_g = geo[:, 8]
     geo[:, 9] = np.where(
         ~boxed_g,
@@ -1295,7 +1298,7 @@ def object_section_v14(
     )
 
     radar = TH.threat_radar_v14(
-        live, graze, geo[:, 1], geo[:, 2], geo[:, 5], geo[:, 9],
+        live, graze, geo[:, 1], geo[:, 2], edge_g, geo[:, 9],
         guard_requirement_hi_unblk_v14(af_o), guard_requirement_lo_crush_v14(af_o),
         samp, N, **TH.SPEC_RADAR_V14,
     )
@@ -1308,7 +1311,7 @@ def object_section_v14(
     kn_obj = knowledge() if kn is None else kn
     kn4, act3, trig, managed = _object_knowledge_v14(
         of, raw, ochar, samp, oside, F, Fxy, oxyv, kn=kn_obj, tr=tr,
-        pre_kn4=pre_kn4, pre_act3=pre_act3, own=own, o_seq=o_seq, return_managed=True,
+        pre_kn4=pre_kn4, pre_act3=pre_act3, own=own, o_seq=o_seq, o_pose=o_pose, return_managed=True,
     )
 
     gs = geo.copy()
@@ -1366,7 +1369,7 @@ def object_section_v14(
             np.clip(o("graze_counter") / 8.0, 0.0, 2.0),
             np.clip(o("projectile_hits") / 8.0, 0.0, 2.0),
             live,
-            (geo[:, 0] > 0) & (geo[:, 5] <= 0),
+            (geo[:, 0] > 0) & (edge_g <= 0),
             obj_age,
         ), 1),
         gs,
@@ -1384,7 +1387,7 @@ def object_section_v14(
     assert tok.shape[1] == OBJ_DIM
 
     oact = T.obj_act_index(ochar, o("action"))
-    edge = np.where(geo[:, 0] > 0, geo[:, 5], np.hypot(oxyv[:, 0] - mx[samp], oxyv[:, 1] - my[samp]))
+    edge = np.where(geo[:, 0] > 0, edge_g, np.hypot(oxyv[:, 0] - mx[samp], oxyv[:, 1] - my[samp]))
     odist_sort = np.where(np.isfinite(odist), np.minimum(odist, 9999.0), 9999.0)
     edge_sort = np.where(np.isfinite(edge), np.minimum(edge, 9999.0), 9999.0)
 
@@ -1736,6 +1739,7 @@ def _assemble_core(
     oxyv = np.stack([np.asarray(getattr(x, "o_" + n)[orow], np.float64) for n in ("x", "y", "vx", "vy")], 1)
     of = {n: np.asarray(getattr(x, "o_" + n)[orow], np.int64) for n in OBJ_FIELDS}
     o_seq = np.asarray(x.o_sequence[orow], np.int64) if hasattr(x, "o_sequence") else None
+    o_pose = np.asarray(x.o_pose[orow], np.int64) if hasattr(x, "o_pose") else None
     F_ctx, Fxy = _fctx_batch_v14(block, g_me, g_opp, sides, opp_known, me_eff_sk=me_eff_sk, op_eff_sk=op_eff_sk)
     me4 = np.stack((mx, my, mvx, mvy), 1)
     opp_xy = np.stack((ox, oy), 1)
@@ -1748,7 +1752,7 @@ def _assemble_core(
         of, raw, rot_edges, ochar, oxyv, samp, own, oside, F_ctx, Fxy, me4, face, N,
         drop_enemy_px=drop_enemy_px, persistent_pe="v14_all",
         opp_xy=opp_xy, opp_known=opp_known,
-        pre_kn4=pre_kn4, pre_act3=pre_act3, o_seq=o_seq, o_oriented_edge=oedge_full,
+        pre_kn4=pre_kn4, pre_act3=pre_act3, o_seq=o_seq, o_pose=o_pose, o_oriented_edge=oedge_full,
     )
 
     if opp_prev_ok is None:

@@ -97,7 +97,7 @@ PROXY_ATK_COLS_V14 = ("proxy_attack_expected", "proxy_startup_rem", "proxy_reach
 # (char, action) -> (expected=1.0, startup_frames, reach_fwd_px, graze_class=1.0)
 PROXY_ATTACK_TABLE_V14 = {
     (3, 301): (1.0, 10.0, 160.0, 1.0),
-    (3, 302): (1.0, 16.0, 220.0, 1.0),
+    (3, 302): (1.0, 14.0, 220.0, 1.0),
     (3, 304): (1.0, 13.0, 150.0, 1.0),
     (3, 307): (1.0, 14.0, 160.0, 1.0),
     (3, 308): (1.0, 16.0, 210.0, 1.0),
@@ -105,11 +105,14 @@ PROXY_ATTACK_TABLE_V14 = {
     (3, 408): (1.0, 16.0, 240.0, 1.0),
     (3, 418): (1.0, 18.0, 260.0, 1.0),
     (4, 307): (1.0, 14.0, 150.0, 1.0),
-    (4, 309): (1.0, 12.0, 140.0, 1.0),
+    (4, 309): (1.0, 11.0, 140.0, 1.0),
     (4, 408): (1.0, 16.0, 200.0, 1.0),
-    (19, 303): (1.0, 14.0, 160.0, 1.0),
-    (19, 304): (1.0, 14.0, 180.0, 1.0),
+    (19, 303): (1.0, 12.0, 160.0, 1.0),
+    (19, 304): (1.0, 16.0, 180.0, 1.0),
     (19, 305): (1.0, 14.0, 150.0, 1.0),
+}
+PROXY_ATTACK_SEQ_STARTUP_V14 = {
+    (3, 302, 1): 20.0,
 }
 KB_PER_FIGHTER_V14 = len(FIGHTER_DYN_NAMES) + len(FIGHTER_FFLAG_MASKS_V14) + len(FIGHTER_AFLAG_BITS) + 4  # 38
 KB_DIM = 2 * KB_PER_FIGHTER                                                                     # 56 (me, opp)
@@ -137,9 +140,14 @@ _FLAG_SEL_V14 = np.r_[np.arange(len(FIGHTER_FFLAG_MASKS_V14)),
                       len(FIGHTER_FFLAG_MASKS_V14) + np.arange(len(FIGHTER_AFLAG_BITS))]
 _PROXY_ATK_LUT_V14 = np.zeros((N_CHARS, N_ACTIONS, 4), dtype=np.float64)
 _PROXY_ATK_PY_V14 = {}
+_PROXY_SEQ_ST_LUT_V14 = np.full((N_CHARS, N_ACTIONS, 4), -1.0, dtype=np.float64)
 for (_pch, _pac), (_pexp, _pst, _preach, _pgrz) in PROXY_ATTACK_TABLE_V14.items():
     _PROXY_ATK_LUT_V14[_pch, _pac] = (_pexp, _pst, _preach / 640.0, _pgrz)
     _PROXY_ATK_PY_V14[(_pch << 16) | _pac] = (float(_pexp), float(_pst), float(_preach) / 640.0, float(_pgrz))
+    _PROXY_SEQ_ST_LUT_V14[_pch, _pac, 0] = float(_pst)
+for (_pch, _pac, _psq), _pst_sq in PROXY_ATTACK_SEQ_STARTUP_V14.items():
+    if 0 <= _psq < 4:
+        _PROXY_SEQ_ST_LUT_V14[_pch, _pac, _psq] = float(_pst_sq)
 
 
 def _gkey(char, action, seq, pose):
@@ -400,10 +408,15 @@ class GameKnowledge:
         out[:, nd:fl_end] = (r[:, P_FFLAGS:P_AFLAGS + 1, None] & _FLAG_MASKS_V14).reshape(len(key), -1)[:, _FLAG_SEL_V14] != 0
         # 4-dim body proxy-attack telegraph (pre-hitbox warning for puppet/trap starters)
         ok_ca = (ch_a >= 0) & (ch_a < N_CHARS) & (ac_a >= 0) & (ac_a < N_ACTIONS)
-        pr = _PROXY_ATK_LUT_V14[np.where(ok_ca, ch_a, 0), np.where(ok_ca, ac_a, 0)]
+        ch_safe = np.where(ok_ca, ch_a, 0)
+        ac_safe = np.where(ok_ca, ac_a, 0)
+        pr = _PROXY_ATK_LUT_V14[ch_safe, ac_safe]
         is_pr = ok_ca & (pr[:, 0] > 0.5)
+        ok_sq = (sq_a >= 0) & (sq_a < 4)
+        st_seq = _PROXY_SEQ_ST_LUT_V14[ch_safe, ac_safe, np.where(ok_sq, sq_a, 0)]
+        has_st = is_pr & ok_sq & (st_seq >= 0.0)
         out[:, fl_end] = np.where(is_pr, 1.0, 0.0)
-        out[:, fl_end + 1] = np.where(is_pr & (sq_a == 0), np.clip((pr[:, 1] - t) / 60.0, 0.0, 1.0), 0.0)
+        out[:, fl_end + 1] = np.where(has_st, np.clip((st_seq - t) / 60.0, 0.0, 1.0), 0.0)
         out[:, fl_end + 2] = np.where(is_pr, pr[:, 2], 0.0)
         out[:, fl_end + 3] = np.where(is_pr, pr[:, 3], 0.0)
         out[~known] = 0.0
@@ -431,9 +444,13 @@ class GameKnowledge:
             if pr is None:
                 p0 = p1 = p2 = p3 = 0.0
             else:
-                p0, st_f, p2, p3 = pr
-                if int(seq) == 0:
-                    rem = (st_f - t) / 60.0
+                p0, st_f0, p2, p3 = pr
+                st_ov = PROXY_ATTACK_SEQ_STARTUP_V14.get((int(char), int(action), int(seq)))
+                if st_ov is not None:
+                    rem = (st_ov - t) / 60.0
+                    p1 = 0.0 if rem < 0.0 else (1.0 if rem > 1.0 else rem)
+                elif int(seq) == 0:
+                    rem = (st_f0 - t) / 60.0
                     p1 = 0.0 if rem < 0.0 else (1.0 if rem > 1.0 else rem)
                 else:
                     p1 = 0.0

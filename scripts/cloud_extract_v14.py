@@ -397,6 +397,7 @@ def process_one_chunk(
     hf_repo: str | None,
     wine_env: dict[str, str],
     seed: int = 14,
+    split_manifest: Path | None = None,
 ) -> dict[str, Any]:
     """Execute full extraction -> extcols_v2 -> stores_v14 -> zstd -> shared -> HF pipeline for 1 chunk."""
     t0 = time.monotonic()
@@ -459,6 +460,8 @@ def process_one_chunk(
         "--check", str(int(check_frames)),
         "--require-ext",
     ]
+    if split_manifest is not None:
+        cmd_blk.extend(["--split-manifest", str(split_manifest)])
     subprocess.run(cmd_blk, env=env, check=True)
 
     raw_blk = blk_out / f"{spec.name}_000"
@@ -768,6 +771,7 @@ def main(argv=None) -> int:
                 hf_repo=a.hf_repo,
                 wine_env=wine_env,
                 seed=a.seed,
+                split_manifest=sm_path,
             )
             processed += 1
             print(

@@ -1423,6 +1423,7 @@ def compute_combo_aux_targets(
     hp_m: np.ndarray,
     act_o: np.ndarray,
     hp_o: np.ndarray,
+    limit_o: np.ndarray | None = None,
     L_obs: int | None = None,
 ) -> dict[str, np.ndarray]:
     """Compute training-only combo execution aux targets over segment length `L_raw` sliced to `L_obs`."""
@@ -1431,6 +1432,7 @@ def compute_combo_aux_targets(
     hpm = np.asarray(hp_m, dtype=np.int64)
     ao = np.asarray(act_o, dtype=np.int64)
     hpo = np.asarray(hp_o, dtype=np.int64)
+    lo_a = np.asarray(limit_o, dtype=np.int64) if limit_o is not None else None
     L_raw = len(am)
     L = L_raw if L_obs is None else int(L_obs)
 
@@ -1442,6 +1444,9 @@ def compute_combo_aux_targets(
     c_fin = np.full(L_raw, -1, dtype=np.int64)
     c_ret = np.zeros(L_raw, dtype=np.float32)
     c_br = np.full(L_raw, -1, dtype=np.int64)
+    diff = (hpm - hpo).astype(np.float32)
+    oki_val = np.zeros((L, 2), dtype=np.float32)
+    oki_ok = np.zeros(L, dtype=bool)
 
     padded = np.r_[False, opp_stun, False].astype(np.int8)
     d = np.diff(padded)
@@ -1452,21 +1457,33 @@ def compute_combo_aux_targets(
         hp_end = int(hpo[end_idx])
         act_after = int(ao[e]) if e < L_raw else int(ao[e - 1])
         max_hits = int(hm[s:e].max())
+        max_lim = int(lo_a[s : min(e + 2, L_raw)].max()) if lo_a is not None else 0
         if hp_end <= 0:
             fin_cls = 0
-        elif act_after in (88, 89, 97, 98, 99, 197, 198, 199):
+        elif (max_lim >= 100) if (lo_a is not None) else (act_after in (180, 181) and max_hits >= 4):
             fin_cls = 1
+        elif act_after in (88, 89, 97, 98, 99, 197, 198, 199):
+            fin_cls = 2
         elif act_after in (180, 181):
-            fin_cls = 2 if max_hits >= 4 else 3
-        elif act_after < 50:
             fin_cls = 3
         else:
             fin_cls = 4
+        # Strict post-combo oki value: net HP diff after combo end `end_idx` (+60f / +120f), excluding combo damage itself
+        has_oki = (hp_end > 0) and ((end_idx + 120) < L_raw)
+        if has_oki:
+            o60_e = float(np.clip((diff[end_idx + 60] - diff[end_idx]) / 5000.0, -2.0, 2.0))
+            o120_e = float(np.clip((diff[end_idx + 120] - diff[end_idx]) / 5000.0, -2.0, 2.0))
+        else:
+            o60_e = o120_e = 0.0
         for t in range(s, min(e, L)):
             if not cmask[t]:
                 continue
             c_fin[t] = fin_cls
             c_ret[t] = float(np.clip((int(hpo[t]) - hp_end) / 5000.0, 0.0, 2.0))
+            if has_oki:
+                oki_ok[t] = True
+                oki_val[t, 0] = o60_e
+                oki_val[t, 1] = o120_e
             hi_end = min(e, t + 31)
             if hi_end > t + 1 and (int(hm[t + 1 : hi_end].max()) > int(hm[t]) or int(hpo[t + 1 : hi_end].min()) < int(hpo[t])):
                 c_cont[t] = 1
@@ -1482,15 +1499,6 @@ def compute_combo_aux_targets(
                     break
             c_br[t] = br
 
-    idx = np.arange(L, dtype=np.int64)
-    diff = (hpm - hpo).astype(np.float32)
-    j60 = np.minimum(idx + 60, L_raw - 1)
-    j120 = np.minimum(idx + 120, L_raw - 1)
-    oki_ok = ((idx + 120) < L_raw) & cmask[:L]
-    o60 = np.where(oki_ok, np.clip((diff[j60] - diff[:L]) / 5000.0, -2.0, 2.0), 0.0)
-    o120 = np.where(oki_ok, np.clip((diff[j120] - diff[:L]) / 5000.0, -2.0, 2.0), 0.0)
-    oki_val = np.stack((o60, o120), axis=-1).astype(np.float32)
-
     return dict(
         combo_mask=cmask[:L],
         combo_continue=c_cont[:L],
@@ -1502,6 +1510,92 @@ def compute_combo_aux_targets(
     )
 
 
+def align_my_cast_legality_for_k(
+    block,
+    g_me: np.ndarray,
+    side: int,
+    K_seg: int,
+    cs_t: np.ndarray,
+    me_cards_seg: np.ndarray,
+    t_obs: np.ndarray,
+    shifted_intent: np.ndarray,
+    card_ready: np.ndarray,
+    s_off: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build `(my_ch1 [L,5], m1_my [L,5])` mapping execution-time `u = t + K` card cast/payment to `t` slots.
+
+    When `K_seg > 0` and CycleCard rotates the hand between `t` and `t + K`, cleanly remaps the paid
+    slots back to the visible decision-time slots at `t`. If cards are consumed/drawn in the pending
+    queue and cannot be uniquely mapped, masks `m1_my` to False instead of teaching wrong slots.
+    """
+    from . import tables_v14 as T14
+
+    L = len(t_obs)
+    my_cast_legal = (np.asarray(shifted_intent, dtype=np.int64) == M14.USE_CARD_INTENT) & np.asarray(card_ready, dtype=bool)
+    my_ch1 = np.zeros((L, 5), dtype=bool)
+
+    if int(K_seg) <= 0:
+        my_cost0 = np.maximum(np.rint(cs_t[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
+        my_ch1[:, 0] = my_cast_legal
+        for sq in range(1, 5):
+            my_ch1[:, sq] = my_cast_legal & (sq < my_cost0)
+        return my_ch1, np.ones((L, 5), dtype=bool)
+
+    c, x = block.cache, block.x
+    g_u = np.asarray(g_me, dtype=np.int64) + int(K_seg)
+    cards_u = np.asarray(c.p_cards[g_u, side], dtype=np.int64)
+    chars_u = np.asarray(c.p_i8[g_u, side, 1], dtype=np.int64)
+    front_u = cards_u[:, 0]
+    cidx_u = T14.card_index(chars_u, front_u)
+    t_cost = T14.CARD_COST_V14[cidx_u]
+    ext_u = np.asarray(x.ok[g_u], dtype=bool)
+    base = np.where(ext_u, np.asarray(x.p_card_cost[g_u, side, 0], dtype=np.int64), t_cost)
+    base = np.where(base >= T14.NO_CARD, t_cost, base)
+    base = np.where(front_u == 12, 0, base)
+    meta_u = np.asarray(c.frame_meta[g_u], dtype=np.int64)
+    w_u = np.where(meta_u[:, 5] == 2, meta_u[:, 0], 21)
+    cloudy_u = (w_u == 5) & (front_u >= 200) & (base > 1)
+    cost_u = np.maximum(np.where(cloudy_u, base - 1, base), 1)
+
+    no_card = int(T14.NO_CARD)
+    h_t = np.asarray(me_cards_seg[t_obs], dtype=np.int64)
+    h_u = np.asarray(me_cards_seg[t_obs + int(K_seg)], dtype=np.int64)
+    same = np.all(h_t == h_u, axis=1)
+
+    m1_my = np.zeros((L, 5), dtype=bool)
+    if same.any():
+        m1_my[same, :] = True
+        my_ch1[same, 0] = my_cast_legal[same]
+        for sq in range(1, 5):
+            my_ch1[same, sq] = my_cast_legal[same] & (sq < cost_u[same])
+
+    diff_idx = np.flatnonzero(~same)
+    for i in diff_idx.tolist():
+        ht_occ = [int(v) for v in h_t[i] if int(v) < no_card]
+        hu_occ = [int(v) for v in h_u[i] if int(v) < no_card]
+        n_h = len(ht_occ)
+        if n_h == 0 or n_h != len(hu_occ):
+            continue
+        # Only left-packed hands map cleanly without slot ambiguity
+        if any(int(v) >= no_card for v in h_t[i, :n_h]) or any(int(v) >= no_card for v in h_u[i, :n_h]):
+            continue
+        if n_h == 1:
+            rot_shifts = [0] if ht_occ == hu_occ else []
+        else:
+            rot_shifts = [
+                r for r in range(1, n_h)
+                if all(hu_occ[j] == ht_occ[(j + r) % n_h] for j in range(n_h))
+            ]
+        if len(rot_shifts) == 1:
+            r = rot_shifts[0]
+            m1_my[i, :] = True
+            if my_cast_legal[i]:
+                k_pay = min(int(cost_u[i]), n_h)
+                for j in range(k_pay):
+                    my_ch1[i, (j + r) % n_h] = True
+    return my_ch1, m1_my
+
+
 def _compute_segment_aux_targets(
     block,
     g0: int,
@@ -1509,6 +1603,7 @@ def _compute_segment_aux_targets(
     side: int,
     L_obs: int,
     AS14,
+    K_shift: int = 0,
 ) -> dict[str, np.ndarray]:
     """Compute true-frame segment-bounded aux targets (`opp8`, `opp15`, `risk`, `hp60`, `bullet`, `bullet_threat`)."""
     from .opp_pred import ACTION_CLASS_V14_LUT
@@ -1557,8 +1652,14 @@ def _compute_segment_aux_targets(
         if c.p_u16.shape[2] > 8
         else np.zeros(L_raw, dtype=np.int64)
     )
-    combo_tg = compute_combo_aux_targets(act_m, hits_m, hp[:, side], act_o, hp[:, opp], L_obs=L_obs)
-    be_pre = compute_be_pre_mask(act_m, L_obs=L_obs)
+    limit_o = (
+        np.asarray(c.p_u16[g0:g1, opp, 6], dtype=np.int64)
+        if c.p_u16.shape[2] > 6
+        else None
+    )
+    combo_tg = compute_combo_aux_targets(act_m, hits_m, hp[:, side], act_o, hp[:, opp], limit_o=limit_o, L_obs=L_obs)
+    k_s = max(0, int(K_shift))
+    be_pre = compute_be_pre_mask(act_m, L_obs=L_raw)[k_s : k_s + int(L_obs)]
 
     return dict(
         opp8=opp8,
@@ -1751,8 +1852,8 @@ def load_blocks_v14_episodes(
                     # Single u = t + K label shift (zero double-shift!)
                     shifted = _shift_labels_once_for_k(lab0, K_seg, L)
 
-                    # All 6 aux targets: opp8, opp15, risk, hp60, bullet + NON-TRIVIAL 10-slot card_legality!
-                    aux_tg = _compute_segment_aux_targets(block, g0, g1, side, L, AS14)
+                    # All aux targets (be_pre shifted by K_seg to align with execution u=t+K_seg) + 10-slot card_legality!
+                    aux_tg = _compute_segment_aux_targets(block, g0, g1, side, L, AS14, K_shift=K_seg)
 
                     cs = xb["card_slots"]  # [L, 10, CARD_SLOT_DIM]
                     slot_raw_valid = cs[:, :, s_off + 0] > 0.5
@@ -1776,19 +1877,17 @@ def load_blocks_v14_episodes(
                     #        for my slot0 + payment slots, and opp 10f legal cast for opp slots 5..9
                     #   ch2: future card consumption/cast within 60f (my slots 0..4 + opp slots 5..9)
                     ch0 = np.concatenate((my_dep[30], op_dep[30]), axis=1)
-                    my_cast_legal = (shifted["intent"] == M14.USE_CARD_INTENT) & card_ready
-                    my_cost0 = np.maximum(np.rint(cs[:, 0, s_off + 1] * 5.0).astype(np.int64), 1)
-                    my_ch1 = np.zeros((L, 5), dtype=bool)
-                    my_ch1[:, 0] = my_cast_legal
-                    for sq in range(1, 5):
-                        my_ch1[:, sq] = my_cast_legal & (sq < my_cost0)
+                    my_ch1, m1_my = align_my_cast_legality_for_k(
+                        block, g_me, side, K_seg, cs, me_cards_seg, t_obs,
+                        shifted["intent"], card_ready, s_off,
+                    )
                     op_ch1 = op_dep[10] & usable_now[:, 5:10]
                     ch1 = np.concatenate((my_ch1, op_ch1), axis=1)
                     ch2 = np.concatenate((my_dep[60], op_dep[60]), axis=1)
                     card_leg = np.stack((ch0, ch1, ch2), axis=-1).astype(np.float32)
 
                     m0 = slot_vis_valid & np.concatenate((my_kn[30], op_kn[30]), axis=1)
-                    m1 = slot_vis_valid & np.concatenate((np.ones((L, 5), dtype=bool), op_kn[10]), axis=1)
+                    m1 = slot_vis_valid & np.concatenate((m1_my, op_kn[10]), axis=1)
                     m2 = slot_vis_valid & np.concatenate((my_kn[60], op_kn[60]), axis=1)
                     card_leg_mask = np.stack((m0, m1, m2), axis=-1)
 

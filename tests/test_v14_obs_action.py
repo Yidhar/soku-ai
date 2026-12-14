@@ -1624,4 +1624,94 @@ def test_wave_a_abi_lock_legality_telegraph_be_radar_oriented_and_combo_aux():
     assert isinstance(step_mod, torch.jit.ScriptModule)
 
 
+def test_wave_a7_audit_fixes_spent_extv3_calibrated_countdown_and_rotated_radar():
+    """Verify Wave A7 fixes:
+      1.2: Suwako 304 / 19|989 spent object (img=680, fr=13, coll=2, limit=0, o_seq=8, o_pose=7) has armed=0 & stays in PB under BOTH legacy and ExtObjV3 paths in assemble_v14 & LiveV14.
+      1.4: Calibrated proxy startup countdowns (3|302 seq0=14f, seq1=20f; 4|309=11f; 19|303=12f; 19|304=16f) + np==py parity.
+      1.6: 45-deg rotated narrow laser (AABB edge=0, quad edge>200) -> edge_inside=0, NOT in near radar, assemble_v14 == LiveV14."""
+    from soku_ai import game_knowledge as gk
+    from soku_ai.live_v14 import LiveV14
+
+    # 1.4 Calibrated countdowns + exact np == py parity
+    kn = gk.knowledge()
+    cases = [
+        (3, 302, 0, 14.0),
+        (3, 302, 1, 20.0),
+        (4, 309, 0, 11.0),
+        (19, 303, 0, 12.0),
+        (19, 304, 0, 16.0),
+    ]
+    for ch, ac, sq, exp_f in cases:
+        v_np = kn.fighter_v14([True], [ch], [ac], [sq], [0], [0], [True], [0], [False])
+        v_py = kn.fighter_rows_v14([(True, ch, ac, sq, 0, 0, True, 0, False)])
+        np.testing.assert_array_equal(v_np, v_py)
+        assert float(v_np[0, 34]) == 1.0
+        assert float(v_np[0, 35]) == pytest.approx(exp_f / 60.0)
+
+    # 1.2 Suwako 304 / 19|989 spent object (coll=2, limit=0, img=680, fr=13, o_seq=8, o_pose=7) stays out of PE!
+    for use_v3 in (False, True):
+        sq_o = 8 if use_v3 else -1
+        po_o = 7 if use_v3 else -1
+        flags = w.EXT_OBJ_V2 | w.EXT_V14 | (w.EXT_OBJ_V3 if use_v3 else 0)
+        spent_obj = w.ExtObject(
+            id=9001, x=520.0, y=20.0, vx=0.0, vy=0.0, frame=13, image=680,
+            frame_flags=0, attack_flags=0, action=989, hp=0, hitstop=0, direction=1,
+            n_attack=0, n_hurt=0, active=1, collision_type=2, collision_limit=0,
+            sequence=sq_o, pose=po_o,
+        )
+        f_s = [
+            w.Frame(seq=1, weather=21, match_state=2, players=(
+                w.Fighter(character=5, face=1, x=400.0, y=0.0, action=158),
+                w.Fighter(character=19, face=-1, x=600.0, y=0.0, action=304),
+            )),
+        ]
+        e_s = [
+            w.Ext(seq=1, time=1, flags=flags, players=(
+                w.ExtFighter(frame=0, frame_flags=0x00, card_count=5),
+                w.ExtFighter(frame=20, frame_flags=0x00, card_count=5),
+            ), objects=((), (spent_obj,)), v14=(w.ExtPlayerV14(), w.ExtPlayerV14())),
+        ]
+        blk_s = make_synthetic_v14_block(f_s, e_s)
+        xa_s = A14.assemble_v14(blk_s, [0], [0], g_opp=[0], ready=[True])
+        lv_s = LiveV14(); lv_s.new_segment(); lv_s.push(f_s[0], e_s[0])
+        xl_s = lv_s.features(0, lag=0, K=0, pending=())
+        assert bool(xa_s["obj_e_mask"][0, 0]) is False, f"spent 19|989 leaked into PE (use_v3={use_v3})"
+        assert bool(xl_s["obj_e_mask"][0, 0]) is False
+        assert bool(xa_s["obj_b_mask"][0, 0]) is True and bool(xl_s["obj_b_mask"][0, 0]) is True
+        np.testing.assert_allclose(xl_s["obj_b"], xa_s["obj_b"], atol=1e-6)
+
+    # 1.6 Rotated beam whose AABB encloses player (400, -50) while actual diagonal quad is >200px away:
+    # AABB is (350, -350, 960, 0 -> g_edge=0), rotated ribbon origin=(350, -350), p1=(600, 300), p2=(10, -20)
+    rot_beam = w.ExtObject(
+        id=9100, x=650.0, y=100.0, vx=0.0, vy=0.0, frame=3, image=100,
+        frame_flags=0, attack_flags=0x2, action=851, hp=0, hitstop=0, direction=-1,
+        n_attack=1, n_hurt=0, active=1,
+        attack=((350, -350, 960, 0),),
+        attack_rot=1,
+        attack_rot_box=((600, 300, 10, -20),),
+        collision_type=0, collision_limit=1, sequence=0, pose=0,
+    )
+    f_r = [w.Frame(seq=1, weather=21, match_state=2, players=(
+        w.Fighter(character=5, face=1, x=400.0, y=0.0, action=0),
+        w.Fighter(character=18, face=-1, x=800.0, y=0.0, action=0),
+    ))]
+    e_r = [w.Ext(seq=1, time=1, flags=w.EXT_OBJ_V2 | w.EXT_V14 | w.EXT_OBJ_V3, players=(
+        w.ExtFighter(frame_flags=0x20, card_count=5, hurt=((380, -100, 420, 0),)),
+        w.ExtFighter(frame_flags=0x20, card_count=5),
+    ), objects=((), (rot_beam,)), v14=(w.ExtPlayerV14(), w.ExtPlayerV14()))]
+    blk_r = make_synthetic_v14_block(f_r, e_r)
+    xa_r = A14.assemble_v14(blk_r, [0], [0], g_opp=[0], ready=[True])
+    lv_r = LiveV14(); lv_r.new_segment(); lv_r.push(f_r[0], e_r[0])
+    xl_r = lv_r.features(0, lag=0, K=0, pending=())
+    rcol = {n: i for i, n in enumerate(A14.REL_COLS_V14)}
+    ocol = {n: i for i, n in enumerate(A14.OBJ_COLS_V14)}
+    assert xa_r["obj_e"][0, 0, ocol["oriented_edge"]] * A14.X_MAX > 200.0
+    assert xa_r["obj_e"][0, 0, ocol["edge_inside"]] == 0.0
+    assert xa_r["rel"][0, rcol["near_solid_count"]] == 0.0
+    assert xa_r["rel"][0, rcol["above_solid_count"]] == pytest.approx(0.25)
+    np.testing.assert_allclose(xl_r["rel"], xa_r["rel"], atol=1e-6)
+    np.testing.assert_allclose(xl_r["obj_e"], xa_r["obj_e"], atol=1e-6)
+
+
+
 
