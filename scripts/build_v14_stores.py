@@ -32,7 +32,7 @@ from soku_ai import bc_v14 as BC14  # noqa: E402
 from soku_ai import v14_action as A14  # noqa: E402
 from soku_ai.blocks_v13 import Block  # noqa: E402
 from soku_ai.game_knowledge import knowledge  # noqa: E402
-from soku_ai.model_v12 import object_activation  # noqa: E402
+from soku_ai.object_activation import object_activation  # noqa: E402
 from soku_ai.opp_pred import ACTION_CLASS_V14_LUT  # noqa: E402
 from soku_ai.opponent_profile_v14 import profile_match_v14  # noqa: E402
 from soku_ai.wire_cache import playable_segments_from_cache  # noqa: E402

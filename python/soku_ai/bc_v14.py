@@ -8,7 +8,7 @@ Implements every V14 BC upgrade from `v14_architecture_spec.md` (Module 5 / Sect
      (`UseCard`) and `chord`/`dir` biases strictly on legal cancellable windows.
   4. Bounded annealed `onset_weight`: applied ONLY to `dir` change frames (`dir_onset_mask`),
      strictly capped at `<= 1.50`, linearly annealed to `1.0` over the last 20% of training steps,
-     paired with `validate_dir_change_rate_gate` enforcing `dir_change_rate in [0.20, 0.24]`.
+     paired with a post-calibration sampled DIRECT gate in [0.15, 0.23] (at least 256 decisions).
   5. Training-only auxiliary supervision for `h_bullet`, `aux_*` (`opp8`, `opp15`, `risk20`, `hp60`),
      AND `aux_card_legality` (`[T, B, 10, 3]` affordability / legal-now / cast target so `card_emb`
      and `CardSlotMLP` learn true semantics instead of freezing at random init).
@@ -19,6 +19,8 @@ Implements every V14 BC upgrade from `v14_architecture_spec.md` (Module 5 / Sect
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,9 @@ ONSET_ANNEAL_TAIL_FRAC = 0.20
 # P0-9: Recalibrated to empirical human ground truth (0.17–0.20) with healthy headroom
 DIR_CHANGE_RATE_LO = 0.15
 DIR_CHANGE_RATE_HI = 0.23
+POST_GATE_SEED = 140014
+POST_GATE_MIN_DIRECT = 256
+POST_GATE_SCHEMA = "v14_postcal_direct_v1"
 
 # P0-2: Proven V13 + V14 rare-event oversampling & anti-copycat regularizers
 # High-impact mechanic weathers: Cloudy(2), SpringHaze(5), SunShower(8), MountainVapor(11),
@@ -433,10 +438,10 @@ def validate_dir_change_rate_gate(
         sample_rate = float((pred_sample != pv).mean())
         sample_passed = bool(float(lo) <= sample_rate <= float(hi))
 
-        if mode == "sample":
+        # Argmax is descriptive only when reporting both. It must never
+        # overturn a failing stochastic policy.
+        if mode in ("sample", "both"):
             rate, passed = sample_rate, sample_passed
-        elif mode == "both":
-            rate, passed = argmax_rate, (argmax_passed or sample_passed)
         else:
             rate, passed = argmax_rate, argmax_passed
 
@@ -686,7 +691,8 @@ def calibrate_per_char_v14(
       - `intent=5` (`UseCard`) bias on legal ready cancellable windows (`cancellable & sup & card_ready`)
       - `chord` (12-way) & `dir` (9-way) logit bias shifts on legal cancellable Direct windows
     Computes exact fixed-point shifts per character `c in 0..19` (falling back to global shift when
-    a character has fewer than `min_samples_per_char` legal cancellable frames).
+    a character has fewer than `min_samples_per_char` legal cancellable frames or
+    only one observed class). A card zero in a small replay set is not a ban.
 
     P1-6 Persistence & Off-by-1 Fix:
       - Fallback character index uses `x["ids"][:, 2] - 1` (`0..19`, fixing off-by-1!).
@@ -813,6 +819,10 @@ def calibrate_per_char_v14(
         y = torch.cat(y_list, dim=0)
         hm = float(y.mean().item())
         pm_before = float(torch.sigmoid(z.double()).mean().item())
+        if not 0.0 < hm < 1.0:
+            # The unconstrained logistic MLE is infinite. Never turn an
+            # all-negative (or all-positive) held-out sample into a hard prior.
+            return 0.0, hm, pm_before, pm_before, int(len(z))
         target = min(max(hm, 1e-6), 1.0 - 1e-6)
         delta = float(BC13.solve_bias(z, target))
         pm_after = float(torch.sigmoid(z.double() + delta).mean().item())
@@ -839,9 +849,11 @@ def calibrate_per_char_v14(
         c_d, c_h, c_before, c_after, c_n = _solve_card_bias(bk["card_z"], bk["card_y"])
         ch_s, ch_n = _solve_cat(bk["ch_l"], bk["ch_y"], M14.N_CHORD)
         dir_s, dir_n = _solve_cat(bk["dir_l"], bk["dir_y"], M14.N_DIR)
-        use_char_card = c_n >= min_samples_per_char
+        use_char_card = c_n >= min_samples_per_char and c_h is not None and 0.0 < c_h < 1.0
         use_char_direct = ch_n >= min_samples_per_char
         eff_card_d = float(c_d if use_char_card else g_card_d)
+        if c_n and not use_char_card:
+            c_after = float(torch.sigmoid(torch.cat(bk["card_z"]).double() + eff_card_d).mean())
         eff_ch_s = ch_s if use_char_direct else g_ch_shift
         eff_dir_s = dir_s if use_char_direct else g_dir_shift
 
@@ -864,6 +876,9 @@ def calibrate_per_char_v14(
             human_use_card_rate=c_h,
             model_use_card_before=c_before,
             model_use_card_after=c_after,
+            card_positives=round(c_h*c_n) if c_n else 0,
+            card_source=("per_char" if use_char_card else
+                         "global" if g_card_h is not None and 0.0 < g_card_h < 1.0 else "unchanged"),
             chord_shift=eff_ch_s.tolist(),
             dir_shift=eff_dir_s.tolist(),
             used_char_specific=bool(use_char_card or use_char_direct),
@@ -905,6 +920,146 @@ class MatchEpisodeV14:
     won: bool | None
     x_seq: dict[str, np.ndarray]    # each value [L, ...] (with causal match-persistent opp_profile!)
     tg_seq: dict[str, np.ndarray]   # each value [L, ...], incl. round_reset [L] bool
+
+
+def model_state_sha256_v14(state):
+    """Hash named model tensors, including persistent per-character calibration.
+
+    Independent of storage pointers, file packaging, device and dict insertion order.
+    """
+    if not isinstance(state, dict) or not state:
+        raise ValueError("missing V14 model state")
+    digest = hashlib.sha256()
+    for name, tensor in sorted(state.items()):
+        if not isinstance(name, str) or not torch.is_tensor(tensor):
+            raise ValueError("invalid V14 model state")
+        header = json.dumps((name, str(tensor.dtype), list(tensor.shape)), separators=(",", ":")).encode()
+        digest.update(len(header).to_bytes(8, "big"))
+        digest.update(header)
+        raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+        digest.update(raw)
+    return digest.hexdigest()
+
+
+def _gate_match_key(ep):
+    # Stream episode names end in :s0 or :s1. Both sides of a replay must be
+    # on the same side of this split, regardless of round or actor window.
+    key = ep.match_id
+    if not isinstance(key, str) or not key:
+        raise ValueError("a replay identifier is required for the BC gate")
+    key = key[:-3] if key.endswith((":s0", ":s1")) else key
+    if not key:
+        raise ValueError("empty BC replay identity")
+    return key
+
+
+def split_postgate_episodes(episodes):
+    """Reserve a deterministic match-disjoint subset before *any* validation.
+
+    A lone match can calibrate, but cannot produce a passing release gate.
+    """
+    groups = {}
+    for ep in episodes:
+        groups.setdefault(_gate_match_key(ep), {}).setdefault(ep.side, ep)
+    keys = sorted(groups, key=lambda k: hashlib.sha256(("v14-postgate:" + k).encode()).digest())
+    cut = (len(keys) + 1) // 2
+
+    def items(ids):
+        return [groups[k][s] for k in ids for s in sorted(groups[k])]
+
+    return items(keys[:cut]), items(keys[cut:])
+
+
+@torch.no_grad()
+def post_calibration_gate_v14(net, calibration_episodes, holdout_episodes, *, chunk=CHUNK_BC_V14):
+    """Evaluate the actual calibrated action sampler, never a teacher-forced direction.
+
+    Count each eligible (match, side, observation) once, carrying both memories
+    from episode start. No repeated draws, padded frames, training augmentation,
+    teacher intent filter or artificial inflation of the DIRECT denominator.
+    """
+    if type(chunk) is not int or chunk < 1:
+        raise ValueError("invalid BC gate chunk")
+    cal_ids = {_gate_match_key(ep) for ep in calibration_episodes}
+    episodes = {}
+    for ep in holdout_episodes:
+        key = _gate_match_key(ep)
+        if key in cal_ids:
+            raise ValueError("BC holdout overlaps validation/calibration replay")
+        episodes.setdefault((key, ep.side), ep)
+    device = next(net.parameters()).device
+    # A private CPU stream makes the actual uniform draws independent of
+    # training, validation, device and any other use of the global RNG.
+    rng = torch.Generator(device="cpu").manual_seed(POST_GATE_SEED)
+    n = changed = eligible = 0
+    was_training = net.training
+    net.eval()
+    try:
+        for _, ep in sorted(episodes.items()):
+            hf = hs = None
+            tg = ep.tg_seq
+            length = len(tg["sup"])
+            if "prev_dir" not in tg or len(tg["prev_dir"]) != length:
+                raise ValueError("BC gate needs real prev_dir observations")
+            for start in range(0, length, chunk):
+                span = slice(start, start + chunk)
+                x = {k: torch.as_tensor(v[span], device=device).unsqueeze(1) for k, v in ep.x_seq.items()}
+                resets = {k + "s": torch.as_tensor(tg[k][span], device=device).bool().reshape(-1, 1)
+                          for k in ("round_reset", "match_reset") if k in tg}
+                feat, hf, hs, _, _ = net.forward_chunk(x, h_fast0=hf, h_slow0=hs, **resets)
+                prev = torch.as_tensor(tg["prev_dir"][span], device=device).reshape(-1)
+                valid = torch.as_tensor(tg["sup"][span], device=device).reshape(-1).bool()
+                valid = valid & (prev >= 0) & (prev < M14.N_DIR)
+                features = feat[:, 0][valid]
+                count = features.size(0)
+                if not count:
+                    continue
+                draws = torch.rand(count, M14.U_DIM_V14, generator=rng, device="cpu").to(device)
+                intent, direction, *_ = net.sample(
+                    features, temperature=1., greedy=False, rng_u=draws,
+                    char_idx=x["ids"][:, 0, 2][valid],
+                    allow_use_card=M14.allow_use_card(x)[:, 0][valid],
+                )
+                direct = intent == M14.DIRECT_INTENT
+                eligible += count
+                n += int(direct.sum())
+                changed += int((direct & (direction != prev[valid])).sum())
+    finally:
+        net.train(was_training)
+    rate = changed / n if n else None
+    passed = bool(cal_ids and n >= POST_GATE_MIN_DIRECT and DIR_CHANGE_RATE_LO <= rate <= DIR_CHANGE_RATE_HI)
+    return dict(schema=POST_GATE_SCHEMA, stage="post_calibration", split="match_disjoint",
+                mode="sample", temperature=1., seed=POST_GATE_SEED, n=n, changed=changed, eligible=eligible,
+                sample_rate=rate, dir_change_rate=rate, lo=DIR_CHANGE_RATE_LO, hi=DIR_CHANGE_RATE_HI,
+                sample_passed=passed, passed=passed, calibration_matches=len(cal_ids),
+                holdout_matches=len({k for k, _ in episodes}), model_sha256=model_state_sha256_v14(net.state_dict()))
+
+
+def require_post_calibration_gate(ck):
+    """Fail closed for old, pre-calibration, undersized, stale or inconsistent BC gates."""
+    gate = ck.get("dir_change_gate")
+    cal = ck.get("calibration")
+    if (not isinstance(gate, dict) or not isinstance(cal, dict)
+            or not all(isinstance(cal.get(k), dict) for k in ("global_shifts", "per_char"))):
+        raise ValueError("missing post-calibration BC gate")
+    expected = dict(schema=POST_GATE_SCHEMA, stage="post_calibration", split="match_disjoint", mode="sample",
+                    temperature=1., seed=POST_GATE_SEED, lo=DIR_CHANGE_RATE_LO, hi=DIR_CHANGE_RATE_HI)
+    if any(type(gate.get(k)) is not type(v) or gate[k] != v for k, v in expected.items()):
+        raise ValueError("wrong post-calibration BC gate protocol")
+    n, changed = gate.get("n"), gate.get("changed")
+    if (any(type(gate.get(k)) is not int for k in ("n", "changed", "holdout_matches", "calibration_matches"))
+            or min(gate["holdout_matches"], gate["calibration_matches"]) < 1
+            or n < POST_GATE_MIN_DIRECT or not 0 <= changed <= n
+            or type(gate.get("eligible", n)) is not int or gate.get("eligible", n) < n):
+        raise ValueError("insufficient or invalid post-calibration BC counts")
+    rate = changed / n
+    if (not DIR_CHANGE_RATE_LO <= rate <= DIR_CHANGE_RATE_HI
+            or gate.get("sample_rate") != rate or gate.get("dir_change_rate") != rate
+            or gate.get("sample_passed") is not True or gate.get("passed") is not True):
+        raise ValueError("post-calibration BC sample rate failed")
+    if gate.get("model_sha256") != model_state_sha256_v14(ck.get("model")):
+        raise ValueError("post-calibration gate does not match the BC model state")
+    return gate
 
 
 def make_synthetic_match_episode(

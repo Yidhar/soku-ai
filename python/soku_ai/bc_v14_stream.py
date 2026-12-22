@@ -1042,6 +1042,9 @@ def collect_val_episodes(
             for side in (0, 1):
                 ep = assemble_episode_v14(blk, m, side, rng=rng, seed=seed)
                 if ep is not None and int(ep.x_seq["self"].shape[0]) >= 4:
+                    # Prefer replay bytes over file aliases for calibration vs holdout.
+                    if m.get("sha256") or m.get("rep_sha256"):
+                        ep.match_id = str(m.get("sha256") or m["rep_sha256"]).lower() + f":s{side}"
                     eps.append(ep)
                     if len(eps) >= int(max_episodes):
                         return eps
@@ -1305,6 +1308,15 @@ def train_bc_v14_stream(
     last_val: dict[str, float] = {}
     last_gate: dict[str, Any] = {}
     val_eps: list[BC14.MatchEpisodeV14] = []
+    gate_eps: list[BC14.MatchEpisodeV14] = []
+
+    def load_validation_split():
+        # Reserve the holdout before best-model selection, not just before
+        # calibration. Never evaluate these episodes via a resampling batcher.
+        return BC14.split_postgate_episodes(collect_val_episodes(
+            ring, max_episodes=max(batch_size, 64), val_frac=val_frac,
+            split_manifest=sm_obj, val_block_dirs=static_val_dirs or None, seed=seed,
+        ))
 
     try:
         net.train()
@@ -1374,14 +1386,7 @@ def train_bc_v14_stream(
 
                 if val_every > 0 and (step % int(val_every) == 0) and step < int(steps):
                     if not val_eps:
-                        val_eps = collect_val_episodes(
-                            ring,
-                            max_episodes=max(batch_size, 64),
-                            val_frac=val_frac,
-                            split_manifest=sm_obj,
-                            val_block_dirs=static_val_dirs or None,
-                            seed=seed,
-                        )
+                        val_eps, gate_eps = load_validation_split()
                     last_val, last_gate, _ = evaluate_val(
                         net, val_eps, batch_size=batch_size, chunk=chunk,
                         n_batches=val_batches, seed=seed, device=dev,
@@ -1408,15 +1413,9 @@ def train_bc_v14_stream(
 
         # Final validation & optional per-character temperature calibration
         if not val_eps:
-            val_eps = collect_val_episodes(
-                ring,
-                max_episodes=max(batch_size, 64),
-                val_frac=val_frac,
-                split_manifest=sm_obj,
-                val_block_dirs=static_val_dirs or None,
-                seed=seed,
-            )
+            val_eps, gate_eps = load_validation_split()
         cal_report: dict[str, Any] = {}
+        release_gate: dict[str, Any] = {}
         if val_eps:
             last_val, last_gate, cal_batches = evaluate_val(
                 net, val_eps, batch_size=batch_size, chunk=chunk,
@@ -1424,20 +1423,23 @@ def train_bc_v14_stream(
             )
             if calibrate_final and cal_batches:
                 cal_report = BC14.calibrate_per_char_v14(net, cal_batches, device=dev)
+                release_gate = BC14.post_calibration_gate_v14(net, val_eps, gate_eps, chunk=chunk)
                 _atomic_save_ckpt(
                     out / "final_calibrated.pt", net, config=run_cfg,
-                    extra=dict(step=step, val_metrics=last_val, dir_change_gate=last_gate, calibration=cal_report),
+                    extra=dict(step=step, val_metrics=last_val, pre_calibration_dir_change_gate=last_gate,
+                               dir_change_gate=release_gate, calibration=cal_report),
                 )
 
         summary = dict(
             steps=step,
             final_loss=float(last_metrics.get("total", 0.0)),
             val_metrics=last_val,
-            dir_change_gate=last_gate,
+            pre_calibration_dir_change_gate=last_gate,
+            dir_change_gate=release_gate,
             calibration=cal_report,
             best_val_loss=best_val_loss if np.isfinite(best_val_loss) else None,
             final_ckpt=str(out / "final.pt"),
-            calibrated_ckpt=str(out / "final_calibrated.pt") if (out / "final_calibrated.pt").is_file() else None,
+            calibrated_ckpt=str(out / "final_calibrated.pt") if release_gate else None,
             seconds=round(time.monotonic() - t0, 2),
         )
         (out / "summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
