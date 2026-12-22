@@ -3,14 +3,16 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
+from .frame_rules import (
+    HOLD_DURATIONS_LEGACY, HOLD_DURATIONS_V8, is_blockstun, is_crushed,
+    is_hitstun_v9, is_recoverable_exit_state, is_sentinel_object,
+)
 from .cards import CARD_VOCAB_SIZE, char_scoped_card_id, hand_card_features
 
 # Legacy default preserved for v3..v7 callers and existing unit tests; v8 paths opt in explicitly via FEATURE_VERSION_V8.
 FEATURE_VERSION = 4
 FEATURE_VERSION_V8 = 8
 PREV_ACTION_DIM = 17
-HOLD_DURATIONS_LEGACY = (1, 2, 3, 6)
-HOLD_DURATIONS_V8 = (1, 2, 3, 4)
 NUM_NUMERIC_V8 = 134
 QUERY_DIM_V8 = 214
 # v9 = v8 layout + 10 appended state dims (grab / air-tech / ground-tech / air-guard / invulnerable,
@@ -233,16 +235,8 @@ def is_teching(a: int) -> bool:
     return (a in (180, 181)) or (197 <= a <= 199)
 
 
-def is_crushed(a: int) -> bool:
-    return a in (143, 145)
-
-
 # --- v9 corrected predicates (SokuLib Action.hpp: 97/98 knocked down, 100 ACTION_GRABBED, 101..107 throw
 #     victim follow-ups, 180/181 air tech (still hittable), 197..199 ground tech (invulnerable)) ---
-
-def is_hitstun_v9(a: int) -> bool:
-    return 50 <= a < 97
-
 
 def is_knockdown_v9(a: int) -> bool:
     return 97 <= a <= 99
@@ -275,10 +269,6 @@ def is_rightblock(a: int) -> bool:
 
 def is_wrongblock(a: int) -> bool:
     return 159 <= a <= 166
-
-
-def is_blockstun(a: int) -> bool:
-    return 150 <= a <= 166
 
 
 def is_border_escape(a: int) -> bool:
@@ -317,21 +307,10 @@ def is_in_hit_combo(a: int) -> bool:
     return (50 <= a <= 99) or (a == 100)
 
 
-def is_recoverable_exit_state(a: int) -> bool:
-    return (50 <= a <= 99) or (a in (100, 143, 145, 180, 181)) or (197 <= a <= 199)
-
-
 def safe_spirit(s: int) -> int:
     """Clamp Wire v3 u16 negative spirit wraparound (e.g. 65531 = -5 during air-crush 145) cleanly to [0, 1000]."""
     v = int(s)
     return 0 if (v < 0 or v > 1000) else v
-
-
-def is_sentinel_object(o) -> bool:
-    """Drop Soku far-offscreen zero-hitbox helper objects whose pos stores timer/sentinel bits (±1e10).
-    Preserves 100% of on-screen w==0, h==0, collision==0 projectile/laser telegraphs.
-    """
-    return o.w == 0 and o.h == 0 and (abs(o.x) > 3000.0 or abs(o.y) > 3000.0)
 
 
 def _visual_state_flags(a: int, v9: bool = False) -> tuple[float, ...]:

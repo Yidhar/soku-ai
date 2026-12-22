@@ -42,6 +42,10 @@ def test_mode_guard(tmp_path,monkeypatch):
     assert "side=1" in target.read_text() and "port=17023" in target.read_text()
     with pytest.raises(ValueError):mod.configure("agent_control",path=target,fast_replay=1)
 
+LEGACY_LIVE = pytest.mark.skip(reason="run_agent.py is V14-only since V14.1 (Mushin 1); pre-V14 checkpoints are no longer served live")
+
+
+@LEGACY_LIVE
 def test_group_split_two_perspectives_and_agents(tmp_path):
     with Server(("127.0.0.1",0),Handler) as server:
         t=threading.Thread(target=server.serve_forever);t.start()

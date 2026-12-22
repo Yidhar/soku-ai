@@ -56,7 +56,11 @@ class Frame:
 # ExtNet / ExtConfirmed when present), two fixed-size ExtPlayerV14 records [P1, P2] (62 bytes each, 124 bytes total).
 # Carries V14 Actor-fair HUD/visual/skill/flight/charge fields plus CTDE Critic-only internal timers (clearly
 # separated; Actor must NEVER read CTDE-only fields). Older packets without EXT_V14 decode with Ext.v14 = None.
-EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 256, 0x01, 0x02
+EXT_KIND, EXT_FLAG, EXT_OBJ_CAP, EXT_OBJ_V2, EXT_NET = 6, 0x80, 512, 0x01, 0x02
+EXT_LEGACY_OBJ_CAP = 256
+# A wide writer marks kind 6 when either player crosses 256. Ordinary
+# packets and the V3 object layout are unchanged. This is not EXT_TRUNCATED.
+EXT_WIDE_OBJECTS = 0x40
 EXT_CONFIRMED, EXT_TRUNCATED, EXT_V14, EXT_OBJ_V3, CONFIRMED_KIND = 0x04, 0x08, 0x10, 0x20, 7
 EXT_HEAD, EXT_PLAYER, EXT_OBJECT, EXT_OBJECT2, EXT_OBJECT3, EXT_BOX, EXT_NETB, EXT_CONFB, EXT_PLAYER_V14 = map(Struct, (
     "<I4B4H", "<4Ih4B60ih2Bf2H3f5H16s2h2H2f3H2B8i160s", "<I4f4IH2hb5B", "<I4f4IH2hb5BBbBb2h",

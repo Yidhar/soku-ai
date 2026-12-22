@@ -84,7 +84,10 @@ struct ExtPlayerV14 {
  i16 spellStopCounter;       // +0x4A6: CTDE-only / SMDP freeze dt=0 (per-player spellStopCounter)
 };
 constexpr u8 extV14=0x10;
-constexpr unsigned extObjCap=256; // per player (the frame packet above stops at 128 for both players together)
+constexpr unsigned extLegacyCap=256,extObjCap=512; // per player; ordinary frame still 128 combined
+// Advertise the wide writer only on frames crossing the old cap. No change
+// to the header layout, object layout, or bytes of ordinary <=256 frames.
+constexpr u8 extWideObjects=0x40;
 #pragma pack(pop)
 static_assert(sizeof(ExtBox)==16 && sizeof(ExtHead)==16 && sizeof(ExtPlayer)==528 && sizeof(ExtObj)==56 && sizeof(ExtObjV3)==60 && sizeof(ExtNet)==8 && sizeof(ExtConfirmed)==5 && sizeof(ExtPlayerV14)==62);
 static_assert(std::endian::native==std::endian::little);

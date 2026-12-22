@@ -11,6 +11,7 @@
 #include <utility>
 #include <intrin.h>
 #include "wire.hpp"
+#include "ext_budget.hpp"
 HRESULT nullSound(REFIID iid,void** out); // null_sound.cpp
 namespace {
 namespace S=SokuLib;
@@ -325,16 +326,25 @@ void writeExtV14(BYTE* dst,S::BattleManager& bm){
  extPlayerV14(v14[1],bm.rightCharacterManager);
  memcpy(dst,v14,sizeof v14);
 }
-// Every object of the player's list in list order (the tool does not skip inactive ones); `total` counts them
-// all, at most extObjCap are written. Returns the number written.
+// Count all objects, including inactive ones. Preserve list order on the wire.
+// Only rank if the actual budget would be exceeded.
 unsigned extObjects(BYTE*& w,const BYTE* player,u16& total,unsigned cap=extObjCap){
- total=0;unsigned sent=0;
+ total=0;
  auto* mgr=rd<const BYTE*>(player,0x6F8);if(!mgr)return 0;
  auto* head=rd<const BYTE*>(mgr,0x5C);auto size=rd<u32>(mgr,0x60);if(!head)return 0;
- auto* node=rd<const BYTE*>(head,0);
- for(unsigned i=0;i<size&&node&&node!=head&&total<65535;i++,node=rd<const BYTE*>(node,0)){
-  ++total;if(sent>=cap)continue;
-  ++sent;ExtObjV3 e{};auto* o=rd<const BYTE*>(node,8);ExtBoxes b;
+ auto walk=[&](auto visit){
+  auto* node=rd<const BYTE*>(head,0);
+  for(unsigned i=0;i<size&&i<65535&&node&&node!=head;i++,node=rd<const BYTE*>(node,0))
+   visit(rd<const BYTE*>(node,8));
+ };
+ auto rank=[](const BYTE* o){
+  if(!o)return ext_budget::inactive;
+  auto* fd=rd<const BYTE*>(o,0x150);
+  return ext_budget::priority(rd<u32>(o,0x34C)!=0,rd<u8>(o,0x1CB),rd<u8>(o,0x1CC),rd<i16>(o,0x184),
+                              u8(rd<u32>(o,0x190)),rd<i8>(o,0x194),fd?rd<u32>(fd,0x50):0);
+ };
+ auto emit=[&](const BYTE* o){
+  ExtObjV3 e{};ExtBoxes b;
   if(o){
    e.id=u32(reinterpret_cast<uintptr_t>(o));
    e.x=rd<u32>(o,0xEC);e.y=rd<u32>(o,0xF0);e.vx=rd<u32>(o,0xF4);e.vy=rd<u32>(o,0xF8);e.dir=rd<i8>(o,0x104);
@@ -352,8 +362,8 @@ unsigned extObjects(BYTE*& w,const BYTE* player,u16& total,unsigned cap=extObjCa
   memcpy(w,b.hurt,nh*sizeof(ExtBox));w+=nh*sizeof(ExtBox);
   memcpy(w,b.attack,na*sizeof(ExtBox));w+=na*sizeof(ExtBox);
   for(unsigned k=0;k<na;k++)if(b.attackRot>>k&1){memcpy(w,&b.rot[k],sizeof(ExtBox));w+=sizeof(ExtBox);}
- }
- return sent;
+ };
+ return ext_budget::write(size,cap,total,walk,rank,emit);
 }
 // Worst-case size of an extension body (without the packet header, including optional ExtPlayerV14[2]).
 constexpr size_t extBodyMax=sizeof(ExtHead)+2*sizeof(ExtPlayer)+2*extObjCap*(sizeof(ExtObjV3)+15*sizeof(ExtBox))+2*sizeof(ExtPlayerV14);
@@ -371,6 +381,7 @@ size_t buildExt(BYTE* out,S::BattleManager& bm,const S::KeyInput* const injected
  for(unsigned i=0;i<2;i++){
   extPlayer(players[i],*c[i],injected?injected[i]:nullptr);
   head.sent[i]=u16(extObjects(w,reinterpret_cast<const BYTE*>(c[i]),head.total[i],objCap));
+  if(objCap==extObjCap && head.total[i]>extLegacyCap)head.flags|=extWideObjects;
  }
  memcpy(out,&head,sizeof head);memcpy(out+sizeof head,players,sizeof players);
  return size_t(w-out);
@@ -519,8 +530,12 @@ void snapshot(Slot& s){
  static BYTE ext[extBodyMax];
  size_t n=buildExt(ext,*bm,nullptr,extObjCap,extV14);
  writeExtV14(ext+n,*bm);n+=2*sizeof(ExtPlayerV14);
- for(unsigned cap:{64u,16u,0u}){
+ // A wider live snapshot must not jump directly from 512 to 64 when
+ // the previous 256-object budget would still fit in the 48 KiB slot.
+ for(unsigned cap:{384u,extLegacyCap,128u,64u,16u,0u}){
   if(fl+n<=slotBytes)break;
+  ExtHead prior{};memcpy(&prior,ext,sizeof prior);
+  if(prior.sent[0]<=cap && prior.sent[1]<=cap)continue;
   n=buildExt(ext,*bm,nullptr,cap,u8(extTruncated|extV14));
   writeExtV14(ext+n,*bm);n+=2*sizeof(ExtPlayerV14);
   s.flags=1;

@@ -40,13 +40,13 @@ def test_roster_scan_and_shared_lazy_cache(tmp_path, monkeypatch):
     save(tmp_path / "char_4.pt", 4, ppo=True)
     save(tmp_path / "fallback.pt", 0)
     reads = []
-    load = roster.read_inference_checkpoint
+    load = roster.RosterRouter._read_checkpoint
 
     def record(path):
         reads.append(path.name)
         return load(path)
 
-    monkeypatch.setattr(roster, "read_inference_checkpoint", record)
+    monkeypatch.setattr(roster.RosterRouter, "_read_checkpoint", staticmethod(record))
     router = roster.RosterRouter(tmp_path)
     assert not reads
     specialist, info = router.resolve(4)
@@ -104,6 +104,10 @@ def test_manifest_cannot_escape(tmp_path, section, relative):
         roster.RosterRouter(tmp_path)
 
 
+LEGACY_LIVE = pytest.mark.skip(reason="run_agent.py is V14-only since V14.1 (Mushin 1); pre-V14 checkpoints are no longer served live")
+
+
+@LEGACY_LIVE
 @pytest.mark.parametrize(("options", "policy", "temps"), [
     ([], "ppo", "1.00/1.00"),
     (["--policy", "bc", "--temperature", "0.3", "--btn-temperature", "0.7"], "bc", "0.30/0.70"),
@@ -178,6 +182,7 @@ class WirePeer:
         self.closed = True
 
 
+@LEGACY_LIVE
 def test_loop_gui_reuses_socket_then_reconnects(tmp_path, monkeypatch, capsys):
     agent = script("run_agent")
     save(tmp_path / "char_4.pt", 4, ppo=True)
@@ -238,6 +243,7 @@ def test_loop_retries_then_ctrl_c_closes_idle_peer(monkeypatch, capsys):
     assert "Agent stopped." in capsys.readouterr().out
 
 
+@LEGACY_LIVE
 @pytest.mark.parametrize("specialist", [False, True])
 def test_verify_live_roster(tmp_path, monkeypatch, specialist, capsys):
     agent = script("run_agent")

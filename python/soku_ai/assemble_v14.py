@@ -938,6 +938,7 @@ def _hand_slots_v14(
     mv_active,
     known_mask,
     base_skills=None,
+    feature_variant: str = "v14.0",
 ):
     """Build (slots [N, 5, CARD_SLOT_DIM=76], card_idx [N, 5], card_count [N]).
 
@@ -958,7 +959,7 @@ def _hand_slots_v14(
     n_cards = raw_valid.sum(1).astype(np.int64)  # preserved under MV!
 
     # Static semantics [N, 5, 62]: zero when cidx == 0 (empty or MV masked!)
-    sem = T.CARD_SEM_V14[cidx].astype(np.float64)  # row 0 is all zeros!
+    sem = T.card_sem_for_variant(feature_variant)[cidx].astype(np.float64)  # row 0 is all zeros!
 
     # Dynamic features [N, 5, 14]
     cs = np.where(vis_valid, np.minimum(np.maximum(costs, 0), 5), 0).astype(np.float64)
@@ -1183,6 +1184,41 @@ def raw_object_features(raw, oxyv, me4, face) -> np.ndarray:
     return np.where(raw[:, 6:7] != 0, feat, 0.0)
 
 
+# Secondary ordering ONLY inside an overflowing own_setup tier. Neither this
+# list nor these priorities define setup membership or the five own_sum fields.
+_PB_WAIT_IMAGES = {
+    (16, 805): (161, 162, 165),
+    (18, 802): (210, 211),
+    (18, 853): (291,),
+    (18, 862): (274, 307),
+    (4, 830): (424, 426, 717),
+}
+
+
+def pb_own_priority(char, action, image, na, nh, hp, coll, limit, af, warm, waiting):
+    """Scalar and ndarray twin for *active own setups* only. Lower wins.
+
+    The normal 'live' feature is enemy-only. Mirror its collision logic
+    here without modifying it, the radar, candidate labels or opponent lag.
+    """
+    repeat = ((af & 0x20000) != 0) & (
+        (coll == 1) | (coll == 2) | (coll == 7) | ((coll == 6) & ((af & 0x10000) == 0)))
+    live = (na > 0) & (af != 0) & ((coll < 0) | (limit > 0) | (coll == 0) | repeat)
+    # Cirno's delayed ice can still acquire a hitbox even with limit == 0.
+    warm = (na == 0) & (warm | ((char == 16) & (action == 806) & (image == 162)))
+    weak = waiting & (na == 0) & (nh == 0) & (hp <= 0) & (limit == 0)
+    if not isinstance(na, np.ndarray):
+        if live:
+            return 0
+        if warm:
+            return 1
+        return 3 if weak and image in _PB_WAIT_IMAGES.get((char, action), ()) else 2
+    low = np.zeros_like(weak, dtype=bool)
+    for (c, a), images in _PB_WAIT_IMAGES.items():
+        low |= weak & (char == c) & (action == a) & np.isin(image, images)
+    return np.where(live, 0, np.where(warm, 1, np.where(low, 3, 2)))
+
+
 def _pad_v14(samp, key, tok, act, N, cap):
     out = np.zeros((N, cap, OBJ_DIM), dtype=np.float32)
     oa = np.zeros((N, cap), dtype=np.int64)
@@ -1214,7 +1250,7 @@ def _object_knowledge_v14(
     pre_kn4=None, pre_act3=None, own=None, o_seq=None, o_pose=None, return_managed=False,
 ):
     """(kn [E, 4], act3 [E, 3], trig [E, 2+6]) using V14 trigger_rules_v14() (fixed Reisen 10|847)."""
-    from .model_v12 import OBJ_RAW_COLS, object_activation
+    from .object_activation import OBJ_RAW_COLS, object_activation
     from .object_triggers import FC_DIM, trigger_rules_v14
 
     E = len(samp)
@@ -1244,19 +1280,19 @@ def _object_knowledge_v14(
         else np.asarray(pre_kn4, dtype=np.float64)
     )
 
-    rawv12 = np.stack((
+    raw_objects = np.stack((
         np.ones(E, np.int64), ochar, act_a, img_a, fr_a, na_a,
         o("n_hurt"), ff_a, af_a, raw[:, 0], raw[:, 1], raw[:, 2], raw[:, 3],
         raw[:, 4], raw[:, 5], raw[:, 8], raw[:, 9],
     ), 1)
-    assert rawv12.shape[1] == len(OBJ_RAW_COLS)
+    assert raw_objects.shape[1] == len(OBJ_RAW_COLS)
     N = F.shape[0]
     F_flat = F.reshape(2 * N, FC_DIM)
     Fxy_flat = Fxy.reshape(2 * N, 2)
     io = 2 * samp + oside
     iop = 2 * samp + (1 - oside)
     t3, seq_hit = tr.evaluate_ctx(
-        rawv12, (F_flat, Fxy_flat, io, iop, oxyv[:, :2]),
+        raw_objects, (F_flat, Fxy_flat, io, iop, oxyv[:, :2]),
         o_seq=o_seq, o_pose=o_pose, return_seq_resolved=True,
     )
     kind = TRG.trigger_kind_onehot(t3[:, 2], np.ones(E, dtype=bool))
@@ -1491,6 +1527,7 @@ def object_section_v14(
     #   [0] own_setup_count = min(count, 8) / 8.0 (always available even when ~opp_known)
     #   [1] own_setup_near_opp_count = min(count_within_250px, 4) / 4.0 (0 when ~opp_known)
     #   [2..4] nearest_own_setup_opp_dx, opp_dy, opp_near (from min dist_to_opp own setup; 0 when none or ~opp_known)
+    cnt = None
     if is_own_setup.any():
         os_idx = np.flatnonzero(is_own_setup)
         os_samp = samp[os_idx]
@@ -1524,6 +1561,19 @@ def object_section_v14(
         tier_off = np.where(is_own_setup, 0.0, np.where(is_non_decor, 10000.0, 20000.0))
         own_key = np.where(opp_kn_a[samp], odist_sort, edge_sort)
         pb_key = np.where(is_own_setup, own_key, tier_off + edge_sort)
+        if cnt is not None and np.any(cnt > E_BACK):
+            # Rerank only the overfull samples. Filter out the losers, then
+            # let _pad_v14 use the ORIGINAL distance/order keys for survivors.
+            ids = os_idx[cnt[os_samp] > E_BACK]
+            warm = (own_carrier[ids] | (kn4[ids, 2] > .5) | (act3[ids, 1] > .5) | trig_hot[ids])
+            priority = pb_own_priority(
+                ochar[ids], oact_raw[ids], o("image")[ids] & 0xFFFF,
+                na_o[ids], o("n_hurt")[ids], o("hp")[ids], coll_o[ids], lim_o[ids],
+                af_o[ids], warm, (kn4[ids, 3] > .5) & pat_has_atk[ids])
+            ranked = ids[np.lexsort((pb_key[ids], priority, samp[ids]))]
+            groups = samp[ranked]
+            rejected = np.arange(len(ranked)) - np.searchsorted(groups, groups) >= E_BACK
+            bg[ranked[rejected]] = False
         pb = _pad_v14(samp[bg], pb_key[bg], tok[bg], oact[bg], N, E_BACK)
     else:
         pb = _empty_pools_v14(N)[3:]
@@ -1650,6 +1700,7 @@ def _assemble_core(
     aurora_mask: bool,
     include_pend: bool,
     include_slow_evt: bool,
+    feature_variant: str = "v14.0",
 ):
     c, x = block.cache, block.x
     g_me = np.asarray(g_me, dtype=np.int64)
@@ -1765,7 +1816,8 @@ def _assemble_core(
         (np.sign(ox - mx) == face).astype(np.float64),
         (np.sign(mx - ox) == ofc_).astype(np.float64),
         np.zeros(N),
-        np.minimum(ox, X_MAX - ox) / 640.0,
+        (np.where(face > 0, X_MAX - ox, ox) / X_MAX if feature_variant == "v14.1"
+         else np.minimum(ox, X_MAX - ox) / 640.0),
         np.zeros(N),
         np.ones(N),
         (osp < 200.0).astype(np.float64),
@@ -1860,13 +1912,13 @@ def _assemble_core(
         me_cards, me_char, me_costs, me_eff_sk, ext_me,
         me_act, my, np.asarray(x.p_frame_flags[g_me, sides], np.int64),
         np.asarray(x.p_hitstop[g_me, sides], np.int64), mv_on_me, np.ones(N, dtype=bool),
-        base_skills=x.p_skills[g_me, sides],
+        base_skills=x.p_skills[g_me, sides], feature_variant=feature_variant,
     )
     op_slots, ci_op, _ = _hand_slots_v14(
         op_cards, op_char, op_costs, op_eff_sk, ext_op,
         opp_act, oy, np.asarray(x.p_frame_flags[g_opp, opp], np.int64),
         np.asarray(x.p_hitstop[g_opp, opp], np.int64), mv_on_op, opp_known,
-        base_skills=x.p_skills[g_opp, opp],
+        base_skills=x.p_skills[g_opp, opp], feature_variant=feature_variant,
     )
     card_slots = np.concatenate((me_slots, op_slots), 1)   # [N, 10, 76]
     card_idx = np.concatenate((ci_me, ci_op), 1)           # [N, 10]
@@ -1997,6 +2049,7 @@ def assemble_v14(
     weather_override=None,
     drop_enemy_px=None,
     opp_prev_ok=None,
+    feature_variant: str = "v14.0",
 ):
     """Assemble strictly Actor-fair V14 observation dict (ZERO CTDE leakage, dual-hand MV mask, delayed op_cards)."""
     return _assemble_core(
@@ -2005,7 +2058,7 @@ def assemble_v14(
         mv_mask=True,
         aurora_mask=AURORA_MASK,
         include_pend=True,
-        include_slow_evt=True,
+        include_slow_evt=True, feature_variant=feature_variant,
     )
 
 
@@ -2042,6 +2095,7 @@ def assemble_critic_v14(
     ext_drop=None,
     knowledge_version=None,
     weather_override=None,
+    feature_variant: str = "v14.0",
 ):
     """Assemble lag=0 CTDE Critic-only observation dict (UNMASKED MV/Aurora + lag=0 objects + `c_priv [N, 26]`).
     NEVER merge into the Actor dict!"""
@@ -2060,7 +2114,7 @@ def assemble_critic_v14(
         mv_mask=False,
         aurora_mask=False,
         include_pend=False,
-        include_slow_evt=False,
+        include_slow_evt=False, feature_variant=feature_variant,
     )
     c_priv = np.concatenate((
         _ctde_priv_for_side(block.x, g_me, sides, ext_ok),

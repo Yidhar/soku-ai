@@ -27,7 +27,7 @@ from . import model_v14 as M
 from . import ppo_v14 as P14
 from .env import DIR
 from .live_v14 import LiveV14
-from .v14_action import HOLD_DURATIONS_V14, decode_v14_action
+from .v14_action import HOLD_DURATIONS_V14, decode_v14_action, visible_opponent_action
 
 FEATURE_VERSION_V14 = 14
 _DIR_TO_IDX = {d: i for i, d in enumerate(DIR)}
@@ -38,7 +38,12 @@ gru_extra_v14_batch = A14.gru_extra_v14_batch
 
 
 def is_v14(ck) -> bool:
-    return (ck.get("config") or {}).get("feature_version") == FEATURE_VERSION_V14
+    from .tables_v14 import checkpoint_variant
+    config = ck.get("config") or {}
+    if config.get("feature_version") != FEATURE_VERSION_V14:
+        return False
+    checkpoint_variant(config)
+    return True
 
 
 def net_from_v14(ck) -> M.PolicyV14:
@@ -62,10 +67,10 @@ def _warm_step(net: M.PolicyV14, calls: int = 3, *, greedy: bool = False):
     return step
 
 
-def _warm_features(kv, K: int):
+def _warm_features(kv, K: int, feature_variant="v14.0"):
     """Pre-load game tables & trigger rules on a neutral frame so frame 1 has zero cold-load stall."""
     from . import protocol as w
-    lv = LiveV14(kv)
+    lv = LiveV14(kv, feature_variant=feature_variant)
     lv.new_segment()
     f = w.Frame(1, 21, (w.Fighter(character=0, face=1), w.Fighter(character=0, face=-1)))
     lv.push(f, None)
@@ -82,10 +87,37 @@ def _ego_dir_one(kx: int, ky: int, face: int) -> int:
     return _DIR_TO_IDX.get((ex, ey), 0)
 
 
-def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=None, **_ignored):
+def _combo_draws(u, ids, base_temp, combo_temperature):
+    """Cool only execution heads without changing the traced step or drawing extra RNG.
+
+    argmax(logits / T + (Tc/T)*G) == argmax(logits / Tc + G).
+    Map scaled Gumbels back to uniforms for the existing fused live sampler.
+    """
+    if combo_temperature is None or combo_temperature >= base_temp:
+        return u
+    if not 50 <= visible_opponent_action(ids) <= 96:
+        return u
+    from .tables_v14 import ACT_KEYS
+    me = int(ids[0, 0])
+    if not 0 < me <= len(ACT_KEYS):
+        return u
+    act = int(ACT_KEYS[me - 1]) & 0xffff
+    if 50 <= act <= 114 or 150 <= act <= 166 or act in (143, 145):
+        return u
+    start_d = M.N_INTENT
+    start_use_d = start_d + M.N_DIR + M.N_CHORD
+    out = u.clone()
+    for block in (out[:, start_d:start_use_d], out[:, start_use_d + M.N_USE_D:]):
+        block.copy_(torch.exp(-(-block.clamp(1e-7, 1.-1e-7).log()).pow(combo_temperature / base_temp)))
+    return out
+
+
+def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=None,
+                       combo_temperature: float | None = None, **_ignored):
     """Build a 1-thread CPU traced live predictor for a V14 checkpoint."""
     torch.set_num_threads(1)
     net = net_from_v14(ck)
+    feature_variant = P14.network_variant(net)
     cfg = ck.get("config") or {}
     K = int(input_delay if input_delay is not None else os.environ.get("SOKU_V14_INPUT_DELAY", cfg.get("input_delay", 0)))
     if not 0 <= K <= M.K_MAX:
@@ -94,6 +126,10 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
     T_tensor = torch.tensor(max(temp, 1e-4), dtype=torch.float32)
     kv = cfg.get("knowledge_version")
     greedy_flag = bool(greedy)
+    if combo_temperature is not None:
+        combo_temperature = float(combo_temperature)
+        if not 0 < combo_temperature < float("inf"):
+            raise ValueError("combo_temperature must be positive and finite")
 
     lives = {}
     last_h_slow = {}
@@ -103,7 +139,7 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
 
     if os.environ.get("SOKU_V14_LAZY_TRACE", "0") != "1":
         step_box["s"] = _warm_step(net, greedy=greedy_flag)
-        _warm_features(kv, K)
+        _warm_features(kv, K, feature_variant)
 
     live_keys = M.LIVE_KEYS_V14
     extra_buf = np.zeros((1, M.EXTRA), dtype=np.float32)
@@ -143,7 +179,7 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
                 or (int(f.p1_wins) == 0 and int(f.p2_wins) == 0 and int(getattr(f, "current_round", 0)) == 0)
             )
             if is_new_match:
-                lv = lives[side] = LiveV14(kv)
+                lv = lives[side] = LiveV14(kv, feature_variant=feature_variant)
                 h_slow = torch.zeros(1, net.d_slow, dtype=torch.float32)
             else:
                 h_slow = last_h_slow.get(side)
@@ -157,7 +193,7 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
             h_fast, h_slow = h
             be_state = be_states.get(side, A14.BE_INIT_STATE)
             if bool(reset_match) or lv is None:
-                lv = lives[side] = LiveV14(kv)
+                lv = lives[side] = LiveV14(kv, feature_variant=feature_variant)
                 lv.new_segment()
                 hist_q.clear()
                 be_state = A14.BE_INIT_STATE
@@ -241,6 +277,8 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
         if step is None:
             step = step_box["s"] = M.make_live_step_v14(net, flat_input=False, greedy=greedy_flag, freeze=True)
         u = u_greedy if greedy_flag else torch.rand(1, M.U_DIM_V14, dtype=torch.float32)
+        if combo_temperature is not None and not greedy_flag:
+            u = _combo_draws(u, x["ids"], max(temp, 1e-4), combo_temperature)
         action_7, h_fast_next, h_slow_next = step(*vals, h_fast, h_slow, T_tensor, u)
         last_h_slow[side] = h_slow_next
 
@@ -258,6 +296,8 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
     predict.delay_min = int(cfg.get("delay_min", 2))
     predict.input_delay = K
     predict.feature_version = FEATURE_VERSION_V14
+    predict.feature_variant = feature_variant
+    predict.tables_v14_sha256 = net.tables_v14_sha256
     predict.hold_durations = HOLD_DURATIONS_V14
     predict.interruptible = True
     predict.v8_mode = False
@@ -268,6 +308,7 @@ def make_predictor_v14(ck, temperature=None, greedy: bool = False, input_delay=N
     predict.hold_lock_px = None
     predict.wants_ext = True
     predict.temperature = temp
+    predict.combo_temperature = combo_temperature
     predict.aggression = 1.0
     predict.infer_elo = float(cfg.get("infer_elo", 2200.0))
     predict.spec = None

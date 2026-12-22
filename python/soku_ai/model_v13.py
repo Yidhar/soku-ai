@@ -18,33 +18,30 @@
 Every Linear has in / out features that are multiples of 32 (AlignedLinear pads inputs with zeros and slices padded
 outputs), for AMX / tensor-core bf16 tiles. Embedding tables (tables_v13) all have padding_idx = 0.
 """
-import math
-
-import numpy as np
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from . import tables_v13 as T
+from .neural_layers import (
+    ALIGN, GRU_EXTRA_WIDTH as EXTRA, LAG_SCALE, AlignedLinear, SwiGLU, _al, _onehot, extra_lag,
+    film_mod, gru_fused_segments, gru_sequence, stem,
+)
 from .assemble_v13 import FIGHTER_COLS, GROUP_DIMS, OBJ_DIM
 from .assemble_v13 import K_MAX, PEND_DIM as PEND_DIM_NEW, PEND_DIM_OLD as PEND_DIM_OLD_
 
-ALIGN = 32
 D = 320
 FF = 640
 D_EN = 160
 D_ATT = 128
 D_BG = 128
 D_C = 256
-EXTRA = 32
 # GRU extra input columns: 0-8 executed ego direction, 9-14 its buttons, 15 ext packet flag, 16 + K own input delay
 # K one-hot (K 0..8: 16-24; v13.0-v13.2 used 16-19), 25 observation lag L / 8, 26 [L > 4] (delay-8; zero in older
 # models' data), 27-31 unused (zero weights). extra_vector() builds it.
 EXTRA_K0 = 16
 EXTRA_LAG = 25
 EXTRA_LAG_HI = 26
-LAG_SCALE = 8.0
 STEMS = dict(self=128, opp=128, rel=64, card=64, pend=32, weather=64)
 EMB = dict(act=16, char=16, obj_act=12, card=8, w_active=16, w_disp=12)
 N_INTENT, N_DIR, N_BTN, N_HOLD = 9, 9, 6, 4
@@ -58,12 +55,6 @@ ARCH_LEGACY = dict(keyhold=True, film_rel=False, bullet_aux=False, threat_skip=F
 D_SKIP = 64                 # threat skip: projection of cat(LN(ca), LN(mp)); + the 4 bullet-head probabilities
 SKIP_IN = D_SKIP + 4
 SKIP_HEADS = ("intent", "dir", "btn")
-
-
-def extra_lag(lag):
-    """(L / 8, [L > 4]) of observation lag L: the explicit lag inputs of the GRU extra (delay-8)."""
-    lag = np.asarray(lag, np.float32)
-    return lag / LAG_SCALE, (lag > 4).astype(np.float32)
 
 
 def widen_delay8(state, d):
@@ -141,41 +132,6 @@ SKILL_INTENTS = (1, 2, 3, 4, 8)
 INVALID_INTENT = 5
 
 
-def _al(n):
-    return int(math.ceil(n / ALIGN) * ALIGN)
-
-
-class AlignedLinear(nn.Module):
-    """Linear whose in / out features are padded to multiples of 32 (zero input columns, sliced outputs)."""
-
-    def __init__(self, n_in, n_out, bias=True):
-        super().__init__()
-        self.n_in, self.n_out = n_in, n_out
-        self.lin = nn.Linear(_al(n_in), _al(n_out), bias=bias)
-
-    def forward(self, x):
-        if x.shape[-1] != self.lin.in_features:
-            x = F.pad(x, (0, self.lin.in_features - x.shape[-1]))
-        y = self.lin(x)
-        return y if self.n_out == y.shape[-1] else y[..., :self.n_out]
-
-
-def stem(n_in, n_out):
-    return nn.Sequential(AlignedLinear(n_in, n_out), nn.LayerNorm(n_out), nn.SiLU())
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, d, ff):
-        super().__init__()
-        self.norm = nn.LayerNorm(d)
-        self.w12 = AlignedLinear(d, 2 * ff)
-        self.w3 = AlignedLinear(ff, d)
-
-    def forward(self, x):
-        a, b = self.w12(self.norm(x)).chunk(2, -1)
-        return x + self.w3(F.silu(a) * b)
-
-
 class MHA(nn.Module):
     """Multi-head attention over a key mask (True = real token); rows without any real key return zeros."""
 
@@ -200,78 +156,6 @@ class MHA(nn.Module):
         att = F.scaled_dot_product_attention(qh, k, v, attn_mask=m[:, None, None, :])
         out = self.o(att.transpose(1, 2).reshape(B, Lq, -1))
         return out * any_[:, None, None].to(out.dtype)
-
-
-def _onehot(idx, n, dtype):
-    """F.one_hot without its index-range check (a device -> host sync on CUDA); same values for indices in range."""
-    return (idx[..., None] == torch.arange(n, device=idx.device)).to(dtype)
-
-
-def gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None, cuts=None):
-    """The same recurrence through the fused (cuDNN on CUDA) GRU kernel: the chunk is cut at every step where some
-    row resets, and each piece runs as one fused call with the reset rows' state zeroed before it. Weights are fp32
-    parameters; under CUDA autocast the kernel runs in the autocast dtype, the returned state is fp32.
-    cuts: the reset steps as host ints (a superset is fine: a cut where no row resets changes nothing) - given, no
-    device -> host sync is needed to find them (bc_v13 samples them on the host)."""
-    Tn = x.shape[0]
-    if cuts is not None:
-        cuts = [0] + [int(t) for t in cuts if 0 < int(t) < Tn]
-    else:
-        cuts = [0]
-        if resets is not None:
-            cuts += [int(t) for t in torch.nonzero(resets.any(1)).flatten().tolist() if t > 0]
-    cuts = sorted(set(cuts)) + [Tn]
-    h = h0.float()
-    outs = []
-    params = [weight_ih, weight_hh, bias_ih, bias_hh]
-    for a, b in zip(cuts[:-1], cuts[1:]):
-        if resets is not None:
-            h = h * (~resets[a]).to(h.dtype)[:, None]
-        xin = x[a:b]
-        hx = h.to(xin.dtype)[None]
-        # args: has_biases, num_layers, dropout, train (must be True when gradients flow: cuDNN refuses a backward
-        # of an inference-mode RNN), bidirectional, batch_first
-        out, hn = torch._VF.gru(xin, hx, [p.to(xin.dtype) for p in params], True, 1, 0.0, torch.is_grad_enabled(),
-                                False, False)
-        outs.append(out.float())
-        h = hn[0].float()
-    return torch.cat(outs), h
-
-
-def gru_sequence(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets=None, cuts=None):
-    """GRU over a chunk with the input projection hoisted: x [T, B, in] -> outputs [T, B, H], hT [B, H].
-    Same numerics as stepping nn.GRUCell (gate order r, z, n). resets: bool [T, B] -> h is zeroed before step t.
-    CUDA: the fused kernel (gru_fused_segments); CPU: fast_gru (one big input GEMM, bf16 recurrence under autocast)."""
-    if x.is_cuda:
-        return gru_fused_segments(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets, cuts)
-    try:
-        from .fast_gru import gru_sequence as fast
-        return fast(x, h0, weight_ih, weight_hh, bias_ih, bias_hh, resets)
-    except ImportError:
-        pass
-    Tn, B, _ = x.shape
-    H = h0.shape[-1]
-    gi = (x.reshape(Tn * B, -1) @ weight_ih.t() + bias_ih).view(Tn, B, 3 * H)
-    h = h0
-    out = []
-    for t in range(Tn):
-        if resets is not None:
-            h = h * (~resets[t]).to(h.dtype)[:, None]
-        gh = h @ weight_hh.t() + bias_hh
-        i_r, i_z, i_n = gi[t].chunk(3, -1)
-        h_r, h_z, h_n = gh.chunk(3, -1)
-        r = torch.sigmoid(i_r + h_r)
-        z = torch.sigmoid(i_z + h_z)
-        n = torch.tanh(i_n + r * h_n)
-        h = (1 - z) * n + z * h
-        out.append(h)
-    return torch.stack(out), h
-
-
-def film_mod(h, gamma, beta):
-    """Weather FiLM: h * (1 + tanh(gamma)) + beta (zero-initialised projection: identity at the start; the scale can
-    reach (0, 2), the shift is free - not capped at 10% like the first version)."""
-    return h * (1 + torch.tanh(gamma)) + beta
 
 
 class PolicyV13(nn.Module):

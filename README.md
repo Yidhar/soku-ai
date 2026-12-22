@@ -2,6 +2,16 @@
 
 东方非想天则离线遥测与模仿学习底座。默认只读观察，不装入原游戏目录。完整字段、事件含义和能力边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+## Mushin 1（无心，内部 V14.1）
+
+项目正式名为 **Mushin（无心）**，版本号从 1 开始。Mushin 1 对应内部的 V14.1：特征版本 14、变体 `v14.1`、架构 `config_c`。v10–v14.0 是改名前的内部代号。
+
+- **基模：** [Yidhar/mushin-1-base](https://huggingface.co/Yidhar/mushin-1-base)，行为克隆训练，20 个角色共用。仓库里有 safetensors 权重、独立模型代码和输入说明。
+- **编码：** 离线 / 录像用 `python/soku_ai/assemble_v14.py`，实时用 `live_v14.py`，都要传 `feature_variant="v14.1"`。
+- **加载：** 用 `soku_ai.ppo_v14.load_v14_checkpoint`，特征变体从检查点配置里读出。
+- **v14.1 卡牌表：** `python/soku_ai/tables_v14_1.npz` 和其他从游戏文件导出的表一样不进仓库。请从上面的 HF 仓库下载，放到这个位置，加载时会校验 SHA256。`tables_v14.py` 导入时还要读 v14.0 基础表 `tables_v14.npz`，按原有流程用 `tools/build_tables_v14.py` 生成。
+- **联机 agent：** `scripts/run_agent.py`，配合本次更新的 `cpp/soku_bridge`，用 `scripts\build.cmd` 编译。
+
 ## Phase 3B：从 BC 到原生多 worker KL-PPO
 
 六个私有无头槽位支持课程、Lunatic/PFSP 混合联盟和固定靶 Exploiter。**真实四局 Lunatic 对照：BC v3 为 2/4，四路 PPO 冒烟为 1/4，均无完美回合**；这验证了训练与评测闭环，不代表已经稳赢。六路联盟 12,288 帧（含启动、更新和退出）544.8 FPS；不含换局的热更新 1,623 FPS。

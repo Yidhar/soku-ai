@@ -46,7 +46,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .model_v13 import AlignedLinear, SwiGLU, _al, _onehot, extra_lag, film_mod, gru_sequence, stem
+from .neural_layers import AlignedLinear, SwiGLU, _al, _onehot, extra_lag, film_mod, gru_sequence, stem
 
 # ---- Architecture constants (Config C) ------------------------------------------------------------------------
 
@@ -87,142 +87,65 @@ N_CARD_LEG = 3         # per-slot binary logits: (affordable, legal_now, used_ta
 
 WEATHER_NONE_ID = 22   # SokuLib 21 Clear + 1
 
-# ---- Action constants (dynamically wired from v14_action when available) --------------------------------------
-
-DEFAULT_N_INTENT = 9
-DEFAULT_N_DIR = 9
-DEFAULT_N_CHORD = 12
-DEFAULT_N_USE_D = 2
-DEFAULT_N_SKILL_BC = 2
-DEFAULT_N_HOLD = 4
-DEFAULT_DIRECT_INTENT = 0
-DEFAULT_USE_CARD_INTENT = 5
-DEFAULT_SKILL_INTENTS = (1, 2, 3, 4, 8)
-DEFAULT_DASH_INTENTS = (6, 7)
-DEFAULT_CHORDS_V14 = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x09, 0x0A, 0x0C, 0x18, 0x05, 0x0D)
-DEFAULT_USE_D_BITS = (0x20, 0x28)       # Sp, D+Sp
-DEFAULT_SKILL_BC_BITS = (0x02, 0x04)    # B, C
-
-
-def _load_action_constants():
-    try:
-        from . import v14_action as ACT
-        return dict(
-            N_INTENT=int(getattr(ACT, "N_INTENT", DEFAULT_N_INTENT)),
-            N_DIR=int(getattr(ACT, "N_DIR", DEFAULT_N_DIR)),
-            N_CHORD=int(getattr(ACT, "N_CHORD", len(getattr(ACT, "CHORDS_V14", DEFAULT_CHORDS_V14)))),
-            N_USE_D=int(getattr(ACT, "N_USE_D", DEFAULT_N_USE_D)),
-            N_SKILL_BC=int(getattr(ACT, "N_SKILL_BC", DEFAULT_N_SKILL_BC)),
-            N_HOLD=int(getattr(ACT, "N_HOLD", DEFAULT_N_HOLD)),
-            DIRECT_INTENT=int(getattr(ACT, "DIRECT_INTENT", DEFAULT_DIRECT_INTENT)),
-            USE_CARD_INTENT=int(getattr(ACT, "USE_CARD_INTENT", DEFAULT_USE_CARD_INTENT)),
-            SKILL_INTENTS=tuple(int(x) for x in getattr(ACT, "SKILL_INTENTS", DEFAULT_SKILL_INTENTS)),
-            DASH_INTENTS=tuple(int(x) for x in getattr(ACT, "DASH_INTENTS", DEFAULT_DASH_INTENTS)),
-            CHORDS_V14=tuple(int(x) for x in getattr(ACT, "CHORDS_V14", DEFAULT_CHORDS_V14)),
-            USE_D_BITS=tuple(int(x) for x in getattr(ACT, "USE_D_BITS", DEFAULT_USE_D_BITS)),
-            SKILL_BC_BITS=tuple(int(x) for x in getattr(ACT, "SKILL_BC_BITS", DEFAULT_SKILL_BC_BITS)),
-        )
-    except Exception:
-        return dict(
-            N_INTENT=DEFAULT_N_INTENT,
-            N_DIR=DEFAULT_N_DIR,
-            N_CHORD=DEFAULT_N_CHORD,
-            N_USE_D=DEFAULT_N_USE_D,
-            N_SKILL_BC=DEFAULT_N_SKILL_BC,
-            N_HOLD=DEFAULT_N_HOLD,
-            DIRECT_INTENT=DEFAULT_DIRECT_INTENT,
-            USE_CARD_INTENT=DEFAULT_USE_CARD_INTENT,
-            SKILL_INTENTS=DEFAULT_SKILL_INTENTS,
-            DASH_INTENTS=DEFAULT_DASH_INTENTS,
-            CHORDS_V14=DEFAULT_CHORDS_V14,
-            USE_D_BITS=DEFAULT_USE_D_BITS,
-            SKILL_BC_BITS=DEFAULT_SKILL_BC_BITS,
-        )
-
-
-_ACT = _load_action_constants()
-N_INTENT = _ACT["N_INTENT"]
-N_DIR = _ACT["N_DIR"]
-N_CHORD = _ACT["N_CHORD"]
-N_USE_D = _ACT["N_USE_D"]
-N_SKILL_BC = _ACT["N_SKILL_BC"]
-N_HOLD = _ACT["N_HOLD"]
-DIRECT_INTENT = _ACT["DIRECT_INTENT"]
-USE_CARD_INTENT = _ACT["USE_CARD_INTENT"]
-SKILL_INTENTS = _ACT["SKILL_INTENTS"]
-DASH_INTENTS = _ACT["DASH_INTENTS"]
-CHORDS_V14 = _ACT["CHORDS_V14"]
-USE_D_BITS = _ACT["USE_D_BITS"]
-SKILL_BC_BITS = _ACT["SKILL_BC_BITS"]
+# The action ABI must be present. Never guess a head layout on import failure.
+from .v14_action import (
+    N_INTENT, N_DIR, N_CHORD, N_USE_D, N_SKILL_BC, N_HOLD, DIRECT_INTENT,
+    USE_CARD_INTENT, SKILL_INTENTS, DASH_INTENTS, CHORDS_V14, USE_D_BITS, SKILL_BC_BITS,
+)
 
 # Total uniform draws needed for Gumbel-max sampling across all 6 categorical heads:
 # intent(9) + dir(9) + chord(12) + use_d(2) + skill_bc(2) + hold(4) = 38.
 U_DIM_V14 = N_INTENT + N_DIR + N_CHORD + N_USE_D + N_SKILL_BC + N_HOLD
 
-# Fallback observation dimensions matching assemble_v14 (overridden dynamically by assemble_v14 / tables_v14).
-DEFAULT_GROUP_DIMS = dict(
-    self=186,
-    opp=187,
-    rel=86,
-    pend=129,
-    weather=47,
-    opp_profile=48,
-)
-DEFAULT_CARD_SLOT_DIM = 76
-DEFAULT_CARD_GLOBAL_DIM = 16
-DEFAULT_OPP_PROFILE_DIM = 48
-DEFAULT_OBJ_DIM = 70
-DEFAULT_E_ENEMY = 24
-DEFAULT_E_BACK = 32
+
+def allow_use_card(x):
+    """Economic legality only, from the exact actor observation (step or sequence).
+
+    The five own slots keep slot_valid under Mountain Vapor. The affordable
+    column already accounts for visible Cloudy, EXT cost and the free coin.
+    Never use usable_now, action, hitstop, or a hidden/critic-only weather ID.
+    """
+    from .assemble_v14 import CARD_STATIC_DIM, pend_slot_col
+    own = x["card_slots"][..., :N_MY_SLOTS, :]
+    valid = own[..., CARD_STATIC_DIM] > .5
+    affordable = own[..., 0, CARD_STATIC_DIM + 2] > .5
+    vapor = own[..., 0, -2] > .5  # mv_masked, NOT usable_now
+    # Unused/hidden slots are zero in both assemblers. K4..8 follow the
+    # extended K one-hot, so a fixed stride over the whole block is wrong.
+    cols = [pend_slot_col(j) + 9 + 4 for j in range(K_MAX)]
+    cycling = (x["pend"][..., cols] > .5).any(dim=-1)
+    return valid.any(dim=-1) & (affordable | vapor | cycling)
+
+
+def mask_use_card(logits, allowed):
+    """Apply before temperature/Gumbel; feature-only BC callers retain raw logits."""
+    if allowed is None:
+        return logits
+    card = logits[..., USE_CARD_INTENT].masked_fill(~allowed, -torch.inf)
+    return torch.cat((logits[..., :USE_CARD_INTENT], card.unsqueeze(-1),
+                      logits[..., USE_CARD_INTENT + 1:]), -1)
 
 
 def load_table_sizes():
-    """Return (N_ACT, N_CARD, N_OBJ_ACT) from tables_v14 (falling back to tables_v13)."""
-    try:
-        from . import tables_v14 as T14
-        return int(T14.N_ACT), int(T14.N_CARD), int(T14.N_OBJ_ACT)
-    except Exception:
-        from . import tables_v13 as T13
-        return int(T13.N_ACT), int(T13.N_CARD), int(T13.N_OBJ_ACT)
+    """A missing or damaged V14 table must stop loading, never select a previous ABI."""
+    from . import tables_v14 as T14
+    return int(T14.N_ACT), int(T14.N_CARD), int(T14.N_OBJ_ACT)
 
 
 def get_actor_dims(overrides=None):
-    """Resolve V14 actor input dimensions dynamically from assemble_v14 & tables_v14 (with spec fallbacks)."""
+    """Read the V14 observation contract directly; never fall back to guessed sizes."""
+    from . import assemble_v14 as A14
     n_act, n_card, n_obj_act = load_table_sizes()
-    groups = dict(DEFAULT_GROUP_DIMS)
-    card_slot_dim = DEFAULT_CARD_SLOT_DIM
-    card_global_dim = DEFAULT_CARD_GLOBAL_DIM
-    opp_profile_dim = DEFAULT_OPP_PROFILE_DIM
-    obj_dim = DEFAULT_OBJ_DIM
-    e_enemy = DEFAULT_E_ENEMY
-    e_back = DEFAULT_E_BACK
-    extra = EXTRA
-    try:
-        from . import assemble_v14 as A14
-        gd = getattr(A14, "GROUP_DIMS", None)
-        if gd is not None:
-            for k in ("self", "opp", "rel", "pend", "weather", "opp_profile"):
-                if k in gd:
-                    groups[k] = int(gd[k])
-        card_slot_dim = int(getattr(A14, "CARD_SLOT_DIM", card_slot_dim))
-        card_global_dim = int(getattr(A14, "CARD_GLOBAL_DIM", card_global_dim))
-        opp_profile_dim = int(getattr(A14, "OPP_PROFILE_DIM", groups.get("opp_profile", opp_profile_dim)))
-        groups["opp_profile"] = opp_profile_dim
-        obj_dim = int(getattr(A14, "OBJ_DIM", obj_dim))
-        e_enemy = int(getattr(A14, "E_ENEMY", e_enemy))
-        e_back = int(getattr(A14, "E_BACK", e_back))
-        extra = int(getattr(A14, "EXTRA", extra))
-    except Exception:
-        pass
+    groups = {k: int(A14.GROUP_DIMS[k]) for k in ("self", "opp", "rel", "pend", "weather", "opp_profile")}
     out = dict(
         groups=groups,
-        card_slot_dim=card_slot_dim,
-        card_global_dim=card_global_dim,
-        opp_profile_dim=opp_profile_dim,
-        obj_dim=obj_dim,
-        e_enemy=e_enemy,
-        e_back=e_back,
-        extra=extra,
+        card_slot_dim=int(A14.CARD_SLOT_DIM),
+        card_global_dim=int(A14.CARD_GLOBAL_DIM),
+        opp_profile_dim=int(A14.OPP_PROFILE_DIM),
+        obj_dim=int(A14.OBJ_DIM),
+        e_enemy=int(A14.E_ENEMY),
+        e_back=int(A14.E_BACK),
+        extra=int(A14.EXTRA),
         n_act=n_act,
         n_card=n_card,
         n_obj_act=n_obj_act,
@@ -655,7 +578,22 @@ class PolicyV14(nn.Module):
         h_cand = self.gru_slow(slow_in.float(), h_s)
         return torch.where(evt, h_cand, h_s)
 
-    def encode_from_stems(self, x, st, q_base, h_slow, *, weather_ref=None):
+    def _pool_enemy(self, raw, action, em, q):
+        et = self.en_in(torch.cat((raw, self.obj_emb(action)), -1))
+        et = self.en_sa_norm(et + self.en_sa(et, et, em))
+        ca = self.en_ca(q[:, None], et, em)[:, 0]
+        ca = torch.where(em.any(1)[:, None], ca, self.ca_empty.to(ca.dtype).expand_as(ca))
+        return ca, _masked_maxpool(et, em, self.mp_empty)
+
+    def _pool_background(self, raw, action, bm, q):
+        bt = self.bg_in(torch.cat((raw, self.obj_emb(action)), -1))
+        if self.bg_sa is not None:
+            bt = self.bg_sa_norm(bt + self.bg_sa(bt, bt, bm))
+        bc = self.bg_ca(q[:, None], bt, bm)[:, 0]
+        bc = torch.where(bm.any(1)[:, None], bc, self.bg_empty.to(bc.dtype).expand_as(bc))
+        return bc, _masked_maxpool(bt, bm, self.bg_mp_empty)
+
+    def encode_from_stems(self, x, st, q_base, h_slow, *, weather_ref=None, bucket_cpu=False):
         """Run Weather FiLM + Slow LN-FiLM -> Enemy PE + Background PB -> Clean Skip -> Trunk."""
         film = self.film(
             self.film_input(st["weather"], x["weather"], x["weather_ids"], weather_ref=weather_ref)
@@ -665,26 +603,17 @@ class PolicyV14(nn.Module):
         q = film_mod(q_base, sq_g, sq_b)
         q = film_mod(q, film[:, 0, 0], film[:, 0, 1])
 
-        # Enemy PE (24 tokens): SA -> CA + masked MaxPool
-        em = x["obj_e_mask"]
-        et = self.en_in(torch.cat((x["obj_e"], self.obj_emb(x["obj_e_act"])), -1))
-        et = self.en_sa_norm(et + self.en_sa(et, et, em))
-        has_e = em.any(1)
-        ca = self.en_ca(q[:, None], et, em)[:, 0]
-        ca = torch.where(has_e[:, None], ca, self.ca_empty.to(ca.dtype).expand_as(ca))
-        mp = _masked_maxpool(et, em, self.mp_empty)
+        # CPU PPO may group frames by object occupancy. No recurrence, card
+        # masks, attention inputs or reductions are shared across frames.
+        if bucket_cpu:
+            from .v14_pool_cpu import pool_pair
+            ca, mp = pool_pair(self._pool_enemy, x["obj_e"], x["obj_e_act"], x["obj_e_mask"], q)
+            bc, bmp = pool_pair(self._pool_background, x["obj_b"], x["obj_b_act"], x["obj_b_mask"], q)
+        else:
+            ca, mp = self._pool_enemy(x["obj_e"], x["obj_e_act"], x["obj_e_mask"], q)
+            bc, bmp = self._pool_background(x["obj_b"], x["obj_b_act"], x["obj_b_mask"], q)
         ca = self.ln_ca(ca)
         mp = self.ln_mp(mp)
-
-        # Background PB (32 tokens): Config C = SA + CA + masked MaxPool
-        bm = x["obj_b_mask"]
-        bt = self.bg_in(torch.cat((x["obj_b"], self.obj_emb(x["obj_b_act"])), -1))
-        if self.bg_sa is not None:
-            bt = self.bg_sa_norm(bt + self.bg_sa(bt, bt, bm))
-        has_b = bm.any(1)
-        bc = self.bg_ca(q[:, None], bt, bm)[:, 0]
-        bc = torch.where(has_b[:, None], bc, self.bg_empty.to(bc.dtype).expand_as(bc))
-        bmp = _masked_maxpool(bt, bm, self.bg_mp_empty)
         bc = self.ln_bc(bc)
         bmp = self.ln_bmp(bmp)
 
@@ -695,7 +624,22 @@ class PolicyV14(nn.Module):
         # Trunk: 2x pre-LN SwiGLU with relative Weather FiLM
         h = self.trunk_in(torch.cat((q, ca, mp, bc, bmp), -1))
         for i, blk in enumerate(self.blocks):
-            h = film_mod(blk(h), film[:, i + 1, 0], film[:, i + 1, 1])
+            if getattr(self,"_cpu_projected",False):
+                # Scope AMX to two wide GEMMs per block, never to the GRUs,
+                # calibration, probability heads, residual arithmetic or Adam.
+                # No autocast region outlives a projection (or an optimizer step).
+                from .fast_gru import cpu_autocast
+                norm=blk.norm(h.float())
+                with cpu_autocast(True):
+                    projected=blk.w12(norm)
+                a,b=projected.float().chunk(2,-1)
+                hidden=F.silu(a)*b
+                with cpu_autocast(True):
+                    projection=blk.w3(hidden)
+                block=h+projection.float()
+            else:
+                block=blk(h)
+            h = film_mod(block, film[:, i + 1, 0], film[:, i + 1, 1])
 
         st["enemy"] = enemy
         st["skip"] = skip
@@ -710,14 +654,19 @@ class PolicyV14(nn.Module):
         sk = skip.reshape(*core.shape[:-1], self.d_skip).to(core.dtype)
         return torch.cat((core, sk), -1)
 
-    def forward_step(self, x, h_fast, h_slow, *, weather_ref=None):
-        """Single-step forward [B, ...]: returns (feat [B, 384], h_fast_next [B, 320], h_slow_next [B, 64], st)."""
+    def advance_memory(self, x, h_fast, h_slow, *, weather_ref=None):
+        """Always advance both recurrent states, including every locked macro frame."""
         st = self.stems(x)
         q_base, slow_in = self.query_and_slow_input(st)
         h_slow_next = self.step_slow(slow_in, h_slow, x["slow_evt"])
         trunk, st = self.encode_from_stems(x, st, q_base, h_slow_next, weather_ref=weather_ref)
         gin = torch.cat((trunk, x["extra"].to(trunk.dtype)), -1)
         h_fast_next = self.gru_fast(gin.float(), h_fast.float())
+        return trunk, h_fast_next, h_slow_next, st
+
+    def forward_step(self, x, h_fast, h_slow, *, weather_ref=None):
+        """Single-step forward [B, ...]: returns (feat [B, 384], h_fast_next [B, 320], h_slow_next [B, 64], st)."""
+        trunk,h_fast_next,h_slow_next,st=self.advance_memory(x,h_fast,h_slow,weather_ref=weather_ref)
         feat = self.fuse_features(h_fast_next, trunk, h_slow_next, st["skip"])
         return feat, h_fast_next, h_slow_next, st
 
@@ -731,6 +680,7 @@ class PolicyV14(nn.Module):
         match_resets=None,
         h_drop=None,
         cuts=None,
+        bucket_cpu=False,
     ):
         """Sequence forward over chunk [T, B, ...].
 
@@ -754,7 +704,11 @@ class PolicyV14(nn.Module):
         slow_in = slow_in_flat.view(Tn, B, self.d_slow)
 
         slow_evt = x["slow_evt"]
-        h_slow_seq, h_slow_T = slow_gru_sequence(
+        scan=slow_gru_sequence
+        if getattr(self,"_cpu_sparse",False):
+            from .v14_sparse_cpu import event_gru
+            scan=event_gru
+        h_slow_seq, h_slow_T = scan(
             slow_in,
             slow_evt,
             h_slow0.float(),
@@ -765,7 +719,8 @@ class PolicyV14(nn.Module):
             match_resets=match_resets,
         )
 
-        trunk_flat, st = self.encode_from_stems(flat, st, q_base, h_slow_seq.reshape(Tn * B, self.d_slow))
+        trunk_flat, st = self.encode_from_stems(flat, st, q_base, h_slow_seq.reshape(Tn * B, self.d_slow),
+                                               bucket_cpu=bucket_cpu)
         trunk = trunk_flat.view(Tn, B, self.d)
         gin = torch.cat((trunk, x["extra"].to(trunk.dtype)), -1)
 
@@ -837,7 +792,7 @@ class PolicyV14(nn.Module):
     def hold_logits(self, feat, d, chord):
         return self.h_hold(torch.cat((feat, _onehot(d, N_DIR, feat.dtype), _onehot(chord, N_CHORD, feat.dtype)), -1))
 
-    def ar_heads(self, feat, intent, d, chord, char_idx=None):
+    def ar_heads(self, feat, intent, d, chord, char_idx=None, *, allow_use_card=None):
         """Teacher-forced V14Heads(intent, dir, chord, use_d, skill_bc, hold) along stored action prefix."""
         intent_l = intent.long()
         d_l = d.long()
@@ -846,7 +801,7 @@ class PolicyV14(nn.Module):
         d_eff = torch.where(needs_dir, d_l.clamp(0, N_DIR - 1), torch.zeros_like(d_l))
         c_eff = torch.where(intent_l == DIRECT_INTENT, chord_l.clamp(0, N_CHORD - 1), torch.zeros_like(chord_l))
         return V14Heads(
-            intent=self.intent_logits(feat, char_idx=char_idx),
+            intent=mask_use_card(self.intent_logits(feat, char_idx=char_idx), allow_use_card),
             dir=self.dir_logits(feat, intent_l, char_idx=char_idx),
             chord=self.chord_logits(feat, d_eff, char_idx=char_idx),
             use_d=self.use_d_logits(feat, d_eff),
@@ -885,17 +840,17 @@ class PolicyV14(nn.Module):
     # ---- Unified Sampling ----
 
     @torch.no_grad()
-    def sample(self, feat, temperature=1.0, *, greedy=False, rng_u=None, generator=None, char_idx=None):
+    def sample(self, feat, temperature=1.0, *, greedy=False, rng_u=None, generator=None, char_idx=None, allow_use_card=None):
         """Sample V14 action using the unified temperature-scaled categorical sampler shared with LiveStepV14."""
         if rng_u is None:
             rng_u = torch.rand(feat.shape[0], U_DIM_V14, device=feat.device, generator=generator)
         temp = torch.as_tensor(float(temperature), dtype=torch.float32, device=feat.device)
-        return gumbel_sample_v14(self, feat, rng_u, temp, greedy=greedy, char_idx=char_idx)
+        return gumbel_sample_v14(self, feat, rng_u, temp, greedy=greedy, char_idx=char_idx, allow_use_card=allow_use_card)
 
 
 # ---- Unified Temperature-Scaled Categorical Sampling ----------------------------------------------------------
 
-def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=None):
+def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=None, return_heads=False, allow_use_card=None):
     """Unified temperature-scaled categorical sampling shared by PolicyV14, LiveStepV14, and PPOAdapterV14.
 
     Every single head (intent, dir, chord, use_d, skill_bc, hold) is categorical and scaled identically by
@@ -917,8 +872,8 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=N
       - intent in skills: SKILL_BC_BITS[skill_bc] ({0x02, 0x04})
       - intent in 6,7:    0
     """
+    il = mask_use_card(net.intent_logits(feat, char_idx=char_idx).float(), allow_use_card)
     if greedy:
-        il = net.intent_logits(feat, char_idx=char_idx).float()
         intent = il.argmax(-1)
         dl = net.dir_logits(feat, intent, char_idx=char_idx).float()
         d_raw = dl.argmax(-1)
@@ -935,7 +890,7 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=N
         inv_t = 1.0 / torch.as_tensor(temperature, dtype=torch.float32, device=feat.device).clamp(min=1e-4)
 
         o = 0
-        il = net.intent_logits(feat, char_idx=char_idx).float() * inv_t
+        il = il * inv_t
         intent = (il + g[:, o:o + N_INTENT]).argmax(-1)
         o += N_INTENT
 
@@ -943,6 +898,13 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=N
         d_raw = (dl + g[:, o:o + N_DIR]).argmax(-1)
         o += N_DIR
 
+        # A training sampler may reuse the *unscaled* conditional logits. For
+        # unused fields use exactly the canonical ar_heads prefix. Changing an
+        # unused direction never changes an emitted key.
+        if return_heads:
+            if greedy or not isinstance(temperature,(int,float)) or temperature!=1.:
+                raise ValueError("training head reuse requires temperature 1")
+            d_raw=torch.where((intent==DIRECT_INTENT)|(intent==USE_CARD_INTENT),d_raw,torch.zeros_like(d_raw))
         cl = net.chord_logits(feat, d_raw, char_idx=char_idx).float() * inv_t
         chord_raw = (cl + g[:, o:o + N_CHORD]).argmax(-1)
         o += N_CHORD
@@ -955,6 +917,8 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=N
         skill_bc_raw = (sl + g[:, o:o + N_SKILL_BC]).argmax(-1)
         o += N_SKILL_BC
 
+        if return_heads:
+            chord_raw=torch.where(intent==DIRECT_INTENT,chord_raw,torch.zeros_like(chord_raw))
         hl = net.hold_logits(feat, d_raw, chord_raw).float() * inv_t
         hold_raw = (hl + g[:, o:o + N_HOLD]).argmax(-1)
 
@@ -974,6 +938,10 @@ def gumbel_sample_v14(net, feat, rng_u, temperature, *, greedy=False, char_idx=N
     bits_card = net._use_d_lut[use_d]
     bits_skill = net._skill_bc_lut[skill_bc]
     bits = torch.where(is_direct, bits_direct, torch.where(is_card, bits_card, torch.where(is_skill, bits_skill, z)))
+    if return_heads:
+        if greedy:
+            raise ValueError("training heads require sampled actions")
+        return (intent,d,chord,use_d,skill_bc,hold,bits),V14Heads(il,dl,cl,ul,sl,hl)
     return intent, d, chord, use_d, skill_bc, hold, bits
 
 
@@ -1143,7 +1111,7 @@ class _LiveActorCoreV14(nn.Module):
             wref = net.compute_weather_ref(like).detach().clone()
         self.register_buffer("weather_ref_buf", wref, persistent=False)
 
-    def sample_fused(self, feat, rng_u, temperature, *, greedy=False, char_idx=None):
+    def sample_fused(self, feat, rng_u, temperature, *, greedy=False, char_idx=None, allow_use_card=None):
         """Fused 1-GEMM head evaluation + unified temperature-scaled categorical sampling (exact match to gumbel_sample_v14)."""
         packed = self.heads_feat(feat)
         il, dl_base, hc_base, hu_base, hs_base, hh_base = packed.split(
@@ -1157,6 +1125,7 @@ class _LiveActorCoreV14(nn.Module):
         else:
             cb_c = None
 
+        il = mask_use_card(il, allow_use_card)
         if greedy:
             intent = il.float().argmax(-1)
             is_card = intent == USE_CARD_INTENT
@@ -1352,7 +1321,8 @@ class LiveStepV14(nn.Module):
             h_fast, h_slow, temperature, rng_u = args[-4:]
             x = dict(zip(LIVE_KEYS_V14, vals))
         feat, h_fast_next, h_slow_next = self.actor.forward_feat(x, h_fast, h_slow)
-        action = self.actor.sample_fused(feat, rng_u, temperature, greedy=self.greedy, char_idx=x["ids"][:, 2])
+        action = self.actor.sample_fused(feat, rng_u, temperature, greedy=self.greedy,
+                                         char_idx=x["ids"][:, 2], allow_use_card=allow_use_card(x))
         return action, h_fast_next, h_slow_next
 
 

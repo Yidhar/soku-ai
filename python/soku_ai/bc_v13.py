@@ -44,7 +44,7 @@ import torch.nn.functional as F
 
 from . import assemble_v13 as A
 from . import delay_v13
-from . import model_v13 as M
+from .neural_layers import GRU_EXTRA_WIDTH
 from .blocks_v13 import BlockSet, find_blocks
 
 HOLD_DURATIONS = (1, 2, 3, 4)
@@ -447,7 +447,7 @@ X_LAYOUT = (("self", "<f4", (_G["self"],)), ("opp", "<f4", (_G["opp"],)), ("rel"
             ("ids", "<i8", (4,)), ("card_idx", "<i8", (10,)), ("weather_ids", "<i8", (2,)),
             ("obj_e", "<f4", (A.E_ENEMY, A.OBJ_DIM)), ("obj_e_act", "<i8", (A.E_ENEMY,)), ("obj_e_mask", "?", (A.E_ENEMY,)),
             ("obj_b", "<f4", (A.E_BACK, A.OBJ_DIM)), ("obj_b_act", "<i8", (A.E_BACK,)), ("obj_b_mask", "?", (A.E_BACK,)),
-            ("ext_ok", "<f4", ()), ("extra", "<f4", (M.EXTRA,)))
+            ("ext_ok", "<f4", ()), ("extra", "<f4", (GRU_EXTRA_WIDTH,)))
 T_LAYOUT = (("sup", "?", ()), ("h_sup", "?", ()), ("iy", "<i8", ()), ("trig", "<i8", ()), ("dir", "<i8", ()),
             ("bits", "<f4", (6,)), ("hold_y", "<i8", ()), ("cmin", "<i8", ()), ("legal_change", "?", ()),
             ("legal_spell", "?", ()), ("opp8", "<i8", ()), ("opp15", "<i8", ()), ("risk", "<f4", (3,)),
@@ -495,6 +495,7 @@ def as_batch(item):
 def build_batch(bs, idx, labels, wins, chunk, buf_out=None):
     """Inputs [T, B, ...] and targets [T, B, ...] (numpy views of one buffer) of windows from Index.windows.
     buf_out: a list that receives the underlying buffer."""
+    from . import model_v13 as M
     Tn, B = chunk, len(wins)
     per_block = {}
     for j, w in enumerate(wins):
@@ -733,6 +734,7 @@ def compute_loss(net, x, tg, h_drop=None, pos_weight=POS_WEIGHT, stats=None, ons
     onset_w: weight of direction-change frames in the direction loss only. cuts: host ints of the GRU reset steps
     (forward_chunk). stats != None (evaluation): the dynamic reference path, which also collects the statistics.
     as_float=False: the parts stay detached device tensors (read them back when logging)."""
+    from . import model_v13 as M
     if stats is not None:
         return compute_loss_dynamic(net, x, tg, h_drop, pos_weight, stats, onset_w, cuts)
     Tn, B = tg["sup"].shape
@@ -893,6 +895,7 @@ def evaluate(net, data, steps, device, amp_dtype):
 
 def extra_metrics(stats):
     """onset direction accuracy and bullet-head metrics (accuracy, AUC of 'contact within 12 frames') of stats."""
+    from . import model_v13 as M
     res = {}
     if stats.get("n_onset"):
         res["onset_dir_acc"] = stats["onset_dir_ok"] / stats["n_onset"]
@@ -942,6 +945,7 @@ def calibrate(net, data, steps, device="cpu"):
     distribution at decision frames equals the human frequencies, and the change-card / spell bit biases so the mean
     predicted probability on their legal direct frames equals the human rate - both solved exactly (fixed point /
     bisection), not the first-order log-ratio, which over-shifts rare skewed heads (Jensen). Returns the shifts."""
+    from . import model_v13 as M
     net.eval()
     l_int, y_int, zb, yb = [], [], {BTN_CHANGE: [], BTN_SPELL: []}, {BTN_CHANGE: [], BTN_SPELL: []}
     for s in steps:
@@ -1119,6 +1123,7 @@ def train(a):
 
 
 def _train(a):
+    from . import model_v13 as M
     if a.share_fs and os.name != "nt":
         # many shared tensors per second: file-backed sharing avoids the fd passing / resource-sharer round trips
         torch.multiprocessing.set_sharing_strategy("file_system")
@@ -1279,6 +1284,7 @@ def _train(a):
 
 
 def parser():
+    from . import model_v13 as M
     p = argparse.ArgumentParser()
     p.add_argument("--blocks", required=True)
     p.add_argument("--init-from", help="fine-tune: start from this checkpoint's weights (fresh optimizer / schedule; "

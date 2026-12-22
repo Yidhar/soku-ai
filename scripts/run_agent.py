@@ -1,4 +1,4 @@
-"""Local game client. A command uses the previous observation's sequence number."""
+"""V14 game client. A command uses the previous observation's sequence number."""
 import argparse
 import collections
 import dataclasses
@@ -14,7 +14,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from soku_ai import protocol as w
 from soku_ai.env import Delay, HOLD_DURATIONS, InputDelay, Macro, air_combo_lock, is_true_round_start
-from soku_ai.model_v12 import hold_lock_on
 from soku_ai.rewards import Detector
 from soku_ai.telemetry import Metrics
 
@@ -32,27 +31,18 @@ def rule(t, face):
 
 def policy_bc(checkpoint, elo, style, temperature=None, btn_temperature=None, greedy=False, use_macro=True,
               aggression=1.0, btn_floor=None, guard_gate=None, far_a_floor=None):
-    """None means "use the checkpoint's InferenceSpec" (v8/v9 PPO: T=1.0, BC: T=0.6), the same
-    contract evaluation and the --model-dir router use, so live play matches what was measured."""
+    """V14 client: never convert a foreign actor or silently load an earlier policy."""
     import torch
-    ck_raw = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    if (ck_raw.get("config") or {}).get("feature_version") == 14:
-        from soku_ai.predict_v14 import make_predictor_v14
-        return make_predictor_v14(ck_raw, temperature=temperature, greedy=greedy)
-    from soku_ai.policy import make_predictor, read_inference_checkpoint
-    return make_predictor(
-        read_inference_checkpoint(checkpoint),
-        elo,
-        style,
-        temperature,
-        btn_temperature,
-        greedy,
-        use_macro,
-        aggression,
-        btn_floor=btn_floor,
-        guard_gate=guard_gate,
-        far_a_floor=far_a_floor,
-    )
+    from soku_ai.predict_v14 import is_v14, make_predictor_v14
+    ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if not is_v14(ck):
+        raise ValueError("V14 client requires a V14 checkpoint; frozen V13 opponents belong in the arena")
+    from soku_ai.tables_v14 import checkpoint_variant
+    expected = checkpoint_variant(ck["config"])
+    predict = make_predictor_v14(ck, temperature=temperature, greedy=greedy)
+    if predict.feature_variant != expected:
+        raise ValueError("loaded V14 predictor feature_variant mismatch")
+    return predict
 
 
 class _InterruptibleReader:
@@ -66,6 +56,37 @@ class _InterruptibleReader:
         while not select.select([self.sock], [], [], 0.25)[0]:
             pass
         return self.sock.recv(size)
+
+
+def _rollback_class(action):
+    # Group visual state families, not individual poses in a guard/hit string.
+    if 50 <= action <= 96 or 100 <= action <= 114:
+        return "hit"
+    if 97 <= action <= 99:
+        return "down"
+    if action in (143, 145):
+        return "crush"
+    if 150 <= action <= 166:
+        return "guard"
+    if 180 <= action <= 181 or 197 <= action <= 199:
+        return "tech"
+    if 220 <= action <= 226:
+        return "be"
+    if action >= 300:
+        return action // 100
+    return "move" if 200 <= action < 300 else "neutral"
+
+
+def _reconcile_silent_hold(macro, prev_view, frame, side):
+    """Only reconcile Direct holds here. The ordinary fair-view maybe_interrupt
+    below handles both reflex predicates once, with synchronized K and ext.
+    """
+    if not macro.q or macro._in_motion or prev_view is None:
+        return
+    old, cur = prev_view.players[side], frame.players[side]
+    if old.face != cur.face or _rollback_class(old.action) != _rollback_class(cur.action):
+        macro.q.clear()
+        macro._hold_face = None
 
 
 def _terminal(f):
@@ -618,7 +639,6 @@ class Agent:
                 decided = DecidedQueue(init_k) if (model_lag or v13_any) else None
                 last_time = None
                 seg_start = int(self.cur_ext.time) if self.cur_ext is not None else None
-                hold_lock = bool(getattr(predict, "hold_lock", False))
                 det = Detector(cur_side)
                 new_match_score = (
                     int(f.p1_wins) == 0
@@ -716,7 +736,7 @@ class Agent:
                         del rb_ring[k_t]
                 elif rb_depth_live >= 1 and rb_ring:
                     # Silent giuroll multi-frame rollback (F > last_time, rb_depth >= 1):
-                    # Rewind GRU hidden state to pre-divergence checkpoint & drop speculative Direct hold.
+                    # Rewind GRU only; a silent correction is not itself a hold interrupt.
                     target_t = cur_time - rb_depth_live
                     best_k = None
                     for k_t in rb_ring.keys():
@@ -725,9 +745,7 @@ class Agent:
                     if best_k is None:
                         best_k = next(iter(rb_ring.keys()))
                     h = rb_ring[best_k][0]
-                    if macro.q and not macro._in_motion:
-                        macro.q.clear()
-                        macro._hold_face = None
+                    _reconcile_silent_hold(macro, prev_view, f, cur_side)
 
             # Save pre-frame checkpoint in ring buffer (16-frame capacity) BEFORE mutating decided/macro/pad/h.
             if v14_live and cur_time is not None:
@@ -773,10 +791,7 @@ class Agent:
                 )
             else:
                 macro.maybe_interrupt(prev_view, iview, cur_side)
-                if hold_lock:
-                    # v12 hold lock, as in training: decide every frame in combos and at close range.
-                    macro.set_frame_control(hold_lock_on(view, cur_side, getattr(predict, "hold_lock_px", None)))
-                elif getattr(predict, "air_frame_control", False):
+                if getattr(predict, "air_frame_control", False):
                     # v13 trained with air-combo frame control: the same predicate on the fair view the model observes
                     # (netplay: the confirmed opponent snapshot; locally the delayed view)
                     macro.set_frame_control(air_combo_lock(iview, cur_side))
@@ -879,8 +894,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--policy", choices=("rule", "bc", "ppo"), help="required unless using --model-dir (default: ppo)")
     source = p.add_mutually_exclusive_group()
-    source.add_argument("--checkpoint")
-    source.add_argument("--model-dir", help="roster directory with optional manifest.json")
+    source.add_argument("--checkpoint", help="one V14 checkpoint")
+    source.add_argument("--model-dir", help="V14-only roster directory with optional manifest.json")
     p.add_argument("--elo", type=float, default=None, help="Elo conditioning (default: checkpoint infer_elo for v8, 2200 for legacy)")
     p.add_argument("--aggression", type=float, default=1.0, help="v4+ pressure condition (neutral: 1.0)")
     p.add_argument("--style", type=int, choices=range(16), default=0)
@@ -897,8 +912,7 @@ def main(argv=None):
     p.add_argument("--netplay-delay", type=int, default=0, help="extra observation lag in netplay scenes 13/14 (0 avoids stacking on giuroll; -1 uses checkpoint delay)")
     p.add_argument("--ext", action="store_true",
                    help="ask the bridge for its extension packets (needs a soku_bridge.dll with SOKU_BRIDGE_EXT "
-                        "support and the game started with SOKU_BRIDGE_EXT=1); v12 models read them, without it they "
-                        "see the 'missing' flag")
+                        "support and the game started with SOKU_BRIDGE_EXT=1); use a V14 / OBJ_V3 bridge")
     p.add_argument("--use-macro", action=argparse.BooleanOptionalAction, default=True, help="enable motion/hold macros (default: on; pass --no-use-macro to disable)")
     p.add_argument("--prewarm", action=argparse.BooleanOptionalAction, default=None, help="eagerly load roster checkpoints before the 60Hz loop (default: on in unlimited --loop mode)")
     p.add_argument("--greedy", action="store_true")
@@ -933,8 +947,8 @@ def main(argv=None):
         if any(v is not None and not v > 0 for v in (a.temperature, a.btn_temperature)):
             p.error("checkpoint and positive temperatures required")
         if a.model_dir is not None:
-            from soku_ai.router import RosterRouter
-            router = RosterRouter(
+            from soku_ai.router import V14RosterRouter
+            router = V14RosterRouter(
                 a.model_dir,
                 elo=a.elo,
                 style=a.style,

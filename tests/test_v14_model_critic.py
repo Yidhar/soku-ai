@@ -195,7 +195,7 @@ def test_livestep_trace_matches_eager_slow_evt_modes(flat_input):
         x = _rand_actor_inputs(net, batch=1, seed=100 + int(slow_evt), n_enemy=16, n_back=20, slow_evt=slow_evt)
         with torch.no_grad():
             feat_e, hf_e, hs_e, _ = net.forward_step(x, h_f0, h_s0)
-            act_e = M.gumbel_sample_v14(net, feat_e, u, temp)
+            act_e = M.gumbel_sample_v14(net, feat_e, u, temp, allow_use_card=M.allow_use_card(x))
             if flat_input:
                 flat = torch.from_numpy(P.pack_actor(x))
                 act_t, hf_t, hs_t = tr(flat, h_f0, h_s0, temp, u)
@@ -751,6 +751,9 @@ def test_p1_6_per_char_bias_buffers_policy_livestep_and_checkpoint(tmp_path):
     for row_id, exp_intent, exp_dir, exp_chord in ((6, M.USE_CARD_INTENT, 3, 0), (19, M.DIRECT_INTENT, 7, 5)):
         xi = {k: v.clone() for k, v in x.items()}
         xi["ids"][:, 2] = row_id
+        # Test the calibrated preference in a payable hand, not a forbidden action.
+        xi["card_slots"][:, 0, -14] = xi["card_slots"][:, 0, -12] = 1
+        xi["card_global"][:, 1] = .2
         vals = [xi[k] for k in M.LIVE_KEYS_V14]
         with torch.no_grad():
             act_live, _, _ = tr(*vals, h_f, h_s, temp, u)
@@ -758,7 +761,8 @@ def test_p1_6_per_char_bias_buffers_policy_livestep_and_checkpoint(tmp_path):
                 torch.from_numpy(P.pack_actor(xi)), h_fast=h_f, h_slow=h_s, greedy=True, rng_u=u
             )
             feat_e, _, _, _ = net.forward_step(xi, h_f, h_s)
-            act_eager = M.gumbel_sample_v14(net, feat_e, u, temp, greedy=True, char_idx=xi["ids"][:, 2])
+            act_eager = M.gumbel_sample_v14(net, feat_e, u, temp, greedy=True, char_idx=xi["ids"][:, 2],
+                                           allow_use_card=M.allow_use_card(xi))
         live_t = tuple(int(t[0].item()) for t in act_live)
         eager_t = tuple(int(t[0].item()) for t in act_eager)
         assert live_t == ego_ppo == eager_t

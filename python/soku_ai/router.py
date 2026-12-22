@@ -5,15 +5,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .policy import (
-    checkpoint_character,
-    checkpoint_feature_version,
-    checkpoint_infer_elo,
-    make_predictor,
-    positive_aggression,
-    read_inference_checkpoint,
-)
-
 
 CHARACTER_NAMES: dict[int, str] = dict(enumerate((
     "reimu", "marisa", "sakuya", "alice", "patchouli", "youmu", "remilia",
@@ -112,6 +103,19 @@ def write_manifest(model_dir, *, models=None, fallback=None):
 
 
 class RosterRouter:
+    """Shared manifest/cache. The current client uses V14RosterRouter below."""
+    @staticmethod
+    def _read_checkpoint(path):
+        from .policy import read_inference_checkpoint
+        return read_inference_checkpoint(path)
+
+    def _predictor(self, ck, temp, btn, bf, gg, fa):
+        from .policy import checkpoint_feature_version, checkpoint_infer_elo, make_predictor
+        fv = checkpoint_feature_version(ck)
+        elo = self._elo if self._elo is not None else (checkpoint_infer_elo(ck) if fv >= 8 else 2200.0)
+        return make_predictor(ck, elo=elo, temperature=temp, btn_temperature=btn,
+                              btn_floor=bf, guard_gate=gg, far_a_floor=fa, **self._options)
+
     def __init__(self, model_dir, *, elo=None, style=0, temperature=None,
                  btn_temperature=None, greedy=False, use_macro=True, aggression=1.0,
                  btn_floor=None, guard_gate=None, far_a_floor=None):
@@ -126,8 +130,10 @@ class RosterRouter:
         self._btn_floor = _unit_gate("btn_floor", btn_floor)
         self._guard_gate = _unit_gate("guard_gate", guard_gate)
         self._far_a_floor = _unit_gate("far_a_floor", far_a_floor)
-        self._options = dict(style=style, greedy=greedy, use_macro=bool(use_macro),
-                             aggression=positive_aggression(aggression))
+        aggression = float(aggression)
+        if not math.isfinite(aggression) or aggression <= 0:
+            raise ValueError("aggression must be positive and finite")
+        self._options = dict(style=style, greedy=greedy, use_macro=bool(use_macro), aggression=aggression)
         self._cache = {}  # None is the shared fallback slot, never one copy per fighter.
 
     @staticmethod
@@ -194,7 +200,7 @@ class RosterRouter:
             path = _inside(self.root, entry["checkpoint"])
             stamp = self._stamp(path)
             try:
-                ck = read_inference_checkpoint(path)
+                ck = self._read_checkpoint(path)
             except Exception as exc:  # noqa: BLE001 - half-written file during a hot swap
                 if self._stale is None:
                     raise
@@ -204,19 +210,18 @@ class RosterRouter:
             if self._stale is not None:
                 print(f"[router] hot-reloaded {path.name}", flush=True)
             self._stamps[key] = stamp
-            advertised = checkpoint_character(ck, default=None)
+            advertised = ck.get("config", {}).get("character")
             if key is not None and advertised is not None and advertised != key:
                 raise ValueError(f"{path}: checkpoint character {advertised} does not match specialist {key}")
-            fv = checkpoint_feature_version(ck)
-            ppo = "training" in ck
-            temp = self._temperature or entry.get("temperature") or (1.0 if ppo else 0.6)
+            ppo = "training" in ck or "ppo_v14" in ck.get("config", {})
+            # V14 uses the same sampler temperature as single-file inference and the BC release gate.
+            is_v14 = ck.get("config", {}).get("feature_version") == 14
+            temp = self._temperature or entry.get("temperature") or (1.0 if ppo or is_v14 else 0.6)
             btn = self._btn_temperature or entry.get("btn_temperature") or 1.0
             bf = self._btn_floor if self._btn_floor is not None else float(entry.get("btn_floor", 0.0))
             gg = self._guard_gate if self._guard_gate is not None else float(entry.get("guard_gate", 0.0))
             fa = self._far_a_floor if self._far_a_floor is not None else float(entry.get("far_a_floor", 0.0))
-            elo = self._elo if self._elo is not None else (checkpoint_infer_elo(ck) if fv >= 8 else 2200.0)
-            predict = make_predictor(ck, elo=elo, temperature=temp, btn_temperature=btn,
-                                     btn_floor=bf, guard_gate=gg, far_a_floor=fa, **self._options)
+            predict = self._predictor(ck, temp, btn, bf, gg, fa)
             info = RouteInfo(char_id, name, path, key is not None, temp, btn,
                              entry.get("tier", "ppo" if ppo else "bc"), bf, gg, fa)
             self._cache[key] = predict, info
@@ -224,3 +229,19 @@ class RosterRouter:
         if key is None:
             info = replace(info, char_id=char_id, char_name=name)
         return predict, info
+
+
+class V14RosterRouter(RosterRouter):
+    """Strict V14 dispatch on first load, prewarm, fallback and hot replacement."""
+    @staticmethod
+    def _read_checkpoint(path):
+        import torch
+        from .predict_v14 import is_v14
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        if not is_v14(ck):
+            raise ValueError(f"{path}: V14 roster requires a V14 checkpoint")
+        return ck
+
+    def _predictor(self, ck, temp, btn, bf, gg, fa):
+        from .predict_v14 import make_predictor_v14
+        return make_predictor_v14(ck, temperature=temp, greedy=self._options["greedy"])

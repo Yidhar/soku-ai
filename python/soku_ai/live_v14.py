@@ -91,7 +91,7 @@ _DIAMOND_DUST = A.DIAMOND_DUST
 def _ensure_obj_tables(kn):
     global _ACT_MAP, _ACT_GLOBAL_P, _TR_V14_CACHE
     if _ACT_MAP is None:
-        from .model_v12 import activation_table
+        from .object_activation import activation_table
         T._obj_act_dict()
         tab = activation_table()
         _ACT_GLOBAL_P = float(min(max(tab.global_p_hit, 0.0), 1.0))
@@ -399,6 +399,7 @@ def _hand_slots_one(
     known: bool,
     v14_p=None,
     is_sprinkle: bool = False,
+    feature_variant: str = "v14.0",
 ):
     """Build (5 rows of length CARD_SLOT_DIM=76, 5 card_idx ints) for one fighter in pure Python."""
     if not known:
@@ -444,7 +445,7 @@ def _hand_slots_one(
         cid = int(cards[k])
         ci = T.card_row(char, cid)
         cidx_out[k] = ci
-        sem = T.card_sem_tuple(ci)
+        sem = T.card_sem_tuple_for_variant(ci, feature_variant)
 
         t_cost = _CARD_COST_PY[ci]
         base = int(card_costs_ext[k]) if card_costs_ext is not None else t_cost
@@ -581,8 +582,13 @@ def _object_section_one(
     radar_only: bool = False,
     me_is_sprinkle: bool = False,
     op_is_sprinkle: bool = False,
+    object_stats=None,
 ):
     """Ultra-fast single-pass pure-Python object encoder matching `assemble_v14.object_section_v14` bit-for-bit."""
+    # Diagnostics only. Neither feature schema nor output tuple changes.
+    if object_stats is not None:
+        object_stats.update(e_candidates=0, e_clipped=0, e_to_b_candidates=0, e_to_b=0,
+                            b_candidates=0, b_clipped=0)
     act_map, act_gp, (kn_gmap, kn_codes, kn_melee_set, kn_pat_has_atk), (tr, tr_rkeys) = _ensure_obj_tables(kn)
     obj_act_get = T._obj_act_dict().get
     frog_id = T.OBJ_ACT_FROZEN_FROG
@@ -621,7 +627,7 @@ def _object_section_one(
     # Single pass across (own_objs, en_objs)
     toks = []
     meta_rows = []  # (idx, own_bool, active_int, na, nh, hp, ff, af, ochar, oact, oimg, ofr, ct, lim, live, kn2, kn3, act_dorm, edge, oact_id, odist, odist_sort)
-    trig_cands = []  # (idx, oside, rawv12_tuple, ox, oy)
+    trig_cands = []  # (idx, oside, raw_object_tuple, ox, oy)
     hypot = math.hypot
     log1p = math.log1p
     isfinite = math.isfinite
@@ -1225,6 +1231,7 @@ def _object_section_one(
     pe_extra.sort(key=lambda x: (x[1], x[2]))
     pe_all = pe_legacy + pe_extra
     pe_sel = pe_all[: A.E_ENEMY]
+    pb_before_fallback = len(pb_cands)
     if len(pe_all) > A.E_ENEMY:
         extra_start = A.E_ENEMY - len(pe_legacy)
         if extra_start < 0:
@@ -1240,7 +1247,31 @@ def _object_section_one(
                 pb_cands.append((tier + edge_sort, idx, oact_id))
 
     pb_cands.sort(key=lambda x: (x[0], x[1]))
-    pb_sel = pb_cands[: A.E_BACK]
+    if own_setup_cnt > A.E_BACK:
+        # Stable secondary selection only. Do not mutate pb_cands: diagnostics
+        # still count the original candidates. own_sum is already final.
+        def priority(pos):
+            idx = pb_cands[pos][1]
+            r = meta_rows[idx]
+            na, nh, hp, ff, af, char, act, im, frame, ct, limit = r[3:14]
+            warm = (r[15] > .5 or r[17] > .5 or idx in trig_armed_set
+                    or (idx in trig_eta_set and idx not in trig_managed_set)
+                    or own_setup_one(True, 1, na, ct, limit, char, act, im, "v14_all",
+                                     frame=frame, ff=ff, af=af, hurt=nh))
+            return A.pb_own_priority(char, act, im, na, nh, hp, ct, limit, af, warm, r[16] > .5)
+
+        selected = sorted(range(own_setup_cnt), key=priority)[:A.E_BACK]
+        pb_sel = [pb_cands[i] for i in sorted(selected)]
+    else:
+        pb_sel = pb_cands[: A.E_BACK]
+    if object_stats is not None:
+        # An EXTRA excluded by PE may still be visible in PB. Distinguish PB
+        # eligibility from actual admission: a full background pool can cut it twice.
+        pe_cut = {row[2] for row in pe_all[A.E_ENEMY:]}
+        object_stats.update(e_candidates=len(pe_all), e_clipped=len(pe_all) - len(pe_sel),
+                            e_to_b_candidates=len(pb_cands) - pb_before_fallback,
+                            e_to_b=sum(idx in pe_cut for _, idx, _ in pb_sel),
+                            b_candidates=len(pb_cands), b_clipped=len(pb_cands) - len(pb_sel))
 
     obj_e = np.zeros((1, A.E_ENEMY, A.OBJ_DIM), dtype=np.float32)
     obj_e_act = np.zeros((1, A.E_ENEMY), dtype=np.int64)
@@ -1298,7 +1329,9 @@ class LiveV14:
       lv.reset()                                   # ONLY on a new BO3 match!
     """
 
-    def __init__(self, knowledge_version=None, max_lag: int = 9):
+    def __init__(self, knowledge_version=None, max_lag: int = 9, *, feature_variant: str = "v14.0"):
+        T.card_sem_for_variant(feature_variant)
+        self.feature_variant = feature_variant
         self.kv = knowledge_version
         self.max_lag = int(max_lag)
         self._kn = knowledge(knowledge_version)
@@ -1415,6 +1448,7 @@ class LiveV14:
         include_pend: bool,
         include_slow_evt: bool,
         stems_only: bool = False,
+        object_stats=None,
     ):
         f, fo = now[0], old[0]
         opp = 1 - side
@@ -1541,7 +1575,8 @@ class LiveV14:
                 1.0 if sgn_om == face else 0.0,
                 1.0 if sgn_mo == ofc else 0.0,
                 min(mx, _X - mx) / 640.0,
-                min(ox, _X - ox) / 640.0,
+                ((_X - ox if face > 0.0 else ox) / _X if self.feature_variant == "v14.1"
+                 else min(ox, _X - ox) / 640.0),
                 (mx if face > 0.0 else _X - mx) / _X,
                 1.0,
                 1.0 if osp < 200.0 else 0.0,
@@ -1598,6 +1633,7 @@ class LiveV14:
             radar_only=stems_only,
             me_is_sprinkle=me_is_sprinkle,
             op_is_sprinkle=op_is_sprinkle,
+            object_stats=object_stats,
         )
 
         # Pure-Python vertical aim
@@ -1615,10 +1651,12 @@ class LiveV14:
         me_slots, ci_me = _hand_slots_one(
             me_p.cards, me_char, e_now.players[side] if ext_me else None, ext_me,
             me_act, my, w_vis, mv_on_me, True, v14_p=v14_me, is_sprinkle=me_is_sprinkle,
+            feature_variant=self.feature_variant,
         )
         op_slots, ci_op = _hand_slots_one(
             op_p.cards, op_char, e_old.players[opp] if ext_op else None, ext_op,
             op_act, oy, w_vis, mv_on_op, opp_known, v14_p=v14_op, is_sprinkle=op_is_sprinkle,
+            feature_variant=self.feature_variant,
         )
         card_slots_arr = np.array([me_slots + op_slots], dtype=np.float32)
         card_idx_arr = np.array([ci_me + ci_op], dtype=np.int64)
@@ -1772,6 +1810,8 @@ class LiveV14:
         stems_only: bool = False,
         opp_prev=None,
         opp_frame=None,
+        *,
+        object_stats=None,
     ):
         """Actor-fair single-frame V14 features (ZERO CTDE leakage, dual-hand MV mask, delayed op_cards)."""
         now = self.seg[-1]
@@ -1809,6 +1849,7 @@ class LiveV14:
             include_pend=True,
             include_slow_evt=True,
             stems_only=stems_only,
+            object_stats=object_stats,
         )
 
     def critic_features(self, side: int, ext_drop: bool = False, weather_override=None):

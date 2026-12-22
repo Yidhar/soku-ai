@@ -213,10 +213,4 @@ def test_pfsp_and_full_recurrent_update_resume_gui(tmp_path):
     assert torch.equal(opt.state[net.direction.weight]["exp_avg"],opt2.state[net2.direction.weight]["exp_avg"])
     frozen=Path(freeze_input(path,tmp_path))
     assert frozen!=path and frozen.read_bytes()==path.read_bytes()
-    script=Path(__file__).resolve().parents[1]/"scripts/run_agent.py"
-    spec=importlib.util.spec_from_file_location("phase3b_gui",script)
-    gui=importlib.util.module_from_spec(spec);spec.loader.exec_module(gui)
-    cmd,h=gui.policy_bc(path,2200,0,1.,greedy=True,use_macro=True)(f,0,None)
-    with torch.no_grad():
-        heads,want_h=net2.policy_encoded(net2.actor(features(f,0,"cpu")),elo,style,None)
-        assert cmd==act(heads,w2,1,greedy=True)[1] and torch.allclose(h,want_h)
+    # The GUI half of this check is gone: run_agent.py is V14-only since V14.1 (Mushin 1); pre-V14 checkpoints are no longer served live.

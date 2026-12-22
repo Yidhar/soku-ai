@@ -1,5 +1,6 @@
 // Native ABI oracle. Test both directions without loading a game DLL into Python.
 #include "wire.hpp"
+#include "ext_budget.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,9 +17,58 @@ Frame sample(int n) {
  f.p[0].maxSpirit=800;f.p[0].spiritRegenDelay=117;f.p[1].timeWithBrokenOrb=293;f.p[1].groundDashCount=2;
  f.p[0].grazeTimer=7; f.p[1].grazeFrame=1; f.p[1].hits=5; f.p[1].damage=1252; return f;
 }
+// Exercise the exact allocation-free selector linked into the bridge.
+static int wideSample(){
+ using namespace ext_budget;
+ static_assert(priority(true,1,0,0,6,0,0x20000)==live);
+ static_assert(priority(true,1,0,0,6,0,0x30000)==boxed);
+ static_assert(priority(true,1,0,0,7,0,0x30000)==live);
+ static_assert(priority(true,1,0,0,1,0,0)==boxed);
+ static_assert(priority(true,0,0,0,0,0,0)==active);
+ static_assert(priority(false,0,0,0,0,1,0)==inactive);
+ constexpr unsigned n=extObjCap+8;
+ ExtObjV3 objects[n]{};
+ for(unsigned i=0;i<n;++i){objects[i].id=i+1;objects[i].active=1;}
+ auto* tail=objects+extObjCap;
+ tail[0].nAttack=1;tail[0].aflags=0x41000F;
+ tail[1].nAttack=1;tail[1].collisionType=1;
+ tail[2].collisionLimit=1;tail[3].nHurt=1;tail[4].hp=1;tail[5].aflags=0x404;
+ tail[7].active=0;
+ auto rank=[](const ExtObjV3* o){
+  return priority(o->active,o->nAttack,o->nHurt,o->hp,o->collisionType,o->collisionLimit,o->aflags);
+ };
+ auto walk=[&](auto visit){for(auto& o:objects)visit(&o);};
+ unsigned selected[extObjCap]{};u16 total=0;
+ for(unsigned cap:{0u,1u,16u,64u,128u,extLegacyCap,384u,extObjCap}){
+  unsigned used=0;
+  auto take=[&](const ExtObjV3* o){selected[used++]=o->id;};
+  if(ext_budget::write(n,cap,total,walk,rank,take)!=cap || used!=cap || total!=n)return 3;
+  if(cap==1 && selected[0]!=extObjCap+1)return 4;
+  for(unsigned k=0;k<used;++k)if(k && selected[k-1]>=selected[k])return 5;
+  if(cap>=6 && (selected[cap-6]!=extObjCap+1 || selected[cap-1]!=extObjCap+6))return 6;
+ }
+ unsigned calls=0,used=0;
+ auto all=[&](auto visit){for(unsigned k=0;k<extObjCap;++k)visit(&objects[k]);};
+ if(ext_budget::write(extObjCap,extObjCap,total,all,[&](auto o){++calls;return rank(o);},
+    [&](auto){++used;})!=extObjCap || calls || used!=extObjCap)return 7;
+ ExtHead head{1,0,0,0,u8(extObjV2|extObjV3|extV14|extWideObjects),{n,extObjCap},{extObjCap,extObjCap}};
+ ExtPlayer players[2]{};ExtPlayerV14 v[2]{};
+ ExtBox box{10,20,30,40};
+ Header h{magic,version,6,u32(sizeof head+sizeof players+sizeof v+2*extObjCap*sizeof(ExtObjV3)+3*sizeof box),1};
+ auto emit=[](const auto& x){return fwrite(&x,sizeof x,1,stdout)==1;};
+ if(!emit(h)||!emit(head)||!emit(players))return 8;
+ for(unsigned id:selected){
+  const auto& o=objects[id-1];
+  if(!emit(o))return 9;
+  if((o.nHurt || o.nAttack) && !emit(box))return 10;
+ }
+ for(unsigned k=0;k<extObjCap;++k)if(!emit(objects[k]))return 11;
+ return !emit(v);
+}
 int main(int argc,char** argv){
  if(argc!=2)return 2;
  _setmode(_fileno(stdout),_O_BINARY);_setmode(_fileno(stdin),_O_BINARY);
+ if(!strcmp(argv[1],"ext-wide"))return wideSample();
  if(!strcmp(argv[1],"dual")){
   Header h{magic,version,5,sizeof(DualInput),0x12345678};
   DualInput d{{{-1,1,63},{1,-1,17}}};

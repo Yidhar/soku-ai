@@ -3,16 +3,17 @@ from dataclasses import replace
 import socket
 import random
 from . import protocol as w
-from .model import (
+from .frame_rules import (
     HOLD_DURATIONS_LEGACY,
     HOLD_DURATIONS_V8,
+    hold_lock_on,
     is_blockstun,
     is_crushed,
     is_hitstun_v9,
     is_recoverable_exit_state,
     is_sentinel_object,
 )
-from .rewards import Detector, Reward
+from .rewards import Detector, Reward, hand_spent_delta, hand_slots_spent
 from .telemetry import Metrics
 
 
@@ -121,8 +122,16 @@ def side_ext(info, side):
     return info.get("ext") if side == 0 else None
 
 
+def v14_stream_seed(ticket_seed, side, round_index, purpose):
+    """Domain-separated, process-independent streams. Never use Python's salted hash for a match ticket."""
+    import hashlib
+    key = f"soku-v14:{ticket_seed}:{side}:{round_index}:{purpose}".encode("ascii")
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "little") & ((1 << 63) - 1)
+
+
 class Delay:
-    def __init__(self, n=14, side=0, min_delay=None, seed=None, *, expose_opp_cards=False, process=None):
+    def __init__(self, n=14, side=0, min_delay=None, seed=None, *, expose_opp_cards=False, process=None,
+                 ticket=None):
         """process (v13 delay-8, delay_v13): None = the random walk below (target in [min_delay, n] every 15-30 frames,
         +-1 per frame); "net" = the netplay-like process (lag 2..LAG_CAP, +1 per frame at most, drops in one frame);
         "walk" = the v13.2 walk (4, min 2); "mix" = net or walk with probability 1/2 (chosen here, per round). With a
@@ -130,15 +139,24 @@ class Delay:
         validate_delay(n, min_delay)
         if side not in (0, 1):
             raise ValueError("side")
+        if ticket is not None:
+            if seed is not None:
+                raise ValueError("choose legacy delay seed or ticket stream, not both")
+            base, round_index = ticket
+            seed = v14_stream_seed(base, side, round_index, "walk")
         self.net = None
         if process is not None:
             from . import delay_v13
             if process not in delay_v13.PROCESS_NAMES:
                 raise ValueError(f"delay process {process!r}")
-            pick = random.Random(seed).random() if seed is not None else random.random()
+            pick_seed = v14_stream_seed(base, side, round_index, "mix") if ticket is not None else seed
+            pick = random.Random(pick_seed).random() if pick_seed is not None else random.random()
             if process == "net" or (process == "mix" and pick < 0.5):
                 n = max(n, delay_v13.LAG_CAP)
-                self.net = delay_v13.NetLag(None if seed is None else (hash((seed, "net")) & 0x7FFFFFFF))
+                # Preserve the legacy reader's seeded and unseeded behavior outside V14.
+                net_seed = (v14_stream_seed(base, side, round_index, "net") if ticket is not None
+                            else None if seed is None else (hash((seed, "net")) & 0x7FFFFFFF))
+                self.net = delay_v13.NetLag(net_seed)
             else:
                 n, min_delay = delay_v13.WALK
         self.process = process
@@ -203,9 +221,17 @@ class Delay:
 
 # Numpad indices are world-relative for direct movement. Motions use startup facing.
 DIR = ((0, 0), (-1, 1), (0, 1), (1, 1), (-1, 0), (1, 0), (-1, -1), (0, -1), (1, -1))
+
+
+def direction_world(idx, face):
+    """Convert an ego-relative direction to the wire direction without loading a policy."""
+    x, y = DIR[idx]
+    return DIR.index((x if face >= 0 else -x, y))
+
+
 _DIR_TO_IDX = {d: i for i, d in enumerate(DIR)}
 MOTIONS = {1: (2, 3, 5), 2: (5, 2, 3), 3: (2, 1, 4), 4: (2, 0, 2), 6: (5, 0, 5), 7: (4, 0, 4)}
-# v12 adds 421 (numpad 4, 2, 1 relative to facing) as intent 8; v8..v11 heads have 8 intents and never emit it.
+# Intent 8 encodes 421 (numpad 4, 2, 1 relative to facing).
 MOTIONS[8] = (4, 2, 1)
 SKILL_MOTION_INTENTS = (1, 2, 3, 4, 8)   # motions that end with the B/C trigger
 HOLD_DURATIONS = HOLD_DURATIONS_LEGACY  # (1, 2, 3, 6) preserved for legacy v6/v7 tests; v8 uses HOLD_DURATIONS_V8=(1,2,3,4)
@@ -714,7 +740,7 @@ class HeadlessBattleEnv:
     (what the th123_ai tool reads from game memory and the frame does not carry, see protocol.Ext). reset/step
     put the packet of the newest frame in info["ext_now"] (next to info["critic"]; what script_ai reads), and per
     controlled side the packet composed like that side's delayed view in info["ext_views"] (info["ext"]: side 0's;
-    see `delayed_ext` / `side_ext`), which v12 models observe. Packets are never written to a shard.
+    see `delayed_ext` / `side_ext`). Packets are never written to a shard.
     Off (the default): nothing changes, byte for byte.
     """
 
@@ -729,13 +755,18 @@ class HeadlessBattleEnv:
                  p1_combo_frame_control=False, p2_combo_frame_control=False, ext=False,
                  p1_air_frame_control=False, p2_air_frame_control=False,
                  p1_hold_lock_px=None, p2_hold_lock_px=None, p1_delay_process=None, p2_delay_process=None,
-                 p1_input_delay_process=None, p2_input_delay_process=None):
+                 p1_input_delay_process=None, p2_input_delay_process=None, delay_seed=None):
         """delay-8 (v13, delay_v13): pN_delay_process = observation lag process of that side's Delay ("mix" / "net" /
         "walk", None = its walk as before); pN_input_delay_process = per-frame own input delay process (a dict of
         delay_v13.KProcess keywords, or True for the defaults): K0 drawn per match (replaces pN_input_delay), then rare
         +-1 steps with giuroll's semantics (+1: the last executed key is held one more frame; -1: two game frames in
         one step, the player sees only the second, nothing is dropped). Both None: the environment as before."""
         self.ext = bool(ext)
+        # The native game has no seed API. This opt-in controls observation lag ONLY.
+        if delay_seed is not None and (type(delay_seed) is not int or not 0 <= delay_seed < 1 << 63):
+            raise ValueError("invalid observation-delay seed")
+        self.delay_seed = delay_seed
+        self._delay_round = 0
         self.delay_process = (p1_delay_process, p2_delay_process)
         self.k_process_cfg = tuple(({} if v is True else dict(v)) if v else None
                                    for v in (p1_input_delay_process, p2_input_delay_process))
@@ -780,8 +811,7 @@ class HeadlessBattleEnv:
         self.input_delay = (int(p1_input_delay), int(p2_input_delay))
         self.combo_frame_control = (bool(p1_combo_frame_control), bool(p2_combo_frame_control))
         self.air_frame_control = (bool(p1_air_frame_control), bool(p2_air_frame_control))
-        # v12 hold lock: with combo frame control on, also decide every frame while the fighters are closer than
-        # this many pixels (model_v12.hold_lock_on). None: the combo rule alone, as before.
+        # Optional distance rule for combo frame control. None uses only the combo rule.
         self.hold_lock_px = (p1_hold_lock_px, p2_hold_lock_px)
         for k in self.input_delay:
             InputDelay(k)
@@ -794,11 +824,13 @@ class HeadlessBattleEnv:
         return tuple(values) if self.mode == "selfplay" else values[0]
 
     def _round(self):
+        ticket = None if self.delay_seed is None else (self.delay_seed, self._delay_round)
+        self._delay_round += 1
         self.buffers = [Delay(self.delay, 0, self.delay_min, expose_opp_cards=self.expose_opp_cards[0],
-                              process=self.delay_process[0])]
+                              process=self.delay_process[0], ticket=ticket)]
         if self.mode == "selfplay":
             self.buffers.append(Delay(self.p2_delay, 1, self.p2_delay_min, expose_opp_cards=self.expose_opp_cards[1],
-                                      process=self.delay_process[1]))
+                                      process=self.delay_process[1], ticket=ticket))
         self.macros = [
             Macro(
                 hold_durations=self.hold_durations[i],
@@ -811,8 +843,14 @@ class HeadlessBattleEnv:
         # a K process keeps its current K over a round start (the delay is the match's, not the round's)
         self.pending = [InputDelay(self.k_proc[i].K if self.k_proc[i] is not None else self.input_delay[i])
                         for i in self.sides]
-        self.detectors = [Detector(i) for i in self.sides]
         self.rewards = [self.reward_factory() for i in self.sides]
+        # Historical spirit v1/v2 replays retain their original reward contract.
+        # Fixed V14 evaluation observes the corrected book even under minimal_v1.
+        self.detectors = [
+            Detector(i, slot_accounting=self.v14_macro[i] and (
+                not getattr(r, "spirit_economy", False) or getattr(r, "spirit_revision", 1) == 3))
+            for i, r in enumerate(self.rewards)
+        ]
         self._last_views = [None for _ in self.sides]
         self._last_exts = [None for _ in self.sides]
 
@@ -824,6 +862,7 @@ class HeadlessBattleEnv:
         if seed is not None:
             raise ValueError("native seed control is not supported")
         self.close()
+        self._delay_round = 0
         base = project_root()
         root = base / ("runtime_headless" if not self.worker else f"runtime_headless_worker{self.worker}")
         marker = root / ".soku-headless"
@@ -921,13 +960,12 @@ class HeadlessBattleEnv:
             if self.air_frame_control[i]:
                 self.macros[i].set_frame_control(air_combo_lock(views[i], i))
                 continue
-            # (the combo-only experiment switch never looked at the first frame; the v12 hold lock does)
+            # Only the distance-based rule includes the initial frame.
             if self.combo_frame_control[i] and not (at_reset and self.hold_lock_px[i] is None):
                 if self.hold_lock_px[i] is None:
                     o = views[i].players[1 - i]
                     on = o.face != 0 and (is_hitstun_v9(o.action) or is_crushed(o.action))
                 else:
-                    from .model_v12 import hold_lock_on
                     on = hold_lock_on(views[i], i, self.hold_lock_px[i])
                 self.macros[i].set_frame_control(on)
 
@@ -950,6 +988,10 @@ class HeadlessBattleEnv:
             self.sock = None
         self.close()
 
+    def _card_payment(self, before, i):
+        delta = hand_slots_spent if self.detectors[i].slot_accounting else hand_spent_delta
+        return delta(before, self.current_ext, i)
+
     def step(self, action):
         if self.done or not self.sock:
             raise RuntimeError("reset before step")
@@ -965,6 +1007,7 @@ class HeadlessBattleEnv:
             if extra is not None:
                 prev = extra              # the skipped frame (the player decided once for two frames)
             keys = [self.pending[i].push(keys[i]) for i in self.sides]
+            before_ext = self.current_ext
             body = (w.DUAL_INPUT if dual else w.INPUT).pack(*(v for k in keys for v in k))
             self.sock.sendall(w.packet(5 if dual else 3, prev.seq, body))
             self.current = self._frame()
@@ -975,7 +1018,9 @@ class HeadlessBattleEnv:
             terminal = max(f.p1_wins, f.p2_wins) >= 2
             trunc = self.steps >= self.horizon and not terminal
             events = [
-                self.detectors[i].update(prev, f, trunc, sent=keys[i], active=active[i], intent=actions[i][2])
+                self.detectors[i].update(prev, f, trunc, sent=keys[i], active=active[i], intent=actions[i][2],
+                                         card_spent=self._card_payment(before_ext, i),
+                                         prev_ext=before_ext.players[i] if before_ext is not None else None)
                 for i in self.sides
             ]
             rewards = [self.rewards[i](events[i]) for i in self.sides]
@@ -1053,13 +1098,16 @@ class HeadlessBattleEnv:
         dual = self.mode == "selfplay"
         body = (w.DUAL_INPUT if dual else w.INPUT).pack(*(v for k in keys for v in k))
         self.sock.sendall(w.packet(5 if dual else 3, prev.seq, body))
+        before_ext = self.current_ext
         f = self._frame()
         if f.seq != prev.seq + 1:
             raise ValueError("lockstep sequence mismatch")
         self.steps += 1
         # the extra frame's events count (damage dealt / taken in it is paid with this step's reward)
-        self._extra_rewards = [self.rewards[i](self.detectors[i].update(prev, f, False, sent=keys[i], active=False,
-                                                                        intent=0)) for i in self.sides]
+        self._extra_rewards = [self.rewards[i](self.detectors[i].update(
+            prev, f, False, sent=keys[i], active=False, intent=0,
+            card_spent=self._card_payment(before_ext, i),
+            prev_ext=before_ext.players[i] if before_ext is not None else None)) for i in self.sides]
         if is_true_round_start(prev, f):
             self._round()
         for d in self.buffers:

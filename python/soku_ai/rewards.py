@@ -2,7 +2,88 @@ from collections import deque
 from dataclasses import dataclass
 from math import isfinite
 
-from .cards import hand_card_features
+from .cards import card_cost
+from .weather_table import CLOUDY, MOUNTAIN_VAPOR
+
+
+def hand_spent_delta(before_ext, after_ext, side):
+    """Legacy +0x60C use-event delta (not a slot count)."""
+    before = getattr(before_ext, "v14", None)
+    after = getattr(after_ext, "v14", None)
+    if before is None or after is None:
+        return None
+    a, b = before[side].hand_card_used, after[side].hand_card_used
+    return b - a if 0 <= a <= b < 255 and b - a <= 5 else 0
+
+
+def hand_slots_spent(before_ext, after_ext, side, *, uses=None):
+    """Observed payment, never the price printed on a card. Gauge draws can
+    replace a spent slot in the very same transition. No positive +60C edge
+    means no payment, including Snow discards and a new-round counter reset.
+    """
+    if uses is None:
+        uses = hand_spent_delta(before_ext, after_ext, side)
+    if not uses or not 0 < uses <= 5:
+        return 0
+    if not getattr(before_ext, "players", None) or not getattr(after_ext, "players", None):
+        return 0
+    a = getattr(before_ext.players[side], "card_count", None)
+    b = getattr(after_ext.players[side], "card_count", None)
+    if a is None or b is None or not (0 <= a <= 5 and 0 <= b <= 5):
+        return 0
+    x = getattr(before_ext.v14[side], "deck_remaining", None)
+    y = getattr(after_ext.v14[side], "deck_remaining", None)
+    drawn = int(x) - int(y) if x is not None and y is not None and 0 <= y <= x <= 20 else 0
+    return min(5, max(1, int(a) - int(b) + drawn))
+
+
+SPELL_WHIFF_COST = .025
+
+
+def spell_envelope_path():
+    """A release carries its own v14.1 envelope asset. No global data dependency."""
+    from pathlib import Path
+    module = Path(__file__).resolve()
+    path = module.with_name("spell_envelopes_v141.json")
+    if not path.is_file() and len(module.parents) >= 4:
+        # Local mono-workspace. Release images carry the sibling file instead.
+        path = module.parents[3] / "v14_bc_models" / "v14_1" / path.name
+    return path if path.is_file() else None
+
+
+def spell_windows(path=None):
+    from pathlib import Path
+    path = Path(path) if path else spell_envelope_path()
+    if not path or not path.is_file():
+        return {}
+    from .v14_spell_audit import _windows
+    st = path.stat()
+    return _windows(path.absolute(), st.st_mtime_ns, st.st_size)[0]
+
+
+def payment_stats(counts, *, valid_key="card_ledger_frames"):
+    """Pool raw payments over their own interval, never old event-only minutes."""
+    valid = counts.get(valid_key, 0)
+    if not valid or "card_slots_spent" not in counts:
+        return {}
+    return {k+"_per_min": 3600. * counts[k] / valid for k in ("card_use_events", "card_slots_spent")}
+
+
+def front_card_payable(player, weather, prev_ext=None):
+    """Actual pre-input hand cost. Payment is independent of action/cancel state."""
+    hand = player.cards
+    if not hand or not 0 <= int(hand[0]) < 65535:
+        return False
+    cid = int(hand[0])
+    if weather == MOUNTAIN_VAPOR or cid == 12:
+        return True
+    costs = getattr(prev_ext, "card_cost", None)
+    cost = int(costs[0]) if costs is not None and len(costs) else 65535
+    if not 0 <= cost < 65535:
+        cost = card_cost(player.character, cid)
+    if weather == CLOUDY and cid >= 200 and cost > 1:
+        cost -= 1
+    return sum(0 <= int(c) < 65535 for c in hand) >= min(cost, 5)
 
 
 # Exact mutually-exclusive SokuLib Action.hpp visual combat-state predicates
@@ -190,15 +271,54 @@ class Event:
     card_cast_onset: bool = False
     card_cast_unready: bool = False
     card_cycle_onset: bool = False
+    pre_max_spirit: int = 1000
+    expensive_spell_whiffs: int = 0
+    audit: dict | None = None
+    card_slots_spent: int = 0
+    expensive_spell_casts: int = 0
+    spell_payment_age: int | None = None
+    spell_whiff_ages: tuple = ()
+
+
+def _attack_spell(char, cid):
+    # Static semantics only. Range/damage being zero does NOT exclude a projectile.
+    if not 200 <= cid < 300:
+        return False
+    from . import tables_v14 as tables
+    data = tables.CARD_SEM_V14[tables.card_row(char, cid)]
+    flag = tables.CARD_SEM_COL
+    return (bool(data[flag["type_spell"]]) and not data[flag["is_buff_spell"]]
+            and not data[flag["is_counter_spell"]])
+
+
+@dataclass
+class _SpellWindow:
+    combo: bool
+    paid: int
+    age: int = 0
+    guarded: bool = False
+    damaged: bool = False
+    cid: int = 0
+    limit: int = 90
+    hit: bool = False
 
 
 class Detector:
-    def __init__(self, side=0):
+    def __init__(self, side=0, *, windows=None, slot_accounting=False):
         self.side = side
+        self.slot_accounting = slot_accounting or windows is not None
+        self.windows = windows if windows is not None else (spell_windows() if slot_accounting else {})
         self.match_paid = False
         self._reset_round_state()
 
     def _reset_round_state(self):
+        self.spells = []
+        self.payer = self.payment_age = None
+        self.whiff_ages = ()
+        self.expensive_started = 0
+        self.aaaa_corner = None
+        self.aaaa_next = False
+        self.peak_limit = 0
         self.graze_until = -1
         self.guard_until = -1
         self.combo_closed = False
@@ -218,7 +338,99 @@ class Detector:
         self.open_dmg = 0
         self.open_peak_hits = 0
 
-    def update(self, prev, cur, time_up=False, *, sent=None, active=True, intent=0):
+    def _audit(self, a, b, p, q, dealt, result, opened, closed, spent, boundary=False):
+        """Post-transition accounting only. Windows survive rollout cuts, never a round reset."""
+        d = {}
+        is_skill = 500 <= p.action <= 599
+        if is_skill and p.action != a.action:
+            d["audit_skills"] = 1
+        if p.max_spirit < 1000:
+            d["audit_broken"] = 1
+        if is_wrongblock(p.action):
+            d["audit_wrong"] = 1
+        if opened:
+            self.peak_limit = 0
+        if is_in_hit_combo(q.action):
+            self.peak_limit = max(self.peak_limit, q.limit)
+        if closed:
+            if self.peak_limit >= 100 or result == 1:
+                d["audit_lim100"] = 1
+            self.peak_limit = 0
+
+        guard = is_blockstun(q.action)
+        hit = dealt > 0 and (not guard or result == 1)
+        forced = guard and (not is_blockstun(b.action) or b.action != q.action
+                            or q.spirit < b.spirit or dealt > 0)
+        # A confirmed 4A string is one opportunity, not one per animation pose.
+        aaaa = 320 <= p.action <= 322
+        if self.aaaa_corner is not None:
+            if not aaaa and 300 <= p.action < 700 and not self.aaaa_next:
+                self.aaaa_next = True
+                if is_skill and 320 <= a.action <= 322:
+                    d["audit_aaaa_skill"] = 1
+            if self.aaaa_next and hit:
+                if self.aaaa_corner:
+                    d["audit_corner_land"] = 1
+                self.aaaa_corner = None
+            elif not is_hitstun_chaseable(q.action) or result:
+                self.aaaa_corner = None
+        if aaaa and hit and self.aaaa_corner is None and is_hitstun_chaseable(q.action):
+            self.aaaa_corner = (q.x > 1060 if p.face > 0 else q.x < 220)
+            self.aaaa_next = False
+            d["audit_aaaa"] = 1
+            d["audit_corner_aaaa"] = int(self.aaaa_corner)
+
+        # This is a reward outcome proxy, not the read-only attribution audit.
+        # A later normal or shot NEVER ends an open spell window.
+        cast = 600 <= p.action <= 689 and not 600 <= a.action <= 689
+        if cast:
+            self.payer = None
+        if cast and a.cards and _attack_spell(a.character, int(a.cards[0])):
+            cancel = 300 <= a.action <= 599
+            combo = cancel and 50 <= b.action <= 96
+            d["audit_spells"] = 1
+            d["audit_combo_spells"] = int(combo)
+            d["audit_block_spells"] = int(cancel and is_blockstun(b.action))
+            cid = int(a.cards[0])
+            horizon = min(180, max(90, self.windows.get(f"{a.character}:{cid}", 90)))
+            self.payer = _SpellWindow(combo, 0, cid=cid, limit=horizon)
+            self.spells.append(self.payer)
+        if spent and self.payer is not None:
+            w = self.payer
+            # The original card can be charged after the first contact. Do
+            # not take a later skill/system expenditure for a different card.
+            if ((self.slot_accounting and w.age <= 41 and a.cards and int(a.cards[0]) == w.cid)
+                    or (not self.slot_accounting and 600 <= p.action <= 689)):
+                old = w.paid
+                self.payment_age = w.age
+                w.paid += spent
+                self.expensive_started = int(old < 3 <= w.paid)
+        misses = 0
+        if self.spells:
+            keep = []
+            for w in self.spells:
+                w.guarded |= forced or (self.slot_accounting and is_crushed(q.action) and not is_crushed(b.action))
+                w.damaged |= bool(dealt)
+                if hit and not w.hit and w is self.spells[-1]:
+                    d["audit_spell_hits"] = 1
+                    d["audit_combo_hits"] = int(w.combo)
+                    w.hit = True
+                if self.slot_accounting and (result or boundary):
+                    continue
+                if w.age >= w.limit:
+                    if w.paid >= 3 and not w.damaged and not w.guarded:
+                        misses += 1
+                        self.whiff_ages += (w.age,)
+                elif not result and (not w.hit or (self.slot_accounting and w.age < 41 and w.paid < 3)):
+                    w.age += 1
+                    keep.append(w)
+            self.spells = keep
+            if self.payer is not None and (not keep or keep[-1] is not self.payer):
+                self.payer = None
+        return d, misses
+
+    def update(self, prev, cur, time_up=False, *, sent=None, active=True, intent=0, prev_ext=None,
+               card_spent=None):
         i = self.side
         p, q = cur.players[i], cur.players[1 - i]
         a, b = prev.players[i], prev.players[1 - i]
@@ -302,7 +514,7 @@ class Detector:
         btn_a_onset = bool(not reset_round and (buttons & 1) and not (prev_btns & 1))
         card_cast_onset = bool(not reset_round and active_match and (buttons & 32) and not (prev_btns & 32))
         card_cycle_onset = bool(not reset_round and active_match and (buttons & 16) and not (prev_btns & 16))
-        card_cast_unready = bool(card_cast_onset and hand_card_features(a.character, a.cards)[5] < 0.5)
+        card_cast_unready = bool(card_cast_onset and not front_card_payable(a, prev.weather, prev_ext))
 
         unconfirmed = not dealt and p.hits == 0
         self_breaks = breaks(a, p)
@@ -434,6 +646,26 @@ class Detector:
             self.a_hold_run = 0
             a_hold_gt10 = False
 
+        audit = None
+        misses = 0
+        self.expensive_started = 0
+        self.payment_age = None
+        self.whiff_ages = ()
+        if self.slot_accounting and (reset_round or not active_match):
+            self.spells.clear()
+            self.payer = None
+        if active_match and not reset_round:
+            if card_spent is None and self.slot_accounting:
+                card_spent = 0
+            if card_spent is None:
+                # Fallback for older native frames without ExtV14.
+                card_spent = max(0, sum(0 <= c < 65535 for c in a.cards)
+                                 - sum(0 <= c < 65535 for c in p.cards))
+            audit, misses = self._audit(a, b, p, q, dealt, result, opp_hit_onset,
+                                        opening_closed, card_spent,
+                                        time_up or getattr(cur, "match_state", 0) == 3 or bool(match_result))
+            if self_be_onset and a.max_spirit < 1000:
+                audit["audit_broken_be"] = 1
         return Event(
             p.action if onset else None, dealt, taken,
             distance > 450 and backing and not dealt, graze, counter, p.hits,
@@ -462,6 +694,10 @@ class Detector:
             opening_converted=opening_converted, opening_2hit=opening_2hit,
             btn_a_onset=btn_a_onset, a_hold_gt10=a_hold_gt10,
             card_cast_onset=card_cast_onset, card_cast_unready=card_cast_unready,
+            pre_max_spirit=a.max_spirit, expensive_spell_whiffs=misses, audit=audit,
+            expensive_spell_casts=self.expensive_started, spell_payment_age=self.payment_age,
+            spell_whiff_ages=self.whiff_ages,
+            card_slots_spent=int(card_spent or 0) if self.slot_accounting and active_match and not reset_round else 0,
             card_cycle_onset=card_cycle_onset,
         )
 
@@ -527,6 +763,8 @@ class RLReward:
         # with dealt and taken weighted the same. No multipliers (counter hits, combos, repeats), no
         # bonus for HP kept or for blocking, no orb/crush terms, no habit penalties, no passivity tax.
         # Bad habits are left to the KL anchor on the imitation model and are only counted.
+        "minimal_v14_spirit": dict(minimal_mode=True, spirit_economy=True, taken_weight=1.0,
+                                   perfect_bonus=0., win_hp_bonus=0., empty_fire_penalty=0., combo_cap=0.),
         "minimal_v1": dict(minimal_mode=True, taken_weight=1.0, perfect_bonus=0., win_hp_bonus=0.,
                            empty_fire_penalty=0., combo_cap=0.),
         # The same and nothing more, except that HP lost weighs more than HP taken off the opponent.
@@ -548,12 +786,16 @@ class RLReward:
                  opp_be_orb_bonus=0., self_be_orb_penalty=0.,
                  opp_crush_bonus=0., self_crush_penalty=0.,
                  crush_first_hit_bonus=0., crush_dmg_bonus=0., crush_dmg_mult=0.,
-                 a_hold_gt10_penalty=0.):
+                 a_hold_gt10_penalty=0., spirit_economy=False, full_be_cost=0.):
         if not isfinite(aggression) or aggression <= 0:
             raise ValueError("positive finite aggression required")
         self.clean_mode = bool(clean_mode)
         self.clean_v9_mode = bool(clean_v9_mode)
         self.minimal_mode = bool(minimal_mode)
+        self.spirit_economy = bool(spirit_economy)
+        self.full_be_cost = full_be_cost
+        if spirit_economy and (not minimal_mode or taken_weight != 1.):
+            raise ValueError("minimal_v14_spirit requires taken_weight=1")
         self.aggression = aggression
         self.dry_bc_penalty = dry_bc_penalty
         self.burn_empty_penalty = burn_empty_penalty
@@ -600,15 +842,30 @@ class RLReward:
         self.combo_cap = combo_cap
 
     @classmethod
-    def factory(cls, profile="default", aggression=1.):
+    def factory(cls, profile="default", aggression=1., *, spirit_revision=1):
+        # Revision 1 is the historical unversioned trial. The V14.1 release
+        # explicitly pins v2 so replaying an earlier recipe never changes cost.
+        if type(spirit_revision) is not int or spirit_revision not in (1, 2, 3) or (spirit_revision >= 2 and profile != "minimal_v14_spirit"):
+            raise ValueError("invalid spirit economy revision")
         cfg = cls.PROFILES[profile]
-        return lambda: cls(**cfg, aggression=aggression)
+        if profile == "minimal_v14_spirit":
+            cfg = dict(cfg, full_be_cost=.015 if spirit_revision == 1 else 0.)
+        def make():
+            reward = cls(**cfg, aggression=aggression)
+            reward.spirit_revision = spirit_revision
+            return reward
+        return make
 
     def __call__(self, e):
         if self.minimal_mode:
             if not e.active_match and not e.result and not e.match_result:
                 return 0.0
-            return e.result + .5 * e.match_result + .55 * (e.dealt - self.effective_taken_weight * e.taken) / 10000
+            base = e.result + .5 * e.match_result + .55 * (e.dealt - self.effective_taken_weight * e.taken) / 10000
+            if not self.spirit_economy:
+                return base
+            first = int(e.self_be_orb_breaks > 0 and e.pre_max_spirit >= 1000)
+            return (base - self.full_be_cost * first - .045 * (e.self_be_orb_breaks - first)
+                    - .04 * e.self_true_crush - SPELL_WHIFF_COST * e.expensive_spell_whiffs)
         if self.clean_v9_mode:
             if not e.active_match and not e.result and not e.match_result:
                 return 0.0

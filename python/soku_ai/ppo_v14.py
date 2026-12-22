@@ -34,7 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from . import model_v14 as M
-from .model_v13 import AlignedLinear, gru_sequence, stem
+from .neural_layers import AlignedLinear, gru_sequence, stem
 from .model_v14 import (
     ARCH_NAME,
     CHORDS_V14,
@@ -524,7 +524,15 @@ class CriticV14(nn.Module):
         )
         self.popart = PopArtHead(self.d_c, n_heads=2, beta=popart_beta)
 
-    def encode_obs(self, x_c):
+    def _enemy_pair(self, raw, actions, mask, query=None):
+        x = self.c_en_in(torch.cat((raw, self.obj_emb(actions)), -1))
+        return _masked_meanpool(x, mask, self.en_mean_empty), _masked_maxpool(x, mask, self.en_max_empty)
+
+    def _background_pair(self, raw, actions, mask, query=None):
+        x = self.c_bg_in(torch.cat((raw, self.obj_emb(actions)), -1))
+        return _masked_meanpool(x, mask, self.bg_mean_empty), _masked_maxpool(x, mask, self.bg_max_empty)
+
+    def encode_obs(self, x_c, *, bucket_cpu=False):
         """Encode flattened lag=0 CTDE dict [N, ...] -> c_enc [N, d_c]."""
         ids = x_c["ids"]
         s_self = self.c_self(torch.cat((x_c["self"], self.act_emb(ids[:, 0]), self.char_emb(ids[:, 2])), -1))
@@ -540,15 +548,15 @@ class CriticV14(nn.Module):
         s_priv = self.c_priv(priv)
 
         # Lightweight enemy & background Mean + Max pools (ZERO MHA)
-        em = x_c["obj_e_mask"]
-        et = self.c_en_in(torch.cat((x_c["obj_e"], self.obj_emb(x_c["obj_e_act"])), -1))
-        e_mean = self.ln_en_mean(_masked_meanpool(et, em, self.en_mean_empty))
-        e_max = self.ln_en_max(_masked_maxpool(et, em, self.en_max_empty))
-
-        bm = x_c["obj_b_mask"]
-        bt = self.c_bg_in(torch.cat((x_c["obj_b"], self.obj_emb(x_c["obj_b_act"])), -1))
-        b_mean = self.ln_bg_mean(_masked_meanpool(bt, bm, self.bg_mean_empty))
-        b_max = self.ln_bg_max(_masked_maxpool(bt, bm, self.bg_max_empty))
+        if bucket_cpu:
+            from .v14_pool_cpu import pool_pair
+            e_mean, e_max = pool_pair(self._enemy_pair, x_c["obj_e"], x_c["obj_e_act"], x_c["obj_e_mask"])
+            b_mean, b_max = pool_pair(self._background_pair, x_c["obj_b"], x_c["obj_b_act"], x_c["obj_b_mask"])
+        else:
+            e_mean, e_max = self._enemy_pair(x_c["obj_e"], x_c["obj_e_act"], x_c["obj_e_mask"])
+            b_mean, b_max = self._background_pair(x_c["obj_b"], x_c["obj_b_act"], x_c["obj_b_mask"])
+        e_mean, e_max = self.ln_en_mean(e_mean), self.ln_en_max(e_max)
+        b_mean, b_max = self.ln_bg_mean(b_mean), self.ln_bg_max(b_max)
 
         cat = torch.cat((s_self, s_opp, s_rel, s_card, s_w, s_op, s_priv, e_mean, e_max, b_mean, b_max), -1)
         return self.c_proj(cat)
@@ -585,6 +593,8 @@ class CriticV14(nn.Module):
         round_done=None,
         batch_first=False,
         cuts=None,
+        bucket_cpu=False,
+        amp_encoder=False,
     ):
         """Sequence critic forward over chunk [T, B, ...] (or [B, T, ...] when `batch_first=True`).
 
@@ -612,7 +622,17 @@ class CriticV14(nn.Module):
             h_c0 = torch.zeros(B, self.d_c, dtype=torch.float32, device=dev)
 
         flat = {k: v.reshape(Tn * B, *v.shape[2:]) for k, v in x_tb.items()}
-        c_enc = self.encode_obs(flat).view(Tn, B, self.d_c)
+        if amp_encoder:
+            if dev.type!="cpu":
+                raise ValueError("CPU autocast requires CPU observations")
+            from .fast_gru import cpu_autocast
+            # No casting of recurrence, value heads, old-policy replay, ratios,
+            # GAE, KL or optimizer. Do not span an Adam step with the cache.
+            with cpu_autocast(True):
+                encoded=self.encode_obs(flat, bucket_cpu=bucket_cpu)
+            c_enc=encoded.float().view(Tn, B, self.d_c)
+        else:
+            c_enc = self.encode_obs(flat, bucket_cpu=bucket_cpu).view(Tn, B, self.d_c)
 
         # Build match_resets [T, B] from match_done if given
         resets = mr.to(torch.bool) if mr is not None else None
@@ -697,17 +717,23 @@ def _skill_mask_v14(intent):
     return (intent == 1) | (intent == 2) | (intent == 3) | (intent == 4) | (intent == 8)
 
 
+def _kl_terms(logp, logq):
+    # Shared masked actions have zero mass. Sanitize BEFORE multiplying:
+    # torch.where around 0 * (-inf - -inf) still poisons the backward pass.
+    excluded = torch.isneginf(logp)
+    return logp.exp() * (logp.masked_fill(excluded, 0.) - logq.masked_fill(excluded, 0.))
+
+
 def _cat_kl_ent(p_logits, q_logits):
     lp = F.log_softmax(p_logits.float(), -1)
     lq = F.log_softmax(q_logits.float(), -1)
-    p = lp.exp()
-    return (p * (lp - lq)).sum(-1), -(p * lp).sum(-1)
+    return _kl_terms(lp, lq).sum(-1), -(lp.exp() * lp.masked_fill(torch.isneginf(lp), 0.)).sum(-1)
 
 
 def _cat_rkl(p_logits, q_logits):
     lp = F.log_softmax(p_logits.float(), -1)
     lq = F.log_softmax(q_logits.float(), -1)
-    return (lq.exp() * (lq - lp)).sum(-1)
+    return _kl_terms(lq, lp).sum(-1)
 
 
 def _marginal_logs(logits, cls):
@@ -722,7 +748,7 @@ def _marginal_logs(logits, cls):
 
 
 def _bin_kl_logspace(lp, lnp, lq, lnq):
-    return lp.exp() * (lp - lq) + lnp.exp() * (lnp - lnq)
+    return _kl_terms(lp, lq) + _kl_terms(lnp, lnq)
 
 
 def _as_heads(h):
@@ -931,6 +957,7 @@ def act_v14(
     rng_u=None,
     generator=None,
     char_idx=None,
+    allow_use_card=None,
 ):
     """Unified temperature-scaled V14 sampling matching LiveStepV14 identically.
 
@@ -950,7 +977,7 @@ def act_v14(
           `heads       = V14Heads` evaluated at the sampled prefix
       - If B > 1: `(action_tuple_of_tensors, heads)`
     """
-    from .policy import direction_world
+    from .env import direction_world
 
     net = actor.actor if hasattr(actor, "actor") and isinstance(actor.actor, PolicyV14) else actor
     B = feat.shape[0]
@@ -958,9 +985,9 @@ def act_v14(
         rng_u = torch.rand(B, U_DIM_V14, dtype=torch.float32, device=feat.device, generator=generator)
     temp = torch.as_tensor(float(temperature), dtype=torch.float32, device=feat.device)
     intent, d, chord, use_d, skill_bc, hold, bits = gumbel_sample_v14(
-        net, feat, rng_u, temp, greedy=greedy, char_idx=char_idx
+        net, feat, rng_u, temp, greedy=greedy, char_idx=char_idx, allow_use_card=allow_use_card
     )
-    heads = net.ar_heads(feat, intent, d, chord, char_idx=char_idx)
+    heads = net.ar_heads(feat, intent, d, chord, char_idx=char_idx, allow_use_card=allow_use_card)
     if B == 1:
         i_v = int(intent[0].item())
         d_v = int(d[0].item())
@@ -976,6 +1003,30 @@ def act_v14(
 
 
 # ---- PPOAdapterV14 --------------------------------------------------------------------------------------------
+
+def network_variant(module):
+    from .tables_v14 import checkpoint_variant
+    meta = {"feature_variant": getattr(module, "feature_variant", "v14.0")}
+    if hasattr(module, "tables_v14_sha256"):
+        meta["tables_v14_sha256"] = module.tables_v14_sha256
+    return checkpoint_variant(meta)
+
+
+def bind_variant(module, variant):
+    from .tables_v14 import tables_sha256_for_variant
+    if hasattr(module, "feature_variant") and network_variant(module) != variant:
+        raise ValueError("V14 network feature_variant mismatch")
+    module.feature_variant = variant
+    module.tables_v14_sha256 = tables_sha256_for_variant(variant)
+    return module
+
+
+def require_same_variant(*modules):
+    variants = {network_variant(m) for m in modules if m is not None}
+    if len(variants) != 1:
+        raise ValueError("V14 actor/critic/anchor feature_variant mismatch")
+    return next(iter(variants))
+
 
 class PPOAdapterV14(nn.Module):
     """V14 PPO Actor + Independent Lag=0 CTDE Critic Adapter.
@@ -1011,6 +1062,9 @@ class PPOAdapterV14(nn.Module):
             d=d, ff=ff, d_fuse=d_fuse, d_slow=d_slow, d_skip=d_skip, bg_sa=bg_sa, aux=aux, dims=actor_dims
         )
         self.critic = critic if critic is not None else CriticV14(d_c=d_c, dims=critic_dims)
+        if critic is None:
+            bind_variant(self.critic, network_variant(self.actor))
+        bind_variant(self, require_same_variant(self.actor, self.critic))
         self.input_delay = int(input_delay)
         self.knowledge = knowledge
         self.actor_layout, self.actor_flat_dim = build_actor_layout(self.actor.cfg)
@@ -1143,6 +1197,7 @@ class PPOAdapterV14(nn.Module):
         batch_first=True,
         h_drop=None,
         cuts=None,
+        bucket_cpu=False,
     ):
         """Full differentiable V14 Actor chunk forward from flat `[B, T, ACTOR_FLAT_DIM]` (or `[T, B, ...]`).
 
@@ -1191,6 +1246,7 @@ class PPOAdapterV14(nn.Module):
             match_resets=match_resets,
             h_drop=h_drop,
             cuts=cuts,
+            bucket_cpu=bucket_cpu,
         )
         if batch_first:
             return feat.transpose(0, 1), h_fT, h_sT, trunk.transpose(0, 1), st
@@ -1205,6 +1261,8 @@ class PPOAdapterV14(nn.Module):
         round_done=None,
         batch_first=True,
         cuts=None,
+        bucket_cpu=False,
+        amp_encoder=False,
     ):
         """Full differentiable independent lag=0 CTDE Critic chunk forward from `[B, T, CRITIC_FLAT_DIM]` or dict."""
         x_c = critic_flat_seq if isinstance(critic_flat_seq, dict) else self.unpack_critic(
@@ -1217,14 +1275,16 @@ class PPOAdapterV14(nn.Module):
             round_done=round_done,
             batch_first=batch_first,
             cuts=cuts,
+            bucket_cpu=bucket_cpu,
+            amp_encoder=amp_encoder,
         )
 
     # ---- Heads & Single-Step Helpers ----
 
-    def ar_heads(self, feat, intent, d, chord, char_idx=None):
-        return self.actor.ar_heads(feat, intent, d, chord, char_idx=char_idx)
+    def ar_heads(self, feat, intent, d, chord, char_idx=None, *, allow_use_card=None):
+        return self.actor.ar_heads(feat, intent, d, chord, char_idx=char_idx, allow_use_card=allow_use_card)
 
-    def act(self, feat, face=1, *, temperature=1.0, greedy=False, rng_u=None, generator=None, char_idx=None):
+    def act(self, feat, face=1, *, temperature=1.0, greedy=False, rng_u=None, generator=None, char_idx=None, allow_use_card=None):
         return act_v14(
             self.actor,
             feat,
@@ -1234,6 +1294,7 @@ class PPOAdapterV14(nn.Module):
             rng_u=rng_u,
             generator=generator,
             char_idx=char_idx,
+            allow_use_card=allow_use_card,
         )
 
     @torch.no_grad()
@@ -1248,7 +1309,8 @@ class PPOAdapterV14(nn.Module):
             h_slow = torch.zeros(B, self.actor.d_slow, dtype=torch.float32, device=dev)
         feat, h_f, h_s, _ = self.actor.forward_step(x, h_fast, h_slow)
         res = self.act(
-            feat, face=face, temperature=temperature, greedy=greedy, rng_u=rng_u, char_idx=x["ids"][:, 2]
+            feat, face=face, temperature=temperature, greedy=greedy, rng_u=rng_u, char_idx=x["ids"][:, 2],
+            allow_use_card=M.allow_use_card(x)
         )
         return res, h_f, h_s, feat
 
@@ -1267,7 +1329,13 @@ def save_v14_checkpoint(path, actor, critic=None, *, config=None, extra=None):
             critic = actor.critic
         actor = actor.actor
 
+    from .tables_v14 import checkpoint_variant, tables_sha256_for_variant
     cfg_out = dict(config or {})
+    variant = require_same_variant(actor, critic)
+    cfg_out.setdefault("feature_variant", variant)
+    cfg_out.setdefault("tables_v14_sha256", tables_sha256_for_variant(variant))
+    if checkpoint_variant(cfg_out) != variant or extra and "config" in extra:
+        raise ValueError("cannot relabel V14 checkpoint semantics")
     cfg_out.setdefault("feature_version", FEATURE_VERSION)
     cfg_out.setdefault("arch", actor.cfg.get("arch", ARCH_NAME))
     cfg_out["v14"] = dict(actor.cfg)
@@ -1356,6 +1424,8 @@ def load_v14_checkpoint(
         path_or_ck, map_location=map_location, weights_only=True
     )
     cfg = ck.get("config") or {}
+    from .tables_v14 import checkpoint_variant
+    variant = checkpoint_variant(cfg)
     v14_cfg = cfg.get("v14") or ck.get("v14")
     if v14_cfg is None:
         raise ValueError("checkpoint is missing config['v14'] metadata")
@@ -1372,6 +1442,7 @@ def load_v14_checkpoint(
         if cb_key not in state:
             state[cb_key] = getattr(actor, cb_key).clone()
     actor.load_state_dict(state, strict=strict)
+    bind_variant(actor, variant)
 
     critic = None
     if load_critic or as_adapter:
@@ -1383,6 +1454,8 @@ def load_v14_checkpoint(
         elif as_adapter:
             critic = CriticV14()
 
+    if critic is not None:
+        bind_variant(critic, variant)
     if as_adapter:
         adapter = PPOAdapterV14(
             actor=actor,

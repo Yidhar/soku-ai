@@ -173,6 +173,13 @@ def direction_world_v14(ego_dir: int, face: int) -> int:
     return d if int(face) >= 0 else _DIR_WORLD_LEFT[d]
 
 
+def visible_opponent_action(ids):
+    """Decode the Actor's delayed/confirmed ID, including its unknown sentinel."""
+    from .tables_v14 import ACT_KEYS
+    index = int(ids[0, 1])
+    return int(ACT_KEYS[index - 1]) & 0xffff if 0 < index <= len(ACT_KEYS) else -1
+
+
 def decode_v14_action(
     intent: int,
     ego_dir: int,

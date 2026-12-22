@@ -703,7 +703,7 @@ def test_predict_v14_checkpoint_dispatch_greedy_parity_and_bo3_persistence(tmp_p
         }
         with torch.inference_mode():
             feat_e, hf_ref, hs_ref, _ = actor_eager.forward_step(x_t, hf_ref, hs_ref)
-            a7 = actor_eager.sample(feat_e, greedy=True)
+            a7 = actor_eager.sample(feat_e, greedy=True, allow_use_card=M14.allow_use_card(x_t))
             it_e, d_e, ch_e, ud_e, sb_e, ho_e = (int(a7[i][0]) for i in range(6))
         act_e = PR14.decode_v14_action(it_e, d_e, ch_e, ud_e, sb_e, ho_e, int(p0.face))
         assert act_p == act_e, f"t={t}: traced predict_v14 {act_p} != eager PolicyV14 {act_e}"

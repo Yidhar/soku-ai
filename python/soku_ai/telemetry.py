@@ -7,9 +7,39 @@ MELEE_CHARS: frozenset[int] = frozenset({5, 6, 9, 17})   # youmu, remilia, suika
 ZONER_CHARS: frozenset[int] = frozenset({3, 4, 8})       # alice, patchouli, yukari
 
 
+# Raw, additive audit fields. Keep rates out of both BO3 reducers.
+AUDIT_FIELDS = ("audit_broken_be", "audit_broken", "audit_wrong", "audit_skills",
+                "audit_lim100", "audit_spells", "audit_spell_hits", "audit_combo_spells",
+                "audit_combo_hits", "audit_block_spells", "audit_aaaa", "audit_aaaa_skill",
+                "audit_corner_aaaa", "audit_corner_land")
+
+
+def audit_report(counts):
+    """Ratios of pooled counts; an empty window reports 0 with denominator exposed."""
+    def rate(num, den):
+        return counts.get(num, 0) / max(1, counts.get(den, 0))
+
+    return dict(
+        be_per_round=rate("self_border_escapes", "rounds"),
+        be_while_broken_share=rate("audit_broken_be", "self_border_escapes"),
+        broken_orb_time_share=rate("audit_broken", "frames"),
+        wrong_block_share=rate("audit_wrong", "guard_frames"),
+        true_crush_per_round=rate("self_true_crushes", "rounds"),
+        skill_per_round=rate("audit_skills", "rounds"),
+        lim100_rate=rate("audit_lim100", "hit_openings"),
+        attack_spell_hit_rate=rate("audit_spell_hits", "audit_spells"),
+        combo_cancel_spell_hit_rate=rate("audit_combo_hits", "audit_combo_spells"),
+        blk_cancel_spell_count=counts.get("audit_block_spells", 0),
+        aaaa_skill_cancel_rate=rate("audit_aaaa_skill", "audit_aaaa"),
+        corner_aaaa_land_rate=rate("audit_corner_land", "audit_corner_aaaa"),
+    )
+
+
 class Metrics:
     def __init__(self):
         self.moves = Counter()
+        for key in AUDIT_FIELDS:
+            setattr(self, key, 0)
         self.frames = self.rounds = self.timeups = 0
         self.distance = self.grazes = self.counters = self.combo_damage = self.combos = 0
         self.empty = self.self_breaks = self.opp_breaks = self.perfect = self.wins = self.win_hp = 0
@@ -48,6 +78,10 @@ class Metrics:
             return
 
         self.frames += 1
+        audit = getattr(e, "audit", None)
+        if audit:
+            for key, count in audit.items():
+                setattr(self, key, getattr(self, key) + count)
         self.distance += e.distance
         self.max_combo_damage = max(self.max_combo_damage, e.combo_end)
         self.max_combo_hits = max(self.max_combo_hits, e.combo_hits)
@@ -138,7 +172,7 @@ class Metrics:
         secs = max(1.0 / 60.0, self.frames / 60.0)
         def_int = self.self_guard_eps + self.self_clean_hit_eps
         return dict(
-            **base,
+            **base, **audit_report(vars(self)),
             max_combo_damage=self.max_combo_damage,
             max_combo_hits=self.max_combo_hits,
             bc_to_a_ratio=self.btn_bc / max(1, self.btn_a),

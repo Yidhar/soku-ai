@@ -26,7 +26,7 @@ from .model_v12 import (
     V12_INTENT_TO_COMPACT,
 )
 from .protocol import VERSION
-from .env import DIR, validate_delay
+from .env import DIR, direction_world, validate_delay
 
 # Phase 9 (v8): intent=5 (legacy spell macro) is retired; buttons[5] owns SpellCard cleanly without clobbering.
 V8_INTENT_INDICES = (0, 1, 2, 3, 4, 6, 7)
@@ -448,11 +448,6 @@ def _load_policy_v12(path):
     if weights.shape != (n_int,) or not torch.isfinite(weights).all() or weights.min() <= 0:
         raise ValueError("invalid intent prior")
     return net, weights, ck
-
-
-def direction_world(idx, face):
-    x, y = DIR[idx]
-    return DIR.index((x if face >= 0 else -x, y))
 
 
 def _act_v12(net, feat, weights, face, *, macro, greedy, temperature, btn_temperature, btn_floor, guard_gate,

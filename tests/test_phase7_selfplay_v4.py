@@ -70,6 +70,7 @@ def test_versioned_features_exact_prefix_and_mask():
     assert not features(unknown,0,"cpu")[0][0,[63,67,68,69,71]].any()
 
 
+@pytest.mark.skip(reason="run_agent.py is V14-only since V14.1 (Mushin 1); pre-V14 checkpoints are no longer served live")
 def test_live_cli_switches_delay_and_passes_condition(tmp_path,monkeypatch):
     spec=importlib.util.spec_from_file_location("phase7_live",Path(__file__).parents[1]/"scripts/run_agent.py")
     gui=importlib.util.module_from_spec(spec);spec.loader.exec_module(gui)

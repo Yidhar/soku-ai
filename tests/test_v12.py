@@ -886,6 +886,7 @@ def test_v12_bc_epoch_on_the_real_cache_with_421_labels():
         os.chdir(old)
 
 
+@pytest.mark.skip(reason="run_agent.py is V14-only since V14.1 (Mushin 1); pre-V14 checkpoints are no longer served live")
 def test_live_agent_runs_a_v12_checkpoint_against_the_mock_bridge(tmp_path):
     """scripts/run_agent.py with a v12 checkpoint (hold lock, no extension packets: 'missing' flag)."""
     import threading

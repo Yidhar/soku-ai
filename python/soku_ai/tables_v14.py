@@ -25,10 +25,44 @@ Exports:
 from __future__ import annotations
 
 from pathlib import Path
+from functools import lru_cache
+import hashlib
+import io
 
 import numpy as np
 
-_Z = np.load(Path(__file__).with_name("tables_v14.npz"))
+_VARIANTS = {
+    "v14.0": ("tables_v14.npz", "f3676f5b3b68302da3bec8b6b4a901f967de26d3e5e888f1d015d7de28b2ad21"),
+    "v14.1": ("tables_v14_1.npz", "563775729e9b606deb705fc6f13417855beb6acc77cc041b58de00ae819d2e86"),
+}
+
+
+def _table_bytes(feature_variant):
+    if not isinstance(feature_variant, str) or feature_variant not in _VARIANTS:
+        raise ValueError(f"unsupported V14 feature_variant: {feature_variant!r}")
+    name, digest = _VARIANTS[feature_variant]
+    data = Path(__file__).with_name(name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"{feature_variant}: tables_v14_sha256 file mismatch")
+    return data
+
+
+def tables_sha256_for_variant(feature_variant: str = "v14.0") -> str:
+    _table_bytes(feature_variant)  # reverify disk at checkpoint boundaries, not every frame
+    return _VARIANTS[feature_variant][1]
+
+
+def checkpoint_variant(config):
+    """The absence of version metadata means the original observation semantics only."""
+    variant = config.get("feature_variant", "v14.0")
+    sha = tables_sha256_for_variant(variant)
+    for meta in (config, config.get("v14") or {}, config.get("critic_v14") or {}):
+        if meta.get("feature_variant", variant) != variant or meta.get("tables_v14_sha256", sha) != sha:
+            raise ValueError(f"{variant}: incompatible feature_variant or tables_v14_sha256")
+    return variant
+
+
+_Z = np.load(io.BytesIO(_table_bytes("v14.0")), allow_pickle=False)
 ACT_KEYS = _Z["act_keys"]
 CARD_KEYS = _Z["card_keys"]
 CARD_SEM_V14 = np.ascontiguousarray(_Z["card_sem_v14"], dtype=np.float32)
@@ -82,7 +116,7 @@ _OBJ_ACT_KEY_TO_ROW: dict[int, int] | None = None
 def _obj_act_dict() -> dict[int, int]:
     global _OBJ_ACT_KEY_TO_ROW
     if _OBJ_ACT_KEY_TO_ROW is None:
-        from .model_v12 import OBJ_ACT_IDS, OBJ_ACT_KEYS
+        from .object_activation import OBJ_ACT_IDS, OBJ_ACT_KEYS
         _OBJ_ACT_KEY_TO_ROW = {int(k): int(v) for k, v in zip(OBJ_ACT_KEYS.tolist(), OBJ_ACT_IDS.tolist())}
     return _OBJ_ACT_KEY_TO_ROW
 
@@ -133,8 +167,31 @@ def card_sem_tuple(row: int) -> tuple[float, ...]:
     return _CARD_SEM_PY[row] if 0 <= row < N_CARD else _CARD_SEM_PY[0]
 
 
+@lru_cache(maxsize=2)
+def _variant_tables(feature_variant):
+    if feature_variant == "v14.0":
+        return CARD_SEM_V14, _CARD_SEM_PY
+    with np.load(io.BytesIO(_table_bytes(feature_variant)), allow_pickle=False) as z:
+        if set(z.files) != set(_Z.files) or any(
+                not np.array_equal(z[k], _Z[k]) for k in z.files if k != "card_sem_v14"):
+            raise ValueError("incompatible V14 table layout")
+        sem = np.ascontiguousarray(z["card_sem_v14"], dtype=np.float32)
+    if sem.shape != CARD_SEM_V14.shape or not np.isfinite(sem).all():
+        raise ValueError("invalid V14 card semantics")
+    sem.flags.writeable = False
+    return sem, tuple(tuple(row) for row in sem.tolist())
+
+
+def card_sem_for_variant(feature_variant: str = "v14.0"):
+    return _variant_tables(feature_variant)[0]
+
+
+def card_sem_tuple_for_variant(row: int, feature_variant: str = "v14.0"):
+    return _variant_tables(feature_variant)[1][row if 0 <= row < N_CARD else 0]
+
+
 def obj_act_index(char, action):
-    from .model_v12 import obj_action_ids
+    from .object_activation import obj_action_ids
     a = np.asarray(action, dtype=np.int64)
     base = obj_action_ids(char, a)
     return np.where(a == 1016, OBJ_ACT_FROZEN_FROG, np.where(a == 1020, OBJ_ACT_CATFISH, base))
