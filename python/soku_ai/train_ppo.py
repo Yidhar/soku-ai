@@ -538,7 +538,7 @@ def parser():
                    help="learner intra-op threads (0: the physical cores of the affinity mask; see fast_gru.configure_cpu_threads)")
     p.add_argument("--bf16", choices=("auto", "on", "off"), default="auto",
                    help="CPU bfloat16 autocast for the PPO update forward/backward (fp32 loss math and AdamW); "
-                        "auto = on only with AMX tiles (Sapphire Rapids+, e.g. GCP C3/C4)")
+                        "auto = on only with AMX tiles (Sapphire Rapids+)")
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--critic-lr", type=float, help="critic encoder and value head Adam LR (default 5e-4)")
     p.add_argument("--vf-coef", type=float)
@@ -586,7 +586,7 @@ def parser():
                         "(its lineage's snapshots) - the population league's Mains use 0.25 (1 = off)")
     p.add_argument("--actor-group", type=int, default=1,
                    help="v13: sampler slots per actor process with batched forwards (batched_actor_v13; 1 = one "
-                        "process per game, as before; 2 was best on the c3 box)")
+                        "process per game, as before; 2 was best when measured)")
     p.add_argument("--actor-max-wait", type=float, default=0.05, help="--actor-group: flush a partial batch after S s")
     p.add_argument("--worker-anchor", action=argparse.BooleanOptionalAction, default=False,
                    help="v13 with --hoist-critic-anchor: the workers compute the KL anchor's prior over their own rollout "
@@ -602,11 +602,11 @@ def parser():
                         "passive > 0.50, KL_EXPLOSION, SPAM_COLLAPSE or HOLD_COLLAPSE (default: the v8-v12 rules)")
     p.add_argument("--learner-cores", type=int, default=0,
                    help="Linux: pin the learner to this many whole physical cores (both hyperthreads) and the actor "
-                        "workers + their games to the rest (0 = no pinning); e.g. 16 on a c3-highcpu-88 with "
+                        "workers + their games to the rest (0 = no pinning); e.g. 16 of 44 cores with "
                         "--train-threads 32")
     p.add_argument("--actor-nice", type=int, default=0,
                    help="lower the actor processes' priority (posix os.nice(N); Windows below-normal) so the learner "
-                        "threads are not starved (10 gave +20%% end-to-end on c3)")
+                        "threads are not starved (10 gave +20%% end-to-end)")
     p.add_argument("--v13-skip-train", choices=("freeze", "train"), default="freeze",
                    help="v13 threat-skip layers (skip_in / skip_gate / skip_proj): frozen (default) or trained")
     p.add_argument("--kl-card-bits-scale", type=float,
@@ -724,7 +724,7 @@ def train(a):
 
 
 def apply_overrides(a):
-    """<out-dir>/overrides.json (machine-local, e.g. written by hand on one VM of a league): {"train_threads": 16,
+    """<out-dir>/overrides.json (machine-local, e.g. written by hand on one machine of a league): {"train_threads": 16,
     "actor_group": 1, ...} replaces those arguments of this invocation (and of every resume while the file is
     there), so throughput knobs can be tuned per machine without touching the league's shared config."""
     ov = {}
@@ -820,7 +820,7 @@ def _train(a):
     # memory guard (after --workers is resolved: a resume without --workers takes the saved value)
     cap, mem = memory_capped_workers(a.workers, a.worker_rss_gb or 2.4, a.learner_rss_gb or 8.0)
     if cap < a.workers:
-        # 64 x ~2.4 GB rollout workers + the learner on a 173 GB VM were OOM-killed (2026-12-12): cap instead
+        # 64 x ~2.4 GB rollout workers + the learner on a 173 GB machine were OOM-killed (2026-12-12): cap instead
         print(json.dumps(dict(memory_guard=dict(workers=a.workers, capped_to=cap, mem_gib=round(mem, 1),
                                                 per_worker_gb=a.worker_rss_gb, learner_gb=a.learner_rss_gb))), flush=True)
         a.workers = cap

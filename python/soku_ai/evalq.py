@@ -5,7 +5,7 @@ coordinator's own subprocesses, scripts/league_evaluator.py on other machines) c
 with soku_ai.evaluation.evaluate_jobs exactly as the coordinator would (same jobs, K / delay options, seeds derived
 from the batch seed) and uploads the rows. A lease that is not renewed expires and the chunk goes back to the queue.
 
-Bucket layout below <prefix> (version 2, 2026-12-12: gs://soku-league-v13-as2/league/evalq2; the first version used
+Bucket layout below <prefix> (version 2, 2026-12-12: .../evalq2; the first version used
 .../evalq and is left to old evaluators):
   jobs/<batch>/<chunk>.json     dict(batch, chunk, ckpt, jobs, script_com, difficulty, seed, local_only, infer, v, t);
                                 per-job options may set script_com / difficulty / tag (L1 + L2 in one batch)
@@ -19,11 +19,10 @@ cache; the legacy yardsticks are under league/legacy/); any other path makes the
 plays it itself).
 
 Transport: the GCS JSON API over http.client with keep-alive connections (one per thread; through the env / system
-proxy by a CONNECT tunnel when one is configured, e.g. the workstation's 127.0.0.1:7890), short connect (6 s) and read
+proxy by a CONNECT tunnel when one is configured, e.g. a local proxy), short connect (6 s) and read
 (25 s) timeouts, fast retries with jitter, a bounded total time per call and an optional cancel Event checked between
 attempts (2026-12-12: a urllib call per request = a TLS handshake through the proxy each, 60 s timeouts x 4 tries,
-stalled the workstation evaluator for minutes). Token: the GCE metadata server (VMs, containers) or
-`gcloud auth print-access-token` (workstation).
+stalled the evaluator for minutes). Token: the GCE metadata server or `gcloud auth print-access-token`.
 """
 import http.client
 import json

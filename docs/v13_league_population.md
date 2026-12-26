@@ -2,7 +2,7 @@
 
 User decisions: an AlphaStar-style persistent population instead of the spec's pulse exploiters, with one Main per
 primary character. Code: `scripts/run_v13_league.py` (init / learner / coordinator / sync / plan),
-`scripts/remote/league_vm.sh`, train_ppo / rollout additions listed below. Tests: `tests/test_v13_league.py`.
+train_ppo / rollout additions listed below. Tests: `tests/test_v13_league.py`.
 
 ## 1. Learners
 
@@ -69,49 +69,33 @@ A milestone with L4 findings is marked unhealthy: not added to the pool, never a
 
 ## 4. Machines and shared state
 
-Default placement (6 x c3-highcpu-88 spot, one region): vm1 main_utsuho + coordinator (8 evaluation game workers,
-ids 100-107), vm2 main_youmu, vm3 main_universal, vm4 mx_pressure + mx_zoning, vm5 mx_hybrid + mx_special, vm6 lx_1 +
-lx_2. `--vms 5` / `--vms 4` pack more learners per VM (see `PLACEMENTS`); any placement JSON can be given. Workers:
-`--workers-per-vm` (default 40) split between the VM's learners (minus the coordinator's evaluation workers), disjoint
-worker-id ranges (`train_ppo --worker-base`), ids < 128 (`env.MAX_WORKERS`).
+Default placement (6 machines): vm1 main_utsuho + coordinator (8 evaluation game workers, ids 100-107), vm2 main_youmu,
+vm3 main_universal, vm4 mx_pressure + mx_zoning, vm5 mx_hybrid + mx_special, vm6 lx_1 + lx_2. `--vms 5` / `--vms 4` pack
+more learners per machine (see `PLACEMENTS`); any placement JSON can be given. Workers: `--workers-per-vm` (default 40)
+split between the machine's learners (minus the coordinator's evaluation workers), disjoint worker-id ranges
+(`train_ppo --worker-base`), ids < 128 (`env.MAX_WORKERS`).
 
-Store (`/nfs/datas/league` on each VM, mirrored to `gs://<bucket>/league` in the same region by the host-side `sync`
-loop): config.json, anchor/, pool.json, targets.json, coordinator.json, control/, eval/, best/, frozen/ (written by the
+Store (a local directory on each machine, mirrored to a bucket by the `sync` loop): config.json, anchor/, pool.json, targets.json, coordinator.json, control/, eval/, best/, frozen/ (written by the
 coordinator only), published/<learner>.json and snapshots/<learner>/ (written by that learner only). One writer per
 file, rsync never deletes; a learner uses only pool / target files already present locally.
 
-Preemption: the containers restart with the VM (`--restart unless-stopped`); a learner resumes its own latest.pt (its
+Restarts: a learner resumes its own latest.pt (its
 generation / block counter is in `/data/work/<learner>/state.json`); the coordinator keeps its state in
 coordinator.json (no milestone is evaluated twice).
 
-## 5. Launch (after the user's OK for billable resources)
-
-Quota note (2026-12-12): C3 vCPU quota in us-south1 is 200 per project (two projects known: <gcp-project-a>,
-<gcp-project-b>), i.e. 2 x c3-highcpu-88 per project. Six VMs need a third project or a quota raise; with the two projects:
-`--vms 4`.
+## 5. Launch
 
 ```bash
-# bucket (once), same region as the VMs
-gcloud storage buckets create gs://soku-league-v13-as2 --project <P> --location us-south1
-# VMs (per VM; spot, stop on preemption)
-gcloud compute instances create soku-lg-vm1 --project <P> --zone us-south1-b --machine-type c3-highcpu-88 \
-  --provisioning-model SPOT --instance-termination-action STOP --image-family ubuntu-2404-lts-amd64 \
-  --image-project ubuntu-os-cloud --boot-disk-size 300GB --scopes storage-rw
-# files: the gcp_setup.sh upload (data/gcp_files.txt) + this dev tree's python/ scripts/ tools/ + data/deck_pool_v1.json
-#        + final_calibrated_v3.pt; docker installed (as for gcp_setup.sh)
-# vm1 only, once: league config + anchor into the store (container paths: /soku-ai, /data/league)
-docker run --rm -v /nfs/datas/soku-ai:/soku-ai -v /nfs/datas/league:/data/league soku-wine:local \
-  python scripts/run_v13_league.py init --store /data/league --anchor /soku-ai/data/v13/final_calibrated_v3.pt \
-  --vms 4 --data-root /soku-ai --workers-per-vm 40 --train-threads 8 -- \
-  --deck-pool /soku-ai/data/deck_pool_v1.json --pool-p1 1 --pool-p2 1 --bf16 auto --hoist-critic-anchor \
+# once: league config + anchor into the store
+python scripts/run_v13_league.py init --store <store> --anchor final_calibrated_v3.pt \
+  --vms 4 --workers-per-vm 40 --train-threads 8 -- \
+  --deck-pool data/deck_pool_v1.json --pool-p1 1 --pool-p2 1 --bf16 auto --hoist-critic-anchor \
   --standby-workers --async-sampling --critic-warmup 20
-gcloud storage rsync -r /nfs/datas/league gs://soku-league-v13-as2/league
-# every VM (vm1 .. vmN)
-bash scripts/remote/league_vm.sh vm<k>          # bucket = run_v13_league.DEFAULT_REMOTE (gs://soku-league-v13-as2/league)
-# status
-python3 scripts/run_v13_league.py plan --store /nfs/datas/league
-docker logs --tail 20 lg-coordinator; cat /nfs/datas/league/eval/events.json | tail
+# what to start on every machine (sync, learner, coordinator)
+python scripts/run_v13_league.py plan --store <store>
 ```
+
+The bucket is given with `--remote` or the environment variable `SOKU_LEAGUE_REMOTE`.
 
 Note: `--standby-workers` doubles the worker ids a learner takes (2 x workers): with 40 workers per VM and two learners
 the ids stay below 128 (0-39, 40-79); keep `--workers-per-vm` <= 48 with standby on.
@@ -173,7 +157,7 @@ the ids stay below 128 (0-39, 40-79); keep `--workers-per-vm` <= 48 with standby
   state before the learner's control file. A pass stops starting new items after `pass_budget_s` (default 1800 s; at
   least one item per pass); the rest stays unseen for the next pass. At start-up `Coordinator.reconcile()` re-derives
   freezes a killed pass did not persist from `frozen/*.pt` and `control/*.json`. Measured: one 40-game exploiter check
-  takes ~14 min on vm1's 24 evaluation workers (load ~60 / 88 cores), so a pass covers ~2 items.
+  takes ~14 min on 24 evaluation workers, so a pass covers ~2 items.
 * `kl` = inf rows (KL_EXPLOSION alarms on ~10-25 % of updates of every learner since ~u80): the anchor's intent
   probability underflows to 0 where the policy has mass, torch sets that KL term to a constant inf (no gradient, no
   effect on the update). The rollout alarm now judges the finite heads (dir + btn + hold) on such rows and raises the
@@ -219,7 +203,7 @@ the ids stay below 128 (0-39, 40-79); keep `--workers-per-vm` <= 48 with standby
   priority order and keeps ~1.5 × workers games queued. Used by `scripts/league_evaluator.py --mode resident` (the
   default) and by the coordinator's own eval workers.
   * T = 2: one process is GIL-bound at ~1 core.
-  * Measured on the 7950X, 4 BO3 on 4 trees, CPU per frame including the games:
+  * Measured on a desktop CPU, 4 BO3 on 4 trees, CPU per frame including the games:
     * old chunk subprocess (eager) 16.7 ms;
     * fused 4×1 12.5 ms;
     * hub 2×2 9.7 ms;

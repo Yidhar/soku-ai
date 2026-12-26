@@ -1144,7 +1144,7 @@ class HeadlessBattleEnv:
                     finished = max(self.current.p1_wins, self.current.p2_wins) >= 2
                     if code == -9 and finished:
                         # every frame of a finished match is in: a game killed while exiting (Wine terminates a
-                        # process whose exit stalls with SIGKILL, -9; seen on busy VMs) loses nothing - not an error
+                        # process whose exit stalls with SIGKILL, -9; seen on busy hosts) loses nothing - not an error
                         print(f"[WARN] game on worker {self.worker} exited with {code} after its match ended",
                               file=sys.stderr, flush=True)
                     elif code == -9 and abandon:

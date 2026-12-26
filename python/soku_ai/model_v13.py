@@ -147,7 +147,7 @@ class MHA(nn.Module):
         Lq = q.shape[1]
         # q / k / v made contiguous ([B, h, L, dh] each): k and v come out of one interleaved projection, and under
         # torch.compile the memory-efficient attention backward's meta kernel predicts gradient strides that the CUDA
-        # kernel does not produce for such views (assert_size_stride failed at batch 1024, H200 2026-12-11). Same values.
+        # kernel does not produce for such views (assert_size_stride failed at batch 1024, 2026-12-11). Same values.
         qh = self.q(q).view(B, Lq, self.h, self.dh).transpose(1, 2).contiguous()
         k, v = self.kv(kv).view(B, L, 2, self.h, self.dh).permute(2, 0, 3, 1, 4)
         k, v = k.contiguous(), v.contiguous()

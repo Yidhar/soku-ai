@@ -412,7 +412,7 @@ class ChunkRunner:
                 st.update(gen=g or st["gen"], renewed=time.time())
         return self._claim_more(names) if claim else False
 
-    # -- background mode (workstation evaluator)
+    # -- background mode (scripts/league_evaluator.py)
     def start(self, poll=10.0):
         import queue as _q
         self.stop_ev = threading.Event()

@@ -2,7 +2,7 @@
 
   python tools/diag_v13.py --ckpt data/v13/bc_smoke/final_calibrated.pt --blocks D:/tmp/v13/valblk [--v12 data/v12/v12_bc_all.pt]
       [--baseline <previous checkpoint>] [--held-out: --blocks are training blocks, keep the run's validation matches]
-  (--v12 needs the local replay shards D:/tmp/v13/valsh and data/ext_corpus_v2: run it on the workstation)
+  (--v12 needs the local replay shards D:/tmp/v13/valsh and data/ext_corpus_v2)
 
 1. Probes with track F's protocol (scripts/audit_bc.py): 36-frame clips ending on a THREAT-BLOCK frame (the human
    guards: direct decision with direction back / down-back, while an enemy live hitbox is within 260 px or the

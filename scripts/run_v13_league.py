@@ -40,8 +40,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STATE = "league_state.json"
 ALL_CHARS = tuple(range(20))
-# the league store's bucket (asia-south2, same region as the VMs) - the one place it is written down
-DEFAULT_REMOTE = "gs://soku-league-v13-as2/league"
+# the league store's bucket
+DEFAULT_REMOTE = os.environ.get("SOKU_LEAGUE_REMOTE", "gs://my-bucket/league")
 ANCHOR_ELO = 1500.0
 
 
@@ -121,8 +121,8 @@ class Runner:
 
     def train(self, args, log):
         """One train_ppo invocation; returns its exit code (2 = early stop on sustained collapse)."""
-        # Linux: workers must be spawned once torch has threads (scripts/remote/run_ppo.py)
-        launcher = ["-m", "soku_ai.train_ppo"] if os.name == "nt" else [str(ROOT / "scripts/remote/run_ppo.py")]
+        # Linux: workers must be spawned once torch has threads (scripts/run_ppo.py)
+        launcher = ["-m", "soku_ai.train_ppo"] if os.name == "nt" else [str(ROOT / "scripts/run_ppo.py")]
         cmd = [sys.executable, *launcher, *map(str, args)]
         with open(log, "a", encoding="utf8") as f:
             print(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(cmd)}", file=f, flush=True)
@@ -913,7 +913,7 @@ class Learner:
     def slot(self):
         """(workers, worker_base, train_threads) of this learner on its VM (learners of one VM split it)."""
         c = self.cfg
-        hs = (c.get("host_slots") or {}).get(self.host)      # VM-local patch: smaller hosts (c3-highcpu-44)
+        hs = (c.get("host_slots") or {}).get(self.host)      # VM-local patch: smaller hosts
         if hs and len(c["placement"].get(self.host, [])) == 1:
             return int(hs["workers"]), int(hs.get("base", 0)), int(hs["threads"])
         mates = self.cfg["placement"].get(self.host, [self.name])

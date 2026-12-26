@@ -8,7 +8,7 @@ Same command line as `python -m soku_ai.train_ppo`, plus (removed before train_p
     --actor-no-jit         eager batched forward (default: traced + frozen once per net, ~0.2 s)
     --actor-nice N         os.nice(N) in the actor processes so the learner is not starved (e.g. 10)
     --actor-stats          print the hub statistics to stderr after every collect
-The workers are spawned (as scripts/remote/run_ppo.py does on Linux).
+The workers are spawned (as scripts/run_ppo.py does on Linux).
 """
 import multiprocessing as mp
 import sys

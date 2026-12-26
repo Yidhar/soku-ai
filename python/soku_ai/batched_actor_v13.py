@@ -83,7 +83,7 @@ class Hub:
 
     No batcher thread: a waiting sampler thread that finds the flush condition true runs the batches itself. When
     every sampler is waiting nobody else wants the GIL, so the forward does not queue behind feature building for
-    the GIL (a separate batcher thread lost ~half its time to GIL hand-offs on the c3 test box)."""
+    the GIL (a separate batcher thread lost ~half its time to GIL hand-offs when measured)."""
 
     def __init__(self, max_wait=0.05, bf16=False, threads=1, jit=True):
         self.cv = threading.Condition()

@@ -153,7 +153,7 @@ def _cpuinfo_flags():
 
 
 def cpu_bf16_support():
-    """'amx' (AMX-BF16 tiles: Sapphire Rapids / Emerald Rapids / Granite Rapids - GCP C3, C4, N4 ...),
+    """'amx' (AMX-BF16 tiles: Sapphire Rapids / Emerald Rapids / Granite Rapids),
     'avx512_bf16' (e.g. Zen 4 / Cooper Lake: bf16 dot products, no tiles), or 'none'."""
     flags = _cpuinfo_flags()
     amx = ("amx_bf16" in flags and "amx_tile" in flags) if flags else False
@@ -172,9 +172,9 @@ def cpu_bf16_support():
 
 def resolve_bf16(mode="auto", feature_version=None, device="cpu"):
     """--bf16 {auto,on,off} -> bool. 'on' / 'off' force it. 'auto': off for feature versions 8..12 (their PPO update
-    is slower in bf16 even on AMX: casts + small matmuls, C3 benchmark 0.48-0.92x of fp32); for v13 (or when the
+    is slower in bf16 even on AMX: casts + small matmuls, measured 0.48-0.92x of fp32); for v13 (or when the
     version is not given) on with CUDA or AMX tiles - on AVX512-BF16 without tiles the casts cost about what the bf16
-    dot products save (measured on a 7950X, tools/bench_train_step.py)."""
+    dot products save (measured with tools/bench_train_step.py)."""
     mode = str(mode).lower()
     if mode in ("on", "true", "1", "yes"):
         return True
