@@ -11,7 +11,7 @@ Strict Architectural & Fairness Guarantees:
      - ZERO shared weights with `PolicyV14`, NEVER reads delayed Actor `h_fast`, NEVER included in `LiveStepV14`.
      - Own lag=0 embeddings & base stems (`c_self`, `c_opp`, `c_rel`, `c_card`, `c_weather`, `c_opp_profile`, `c_priv`).
      - Lightweight Object Pools (`obj_e` + `obj_b`): 1-layer `Linear -> LN -> SiLU` + masked MeanPool + masked MaxPool
-       (ZERO MHA, ZERO SwiGLU to maximize Xeon CPU learner throughput!).
+       (ZERO MHA, ZERO SwiGLU to maximize CPU learner throughput!).
      - Own lag=0 `GRU(d_c = 256)` persistent across rounds (reset on `match_done`, fed explicit `round_boundary`
        indicator so `V_mat` carries cross-round BO3 context).
      - Dual-horizon value heads `(V_tac, V_mat)` with exact output-preserving `PopArtHead` + Huber/clipped VF loss.

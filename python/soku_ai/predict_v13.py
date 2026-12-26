@@ -7,7 +7,7 @@ comes from `lag` frames back, `ready` False = not observed yet; default: lag fra
 `pending` the K world keys decided but not executed (oldest first; K = predict.input_delay). `h` None starts a round
 (a new match when the frame says no round was won yet). The GRU steps every frame, as in training (run_agent calls
 the predictor every frame and the macro takes a decision only when idle). One traced + frozen graph per call
-(model_v13.make_live_step): ~2.9 ms per frame on one 7950X thread with the feature assembly.
+(model_v13.make_live_step): ~2.9 ms per frame on one desktop CPU thread with the feature assembly.
 """
 import os
 

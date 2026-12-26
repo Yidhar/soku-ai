@@ -1058,11 +1058,11 @@ SDPA_CHOICES = ("auto", "no-cudnn", "all", "math", "efficient")
 def sdpa_context(choice, device, batch=512):
     """Attention backend restriction for the whole run (model_v13 calls F.scaled_dot_product_attention with a key
     mask): 'no-cudnn' (default on CUDA) = flash / memory-efficient / math, never cuDNN attention (its masked graph
-    failed at batch 1024 on the H200, 2026-12-11); 'all' = PyTorch's choice."""
+    failed at batch 1024, 2026-12-11); 'all' = PyTorch's choice."""
     import contextlib
     if choice == "auto":
         # batch >= 1024 under compile: the memory-efficient backward's fake kernel predicts gradient strides the
-        # CUDA kernel does not produce (assert_size_stride, H200); the attention here is tiny (<= 32 keys), so the
+        # CUDA kernel does not produce (assert_size_stride); the attention here is tiny (<= 32 keys), so the
         # math backend costs little
         choice = "math" if batch >= 1024 else "no-cudnn"
     if choice == "all" or torch.device(device).type != "cuda":

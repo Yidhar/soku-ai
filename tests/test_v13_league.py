@@ -839,7 +839,7 @@ def test_queue_v2_never_shares_the_first_versions_prefix(tmp_path, monkeypatch):
     store = L.Store(tmp_path / "store")
     (store.root / "control").mkdir(parents=True)
     (store.root / "control" / "evalq.json").write_text(json.dumps(dict(
-        enabled=True, chunk=4, local=False, remote="gs://soku-league-v13-as2/league/evalq")))   # written for v1
+        enabled=True, chunk=4, local=False, remote="gs://b/league/evalq")))   # written for v1
     r = L.Runner(dict(eval_workers=0, eval_worker_base=40, data_root=str(tmp_path), below_normal=False), tmp_path / "w")
     r.store_root = str(store.root)
     qs, q, _ = r.queue_client()

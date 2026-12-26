@@ -1,11 +1,11 @@
-"""Evaluator for the population league's shared evaluation queue (soku_ai.evalq), e.g. on the workstation.
+"""Evaluator for the population league's shared evaluation queue (soku_ai.evalq).
 
-Claims open chunks from gs://soku-league-v13-as2/league/evalq2 (never local_only ones), downloads only the checkpoints
+Claims open chunks from <league bucket>/evalq2 (never local_only ones), downloads only the checkpoints
 a chunk names (league/<path>, cached; the legacy yardsticks live under league/legacy/), plays the chunk's games on the
 local headless trees (SOKU_AI_ROOT, runtime_headless_worker<id>) and uploads the rows. Every process runs at
 below-normal priority.
 
-  start:  C:\\Python313\\python.exe D:\\thsoku\\soku-ai-v12\\scripts\\league_evaluator.py --workers 12
+  start:  SOKU_LEAGUE_REMOTE=gs://<bucket>/league python scripts/league_evaluator.py --workers 12
   stop:   create the stop file (default <cache>/STOP); unfinished chunks are given back (leases released)
 
 --mode resident (default, 2026-12-12 speed-up): soku_ai.eval_service.GameService - workers / threads resident
@@ -29,12 +29,13 @@ from soku_ai import evalq  # noqa: E402
 from soku_ai.eval_service import below_normal  # noqa: E402
 
 BELOW_NORMAL = 0x00004000
+REMOTE = os.environ.get("SOKU_LEAGUE_REMOTE", "gs://my-bucket/league")
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--queue", default=f"gs://soku-league-v13-as2/league/{evalq.PREFIX_V2}")
-    p.add_argument("--league", default="gs://soku-league-v13-as2/league", help="where checkpoints live")
+    p.add_argument("--queue", default=f"{REMOTE}/{evalq.PREFIX_V2}")
+    p.add_argument("--league", default=REMOTE, help="where checkpoints live")
     p.add_argument("--root", default="D:/thsoku/soku-ai", help="SOKU_AI_ROOT: holds runtime_headless_worker<id>")
     p.add_argument("--cache", type=Path, default=Path("D:/thsoku/soku-ai/data/league_eval_cache"))
     p.add_argument("--workers", type=int, default=12, help="game workers in total")

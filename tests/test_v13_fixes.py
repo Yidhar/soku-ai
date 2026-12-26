@@ -205,7 +205,7 @@ def test_critic_does_not_train_the_actor_and_eval_is_unweighted(monkeypatch):
     assert seen and all(v == 1.0 for v in seen)          # (+ the vertical-slice pass)
 
 
-# bf16 auto / threads (C3 AMX benchmark decision) ---------------------------------------------------------------------
+# bf16 auto / threads (AMX benchmark decision) ---------------------------------------------------------------------
 def test_bf16_auto_only_for_v13_and_threads_per_physical_core():
     from soku_ai.fast_gru import affinity_cpus, configure_cpu_threads, cpu_bf16_support, physical_cores, resolve_bf16
     for fv in (8, 10, 12):

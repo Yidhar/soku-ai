@@ -13,7 +13,7 @@ Two lanes share the machine:
 Both lanes run below normal priority, so a game the user is playing always gets the CPU first.
 
 A second machine can take characters off the PPO lane: list them in `<state-dir>/claimed.json`
-(`{"9": "laptop"}`). The queue still trains their BC specialists but leaves the PPO run alone, and counts the
+(`{"9": "elsewhere"}`). The queue still trains their BC specialists but leaves the PPO run alone, and counts the
 character as finished (so it joins later opponent pools) once a complete run directory has been copied back.
 
 Second-stage runs can be slotted into the PPO lane through `<state-dir>/extra.json`: a list of jobs

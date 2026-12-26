@@ -834,7 +834,7 @@ def test_single_thread_cpu_livestep_latency_500_frames():
             f"\n[V14 Config C LiveStepV14 1-thread CPU, 24e+32b, 500f] "
             f"p50={p50:.3f} ms, p95={p95:.3f} ms (V13 p50={p50_v13:.3f} ms, ratio={ratio:.3f}x)"
         )
-        # On an idle 7950X p50 is ~1.8-1.95ms; under heavy multi-process host load compare relative to V13 too.
+        # On an idle desktop CPU p50 is ~1.8-1.95ms; under heavy multi-process host load compare relative to V13 too.
         assert p50 < max(2.6, 1.15 * p50_v13), (
             f"1-thread CPU traced LiveStepV14 p50={p50:.3f} ms too slow vs V13 p50={p50_v13:.3f} ms!"
         )

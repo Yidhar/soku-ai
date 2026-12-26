@@ -129,7 +129,7 @@ KL anchor (the same BC model, equally clueless there) pulls it back to wrong out
 targets for every K and L are exact (they are index shifts of the 87k-match corpus), so ~15-25k steps from
 `final_calibrated_v2` at batch 512 with the new processes (mixed 50 / 50 with the old distribution to keep the old
 range sharp), then the usual exact calibration, gives a new anchor `final_calibrated_v3` that both the PPO learner
-and the KL anchor use. Order of magnitude 1-2 h on one Nebius GPU at the full run's step rate. Gate before PPO:
+and the KL anchor use. Gate before PPO:
 old-range metrics within noise of v2 (diag_v13 K0 / K2 NLL, card F1), monotone and sane degradation with K and L
 (dir NLL per K 0..8 and per L 2..8).
 

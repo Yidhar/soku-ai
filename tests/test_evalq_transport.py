@@ -1,8 +1,8 @@
-"""evalq transport (2026-12-12 workstation fix): keep-alive connections (one TLS / CONNECT per thread, not per call),
+"""evalq transport (2026-12-12 fix): keep-alive connections (one TLS / CONNECT per thread, not per call),
 through an HTTP proxy tunnel, short timeouts with fast retries, a cancel Event that ends a stalled call at once,
 idempotent claim / renew when a conditional write landed but its answer was lost; ChunkRunner background mode keeps
 the caller's loop free of network calls and renews leases at lease / 3.
-A local fake GCS JSON API server (HTTP/1.1) and a CONNECT proxy stand in for storage.googleapis.com and 127.0.0.1:7890."""
+A local fake GCS JSON API server (HTTP/1.1) and a CONNECT proxy stand in for storage.googleapis.com and a local proxy."""
 import json
 import select
 import socket
