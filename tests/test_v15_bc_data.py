@@ -15,7 +15,7 @@ from soku_ai.live_v15 import offline  # noqa: E402
 DELAY = 13
 
 
-@pytest.fixture(scope="module", params=[(5, 31), (18, 32)])
+@pytest.fixture(scope="module", params=[(5, 31), (18, 32), (3, 33), (6, 34), (13, 35)])
 def made(request):
     char, seed = request.param
     k, side = V.pick(1, seed, (char,))[0]
@@ -46,7 +46,7 @@ def test_stored_answers_drive_a_fresh_executor_to_the_same_keys(made):
     packets, demo, side, z = made
     ex, names, same, used = X.Executor(), {1: X.MOTIONS, 2: M.FINISH}, 0, 0
     from soku_ai.perception_v15 import PerceptionV15
-    pv, last, inside = PerceptionV15(side, DELAY), X.ZERO, 0
+    pv, last, inside, outside = PerceptionV15(side, DELAY), X.ZERO, 0, 0
     for t in range(len(z["root"])):
         f, e = packets[t]
         v = ex.inputs(pv.step(f, e, sent=(last, X.ZERO) if not side else (X.ZERO, last)))
@@ -69,7 +69,11 @@ def test_stored_answers_drive_a_fresh_executor_to_the_same_keys(made):
         inside += v["prefix_frames"] > 0
         used += z["sup"][t]
         same += step.key == demo.keys[t+1]
-    assert used > 1000 and same/len(z["root"]) > 0.98                 # the rest: skill commands put into standard form
+        command = v["prefix_frames"] > 0 or (plan.root is not None and plan.root.name == "prefix" and
+                                             X.MOTIONS[max(a[0], 0)] in X.SKILL)
+        outside += step.key != demo.keys[t+1] and not command
+    # Skill commands are put into standard form, so the stick may differ inside one. Everywhere else: the same key.
+    assert used > 1000 and outside == 0 and same/len(z["root"]) > 0.95
 
 
 def test_future_labels_by_brute_force(made):

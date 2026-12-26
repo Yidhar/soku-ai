@@ -77,15 +77,34 @@ class Column:
         return [p[0] for p in parts], {k: np.concatenate([p[1][k] for p in parts]) for k in parts[0][1]}, flag
 
 
-class Stream:
-    """Batches (compact inputs, targets [T, B, ...], new_match [T, B]); column i always plays chars[i % len(chars)]."""
+def shares(files, batch):
+    """{character: columns}, as close to their share of the recorded rows as whole columns allow, at least one each.
+    No character counts more than its recordings do."""
+    rows = {}
+    for q in files:
+        rows[q["char"]] = rows.get(q["char"], 0)+q["rows"]
+    if batch < len(rows):
+        raise ValueError(f"{len(rows)} characters need a batch of at least {len(rows)} columns")
+    out = dict.fromkeys(sorted(rows), 1)
+    for _ in range(batch-len(rows)):
+        out[max(out, key=lambda c: rows[c]/(out[c]+0.5))] += 1
+    return out
 
-    def __init__(self, files, batch, t, seed=0, workers=8, chars=(5, 18), ahead=2, pin=False):
+
+class Stream:
+    """Batches (compact inputs, targets [T, B, ...], new_match [T, B]).
+
+    A column stays with one character, because the residuals are chosen per column. The columns of a character share
+    its recordings out among themselves, so each recording comes once before any comes again."""
+
+    def __init__(self, files, batch, t, seed=0, workers=8, ahead=2, pin=False):
         self.pool, self.maker, self.t, self.pin = ThreadPoolExecutor(workers), ThreadPoolExecutor(1), t, pin
         rng = np.random.default_rng(seed)
-        by = {c: [q for q in files if q["char"] == c] for c in chars}
-        self.columns = [Column(by[chars[i % len(chars)]], np.random.default_rng(rng.integers(1 << 62)), self.pool)
-                        for i in range(batch)]
+        self.columns = []
+        for c, n in shares(files, batch).items():
+            mine = [q for q in files if q["char"] == c]
+            mine = [mine[i] for i in rng.permutation(len(mine))]
+            self.columns += [Column(mine[i::n] or mine, np.random.default_rng(rng.integers(1 << 62)), self.pool) for i in range(n)]
         self._ahead = deque(self.maker.submit(self._make) for _ in range(ahead))       # one maker: the order is fixed
 
     def _make(self):
@@ -194,8 +213,8 @@ def evaluate(net, aux, files, t=1024):
     """Whole held-out seats, one after the other. Rates are expected counts, i.e. sums of probabilities."""
     net.eval()
     dev = next(net.parameters()).device
-    nll, hits, count = {}, {}, {}
-    want, gives = np.zeros((2, M.N_PREFIX)), np.zeros((2, M.N_PREFIX))
+    nll, hits, count, each = {}, {}, {}, {}
+    want, gives = np.zeros((20, M.N_PREFIX)), np.zeros((20, M.N_PREFIX))
     fin_want, fin_gives = np.zeros(M.N_FINISH), np.zeros(M.N_FINISH)
     keep = {k: [] for k in ("soon", "soon_y", "soon_ok", "tac", "tac_y", "ok", "dx", "ex", "hb", "hb_y", "near", "me", "foe", "gap", "new")}
     centre = {"x": np.r_[M.X_EDGES[0]-10, np.array(M.X_EDGES)+10.], "y": np.r_[M.Y_EDGES[0]-10, np.array(M.Y_EDGES)+10.]}
@@ -210,12 +229,15 @@ def evaluate(net, aux, files, t=1024):
             y, f = {k: v[:, 0] for k, v in z.items() if k not in x}, f[:, 0]
             char = z["chars"][:, 0, 0]-1
             _, terms = policy_terms(net, f, char, y)
-            who = 0 if q["char"] == 5 else 1
+            who = q["char"]
+            own = each.setdefault(who, [0, 0.0])
             for k, (_, loss, logits, target) in terms.items():
                 loss, logits, target = loss.cpu(), logits.cpu(), target.cpu()
                 nll[k] = nll.get(k, 0)+float(loss.sum())
                 hits[k] = hits.get(k, 0)+int((logits.argmax(-1) == target).sum())
                 count[k] = count.get(k, 0)+len(loss)
+                own[0] += len(loss)*(k in ("prefix", "finish"))
+                own[1] += float(loss.sum())
                 if k == "prefix":
                     want[who] += np.bincount(target, minlength=M.N_PREFIX)
                     gives[who] += logits.softmax(-1).sum(0).numpy()
@@ -246,8 +268,9 @@ def evaluate(net, aux, files, t=1024):
     n = max(1, count["prefix"]+count["finish"])
     out = {"decisions": n, "nll": sum(nll.values())/n, **{"nll_"+q: nll[q]/max(1, count[q]) for q in nll},
            **{"acc_"+q: hits[q]/max(1, count[q]) for q in nll}}
-    out["prefix_rate"] = {c: {M.X.MOTIONS[i]: [int(want[w, i]), round(float(gives[w, i]), 1)] for i in range(M.N_PREFIX)}
-                          for w, c in enumerate(("youmu", "utsuho")) if want[w].sum()}
+    out["nll_by_char"] = {c: round(v/max(1, m), 3) for c, (m, v) in sorted(each.items())}
+    out["prefix_rate"] = {c: {M.X.MOTIONS[i]: [int(want[c, i]), round(float(gives[c, i]), 1)] for i in range(M.N_PREFIX)}
+                          for c in sorted(each)}
     out["finish_rate"] = {M.FINISH[i]: [int(fin_want[i]), round(float(fin_gives[i]), 1)] for i in range(M.N_FINISH)}
     ok = k["soon_ok"]
     out["auc_soon"] = {s: round(auc(k["soon_y"][ok[:, i], i], k["soon"][ok[:, i], i]), 3) for i, s in enumerate(M.SOON)}
@@ -286,6 +309,12 @@ def _gates(k):
 
 
 # ------------------------------------------------------------------ training
+def few(files, n):
+    """About n seats, the same number of every character."""
+    chars = sorted({q["char"] for q in files})
+    return [q for c in chars for q in [z for z in files if z["char"] == c][:max(1, n//len(chars))]]
+
+
 def optimiser(net, aux, lr, decay=0.01):
     named = [*net.named_parameters(), *(("aux."+k, v) for k, v in aux.named_parameters())]
     wide = [p for k, p in named if p.dim() == 2 and not k.startswith(("char.", "act.", "card.", "obj.", "sky."))]
@@ -319,7 +348,7 @@ def main(argv=None):
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--warm", type=int, default=100)
     ap.add_argument("--train-seats", type=int, default=0)
-    ap.add_argument("--val-seats", type=int, default=16)
+    ap.add_argument("--val-seats", type=int, default=40)
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--threads", type=int, default=12)
     ap.add_argument("--bf16", action="store_true")
@@ -333,8 +362,8 @@ def main(argv=None):
     a.out.mkdir(parents=True, exist_ok=True)
     train, val = seats(a.data)
     if a.train_seats:
-        train = [q for c in (5, 18) for q in [z for z in train if z["char"] == c][:a.train_seats//2]]
-    val = [q for c in (5, 18) for q in [z for z in val if z["char"] == c][:a.val_seats//2]]
+        train = few(train, a.train_seats)
+    val = few(val, a.val_seats)
     dev, done = torch.device(a.device), 0
     net, aux = M.ActorV15().to(dev), M.ContactAux().to(dev)
     opt = optimiser(net, aux, a.lr)

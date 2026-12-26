@@ -52,10 +52,30 @@ def test_columns_keep_one_character_and_lose_no_row(files):
     assert (chars == chars[0]).all() and set(chars[0].tolist()) == {6, 19}
     where = torch.nonzero(torch.cat((new, again, last))).tolist()
     assert sorted(where) == [[1500, i] for i in range(4)]                 # 1500 rows a match, then the next one
-    whole = D.Seat(s.columns[0].files[0]["path"]).inputs(0, 1500)
     got = torch.cat((batch["self"], more["self"], third["self"]))[:1500, 0].numpy()
-    other = D.Seat(s.columns[0].files[1]["path"]).inputs(0, 1500)
-    assert np.array_equal(got, whole["self"]) or np.array_equal(got, other["self"])
+    assert any(np.array_equal(got, D.Seat(q["path"]).inputs(0, 1500)["self"]) for q in files if q["char"]+1 == chars[0, 0])
+
+
+def test_characters_get_columns_by_their_recordings_and_each_recording_comes_once():
+    """No character is favoured: columns follow the recorded rows, and a character's columns share out its files."""
+    rows = {c: 1000*(3+c % 7) for c in range(20)}
+    files = [dict(char=c, rows=rows[c], path=f"{c}-{i}") for c in rows for i in range(40)]
+    n, total = BC.shares(files, 256), sum(rows.values())
+    assert sum(n.values()) == 256 and all(abs(n[c]-256*rows[c]/total) <= 1 for c in rows)
+    assert set(BC.shares(files, 20).values()) == {1}
+    with pytest.raises(ValueError):
+        BC.shares(files, 19)
+
+    class NoLoad(BC.Column):
+        def __init__(self, files, rng, loader):
+            self.files = files
+    old, BC.Column = BC.Column, NoLoad
+    try:
+        s = BC.Stream(files, 256, 8, workers=1, ahead=0)
+    finally:
+        BC.Column = old
+    given = [q["path"] for c in s.columns for q in c.files]
+    assert sorted(given) == sorted(q["path"] for q in files) and all(len({q["char"] for q in c.files}) == 1 for c in s.columns)
 
 
 def test_policy_loss_is_the_log_likelihood_of_whole_answers(files):

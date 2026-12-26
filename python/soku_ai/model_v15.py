@@ -228,7 +228,7 @@ class Residual(nn.Module):
 
 
 class ActorV15(nn.Module):
-    def __init__(self, d=384, ff=512, blocks=3, d_opp=192, d_slow=128, d_belief=64, own=(5, 18), rank=32):
+    def __init__(self, d=384, ff=512, blocks=3, d_opp=192, d_slow=128, d_belief=64, own=tuple(range(20)), rank=32):
         super().__init__()
         self.config = dict(d=d, ff=ff, blocks=blocks, d_opp=d_opp, d_slow=d_slow, d_belief=d_belief, own=tuple(own), rank=rank)
         self.d, self.d_opp, self.d_slow = d, d_opp, d_slow

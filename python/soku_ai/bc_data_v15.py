@@ -11,7 +11,7 @@ Two kinds of numbers, never mixed:
 Storage: rows that repeat are stored once. kit/profile, cards and installs change seldom; object rows exist only
 while the object does. float16 throughout (inputs are normalised to about -10..10).
 
-  python -m soku_ai.bc_data_v15 OUT --jobs 16 [--chars 5 18] [--matches N]                    local recordings
+  python -m soku_ai.bc_data_v15 OUT --jobs 16 [--chars 5 18 ..] [--matches N]                 local recordings
   python -m soku_ai.bc_data_v15 OUT --jobs 60 --blocks DIR [DIR ..]                            expert blocks
 """
 from __future__ import annotations
@@ -541,7 +541,7 @@ def _missing(out, seats):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--chars", type=int, nargs="+", default=[5, 18])
+    ap.add_argument("--chars", type=int, nargs="+", default=list(range(20)))
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--matches", type=int, default=0, help="seats in total, 0 = all")
     ap.add_argument("--blocks", nargs="+", help="extcols block directories instead of the local cache")
