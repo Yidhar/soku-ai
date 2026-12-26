@@ -1,6 +1,10 @@
 """BC loss: the likelihood of the player's whole answer, one row at a time and by hand; and it can be learned."""
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
 import sys
 
 import numpy as np
@@ -67,7 +71,7 @@ def test_characters_get_columns_by_their_recordings_and_each_recording_comes_onc
         BC.shares(files, 19)
 
     class NoLoad(BC.Column):
-        def __init__(self, files, rng, loader):
+        def __init__(self, files, rng, loader, skip=0):
             self.files = files
     old, BC.Column = BC.Column, NoLoad
     try:
@@ -171,3 +175,117 @@ def test_weighting_rare_events_leaves_the_probability_true():
         for _ in range(5):
             opt.step(closure)
         assert abs(float(z.detach().sigmoid())-0.003) < 1e-4
+
+
+def test_a_later_start_and_a_split_batch_give_the_same_rows(files):
+    """Going on after 5 batches, or sharing the columns out among 2 cards, must not change what each column holds."""
+    whole = BC.Stream(files, 4, 700, seed=3, workers=2, ahead=0)
+    batches = [whole._make() for _ in range(8)]
+    for rank in range(2):
+        part = BC.Stream(files, 4, 700, seed=3, workers=2, ahead=0, rank=rank, ranks=2, done=5)
+        for x, y, new in batches[5:]:
+            x2, y2, new2 = part._make()
+            x, x2 = D.expand(x), D.expand(x2)
+            assert torch.equal(new[:, rank::2], new2)
+            assert all(torch.equal(x[k][:, rank::2], x2[k]) for k in x) and all(torch.equal(y[k][:, rank::2], y2[k]) for k in y)
+
+
+def test_batches_from_other_processes_are_the_same_in_another_order(files):
+    whole = BC.Stream(files, 6, 300, seed=8, workers=2, ahead=0, done=2)
+    many = BC.Streams(files, 6, 300, 8, makers=2, rank=1, ranks=2, done=2)
+    mine = BC.columns(6, 1, 2, 2)
+    assert sorted(torch.cat([BC.columns(6, r, 2, 2) for r in range(2)]).tolist()) == list(range(6))
+    try:
+        for _ in range(5):
+            x, y, new = whole._make()
+            x2, y2, new2 = BC.to_device(next(many), "cpu")
+            x, x2 = D.expand(x), [D.expand(q) for q in x2]
+            assert len(x2) == 2 and torch.equal(new[:, mine], new2) and all(torch.equal(y[k][:, mine], y2[k]) for k in y)
+            assert all(torch.equal(x[k][:, mine], torch.cat([q[k] for q in x2], 1)) for k in x)
+    finally:
+        many.close()
+    broken = BC.Streams([{**q, "path": "no such file"} for q in files], 6, 300, 8, makers=1)
+    with pytest.raises(RuntimeError, match="no such file"):
+        next(broken)
+    broken.close()
+
+
+@pytest.fixture(scope="module")
+def data(folder, tmp_path_factory):
+    """The same seats, one of them held out."""
+    out = tmp_path_factory.mktemp("data")/"block"
+    shutil.copytree(folder, out)
+    pid = next(i for i in range(1, 9999) if D.held_out("x", (i, 0)))
+    free = next(i for i in range(1, 9999) if not D.held_out("x", (i, 0)))
+    lines = [json.loads(q) for q in (out/"seats.jsonl").read_text(encoding="utf-8").splitlines()]
+    for i, q in enumerate(lines):
+        q.update(pid=pid if i == 0 else free, foe_pid=free)
+    (out/"seats.jsonl").write_text("\n".join(map(json.dumps, lines)), encoding="utf-8")
+    train, val = BC.seats(out.parent)
+    assert len(val) == 1 and {q["char"] for q in train} == {5, 18}
+    return out.parent
+
+
+def test_every_epoch_is_kept_and_a_stopped_run_goes_on_exactly(data, tmp_path, monkeypatch):
+    args = [str(data), "--epochs", "2", "--batch", "2", "--chunk", "250", "--warm", "2", "--threads", "2", "--save-every", "4",
+            "--eval-every", "99", "--val-seats", "1"]
+    BC.main([args[0], str(tmp_path/"a"), *args[1:]])
+    names = sorted(q.name for q in (tmp_path/"a").glob("*.pt"))
+    assert names == ["epoch1.pt", "epoch2.pt", "latest.pt"]
+    real = BC.save
+
+    def killed(path, *rest):
+        real(path, *rest)
+        if path.name == "latest.pt":
+            raise KeyboardInterrupt
+    monkeypatch.setattr(BC, "save", killed)
+    with pytest.raises(KeyboardInterrupt):
+        BC.main([args[0], str(tmp_path/"b"), *args[1:]])
+    monkeypatch.setattr(BC, "save", real)
+    with pytest.raises(SystemExit):                                        # never over an earlier run by accident
+        BC.main([args[0], str(tmp_path/"b"), *args[1:]])
+    with pytest.raises(SystemExit):                                        # nor with other settings
+        BC.main([args[0], str(tmp_path/"b"), *args[1:], "--resume", "--seed", "1"])
+    BC.main([args[0], str(tmp_path/"b"), *args[1:], "--resume"])
+    for name in ("epoch1.pt", "epoch2.pt"):
+        (one, p), (two, q) = (BC.load(tmp_path/d/name) for d in "ab")
+        assert p["step"] == q["step"] and all(torch.equal(u, v) for u, v in zip(one.state_dict().values(), two.state_dict().values()))
+
+
+def test_two_processes_learn_from_the_mean_of_their_gradients(data, tmp_path):
+    """As torchrun starts them, against the same two steps worked out here one half after the other."""
+    port = socket.socket()
+    port.bind(("127.0.0.1", 0))
+    env = {**os.environ, "WORLD_SIZE": "2", "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port.getsockname()[1]), "USE_LIBUV": "0",
+           "PYTHONPATH": str(Path(BC.__file__).resolve().parents[1])}
+    port.close()
+    cmd = [sys.executable, "-m", "soku_ai.bc_v15", str(data), str(tmp_path/"two"), "--steps", "2", "--batch", "2", "--chunk", "200",
+           "--warm", "2", "--threads", "2", "--val-seats", "1", "--seed", "4", "--makers", "1", "--loaders", "2"]
+    ran = [subprocess.Popen(cmd, env={**env, "RANK": str(r), "LOCAL_RANK": str(r)}) for r in range(2)]
+    assert [q.wait(240) for q in ran] == [0, 0]
+
+    train, _ = BC.seats(data)
+    torch.manual_seed(4)
+    net, aux = M.ActorV15(), M.ContactAux()
+    params = [*net.parameters(), *aux.parameters()]
+    opt = BC.optimiser(net, aux, 5e-4)
+    half, state = [BC.Stream(train, 2, 200, 4, 2, rank=r, ranks=2) for r in range(2)], [None, None]
+    for step in (1, 2):
+        for g in opt.param_groups:
+            g["lr"] = 5e-4*BC.rate(step, 2, 2)
+        mean = [torch.zeros_like(p) for p in params]
+        for r in range(2):
+            opt.zero_grad()
+            total, _, state[r] = BC.losses(net, aux, *next(half[r]), state[r])
+            total.backward()
+            for m, p in zip(mean, params):
+                if p.grad is not None:
+                    m += p.grad/2
+        for m, p in zip(mean, params):
+            p.grad = m
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        opt.step()
+    ck = torch.load(tmp_path/"two"/"latest.pt", weights_only=True)
+    for k, v in net.state_dict().items():
+        assert torch.allclose(v, ck["net"][k], atol=2e-6), k
+    assert torch.allclose(torch.cat([q.fast for q in state]), ck["info"]["memories"][1], atol=1e-4)

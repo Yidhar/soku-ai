@@ -167,7 +167,7 @@ def test_the_gpu_way_to_unroll_gives_the_same_numbers_and_gradients():
     for c in (clear, None, torch.zeros_like(clear)):
         got = []
         for fused in (False, True):
-            out, last = M.unroll(x, h, cell, c, fused)
+            out, last = M.unroll(x, h, M._weights(cell), c, fused)
             g = torch.autograd.grad((out*torch.arange(16.)).sum()+last.square().sum(), (x, h, *cell.parameters()))
             got.append((out, last, *g))
         assert all(torch.allclose(p, q, atol=1e-4, rtol=1e-4) for p, q in zip(*got))
@@ -182,3 +182,21 @@ def test_the_gpu_way_to_unroll_gives_the_same_numbers_and_gradients():
         for fused in (False, True):
             seq, last = M._gated(x, on, torch.zeros(9, 16), cell, c, fused)
             assert torch.allclose(seq, torch.stack(want), atol=1e-5) and torch.allclose(last, slow, atol=1e-5)
+
+
+def test_characters_unrolled_side_by_side_are_the_same_as_one_by_one():
+    torch.manual_seed(6)
+    many, t = (3, 1, 5), 40
+    x = [torch.randn(t, n, 12, requires_grad=True) for n in many]
+    h = [torch.randn(n, 16, requires_grad=True) for n in many]
+    clear = [torch.rand(t, n) < 0.06 for n in many]
+    clear[0][0, 1] = clear[2][0, 0] = clear[2][-1, 4] = True
+    base = torch.nn.GRUCell(12, 16)
+    own = [[torch.randn_like(base.weight_ih, requires_grad=True), torch.randn_like(base.weight_hh, requires_grad=True)] for _ in many]
+    got = []
+    for together in (False, True):
+        w = [(base.weight_ih+a*0.3, base.weight_hh+b*0.3, base.bias_ih, base.bias_hh) for a, b in own]
+        out, last = M.unroll_many(x, h, w, clear, together)
+        loss = sum((o*torch.arange(16.)).sum()+z.square().sum() for o, z in zip(out, last))
+        got.append([*out, *last, *torch.autograd.grad(loss, (*x, *h, *base.parameters(), *(q for p in own for q in p)))])
+    assert all(torch.allclose(p, q, atol=1e-4, rtol=1e-4) for p, q in zip(*got))

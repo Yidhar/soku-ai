@@ -4,52 +4,63 @@
 
 代码不依赖 Windows 或游戏本体；`scripts/v15_*.py` 里进游戏实测的部分除外。
 
-## 1. 环境
+## 一条命令跑完
 
     git clone -b v15 https://github.com/Yidhar/soku-ai.git && cd soku-ai
-    pip install torch numpy
-    export PYTHONPATH=python
+    pip install torch numpy zstandard huggingface_hub
 
-有 8 个数据表是从游戏文件里提取的，不进仓库，要单独拷到 `python/soku_ai/`：
+    export WORK=/大硬盘/v15                              # 约需 500 GB
+    export GPUS=0,1,2,3,4                               # 用哪几张卡，必须写明，不会自己去占别的卡
+    export TABLES=/路径/v15_game_tables.tar.gz          # 游戏数据表，见下
+
+    bash scripts/v15_bc.sh data                         # 生成训练数据，只用 CPU
+    bash scripts/v15_bc.sh try                          # 先跑 300 步，看能不能跑、速度、显存
+    bash scripts/v15_bc.sh train                        # 正式训练 5 个 epoch
+
+不带参数就是 `data` 加 `train`。每一步被打断后重跑同一条命令，都会接着做。时间长，放在 `tmux` 里跑。
+
+结果在 `$WORK/runs/bc1/`：
+
+- `epoch1.pt` … `epoch5.pt`：每个 epoch 一份，一直留着，带优化器状态。
+- `latest.pt`：每 500 步更新一次，只用来续训。续训从停下的那一行录像接着走，不重复也不漏。
+- `log.jsonl`：损失、速度（`rows_per_s`）、剩余小时（`hours_left`）、每次考试的成绩。
+
+学习率是按 5 个 epoch 一路降下来的，所以 `epoch2.pt` 不等于「只训 2 个 epoch」的结果。比较各份存档时看日志里 `eval` 的 `nll`，越低越好；后面的 epoch 如果比前面高，就是过拟合了，用前面那份。
+
+## 1. 环境
+
+有 8 个数据表是从游戏文件里提取的，不进仓库，打包成 `v15_game_tables.tar.gz` 单独传。设好 `TABLES`，脚本会自己解压到 `python/soku_ai/`：
 `tables_v13.npz`、`tables_v14.npz`、`tables_v14_1.npz`、`tables_v15.npz`、`game_knowledge_v2.npz`、
 `obj_action_index_v1.json`、`object_activation_v2.json`、`object_triggers_v1.json`。
 
-检查装好没有（要打印网络版本，不报错）：
-
-    python -c "from soku_ai import bc_data_v15, model_v15 as M; M.ActorV15(); print(M.VERSION)"
+在 Python 3.12 和 3.13 上跑过。训练时每张卡约占 20 GB 内存（5 张卡约 90 GB）；数据进程用 `/dev/shm` 传批次，Docker 里要加 `--shm-size=16g`。
 
 ## 2. 生成训练数据（只用 CPU）
 
-录像在公开数据集 `Yidhar/soku-replays-pro` 的 `blocks/` 下，84 块，共 189 GB。一块约 2.5 GB，解压后约 23.5 GB，用完可以删。
+录像在公开数据集 `Yidhar/soku-replays-pro` 的 `blocks/` 下，84 块，共 203 GB。脚本一块一块地下载、解压、生成，做完就删掉这一块的原始录像，临时空间约 50 GB。
 
-    huggingface-cli download Yidhar/soku-replays-pro --repo-type dataset --include "blocks/part0_000/*" --local-dir pro
-    zstd -d --rm pro/blocks/part0_000/*.npy.zst
-    python -m soku_ai.bc_data_v15 out/part0_000 --jobs 16 --blocks pro/blocks/part0_000
-
-- 每块写到 `out/` 下自己的目录，可以按块分给多个任务同时做。同一个目录不要让两个任务一起写。
-- 被打断后重跑同一条命令，只补没登记的录像。
-- 估计总量：82,367 场、约 17.7 亿行、约 350–400 GB。在 Ryzen 7950X 上每个进程约每秒 670 行，全部约 730 进程小时，64 个进程约 12 小时。
-- 只想先试几块也可以，块与块之间没有依赖。
-- `out/*/seats.jsonl` 里带 `error` 的行是失败的录像，要看一眼数量。
+- 录像块已经在机器上：`HAVE=/那个目录`，就不下载，也不会改动里面的文件。
+- 多台机器一起做：每台设 `PART=0/4`、`PART=1/4` …，`WORK` 指到同一个共享目录。
+- 进程数用 `JOBS=64` 设，默认用满 CPU。
+- 估计总量：82,367 场、约 17.7 亿行、约 350–480 GB。在 Ryzen 7950X 上每个进程约每秒 670 行，全部约 730 进程小时，64 个进程约 12 小时。
+- 一块里失败的录像超过 2% 会停下来报错。`python scripts/v15_make_data.py $WORK --check` 看做完了几块。
 
 ## 3. 训练
 
-    python -m soku_ai.bc_v15 out runs/bc1 --device cuda --bf16 --batch 256 --chunk 128 --steps 54000 --eval-every 2000 --resume
-
-- 第一个参数可以是单个数据目录，也可以是装着多个数据目录的上一层。
-- 每次考试后存 `latest.pt`。带 `--resume` 重启会从那里接着训，录像顺序重新打乱。
-- 留出对局按玩家分：约每 50 个玩家留 1 个，留出玩家的对局不进训练。
-- `--batch 256 --chunk 128` 是每步 32,768 行，17.7 亿行约 54,000 步过一遍。批次、步数、学习率都没有在 GPU 上调过，先短跑再定。
-- `--batch` 至少 20：每一列固定一个角色，各角色的列数按录像行数分，同一角色的录像在它的几列之间平分，一轮里每份只看一次。
+- 5 个 epoch 约 54,000 步，每步 1280×128 = 163,840 行。`BATCH` 是所有卡加起来的，换卡数不影响训练结果，但要能被卡数整除。
+- 学习率 `LR=9e-4`、`WARM=600` 沿用 V14 正式训练的设置（同样的每步行数），V15 上没有调过。
+- 留出对局按玩家分：约每 50 个玩家留 1 个，留出玩家的对局不进训练。每 5,000 步和每个 epoch 结束时考一次，每个角色 10 份。
+- 每一列固定一个角色，各角色的列数按录像行数分，同一角色的录像在它的几列之间平分，一个 epoch 里每份大约看一次。
 - 日志里的 `nll_by_char` 是每个角色各自的损失，用来看有没有哪个角色没学好。
+- `waiting` 是等数据的时间占比，超过 0.1 就加大 `MAKERS`（每张卡的数据进程数，默认 4）。
+- 数据没做完也想先训：`PARTIAL=1`。之后数据变多了要换一个 `RUN` 名字，不能接着原来的训。
 
 ## 还没验证的
 
-- 只在 Windows + CPU 上跑过。`--device cuda` 和 Linux 都没有实际跑过。
-- 读数据在 7950X 上单测是每秒约 19 万行（用 2 个核），没有和 GPU 一起测过。日志里的 `waiting` 是等数据的时间占比，超过 0.1 就说明 GPU 在空等。
-- 每步要按角色分 20 组算，GPU 上会不会拖慢还没测。
+- 在 Linux（WSL）的一张 AMD 7900 XTX 上用小数据跑过：能训、能考试、能存档，每秒约 7.6 万行，显存 6.5 GB（256 列）。正式脚本 `train` 只跑到第 1 个 epoch 存档，没有连着跑完 5 个。
+- 没有在 NVIDIA 卡上跑过，也没有真的用多张显卡跑过。CPU 上测过：两个进程的梯度和单进程算的一致；中途停掉再续训，和一口气训完的权重逐位相同。
+- 从网上下载录像块那一步只核对过列表（84 块），没有真下过；解压和生成用本机样本测过。
 - 搓招冲突规则、自己身体的信息边界只对妖梦、阿空进游戏核对过，其他 18 个角色走通用规则。每个角色抽 7 份录像查过，标签可用：搓出来的必杀标对 92%–100%（蕾米莉亚 85%，漏的都是搓招途中换边）。
-- 只支持一张卡。
 - 还没写：连段包种子、无预搓检查、V15 接 310 题连段考场。
 
 本机小样本试训（只有妖梦和阿空，621 份录像、3,000 步）的结论：能学、不出错，自对弈能动能打；开卡和近身预测还没到门槛，主要差在训练量和数据量。

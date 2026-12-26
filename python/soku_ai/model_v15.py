@@ -62,18 +62,22 @@ INPUT_FLAGS = ("slow_step", "kit_changed", "round_start")
 _FLAG = {n: FV.FLAGS.index(n) for n in INPUT_FLAGS}
 
 
-def unroll(x, h0, cell, clear=None, fused=None):
-    """nn.GRUCell over [T, B, in]; clear [T, B]: the memory is zeroed before that row. -> ([T, B, H], last)
+def _weights(cell):
+    return cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh
+
+
+def unroll(x, h0, w, clear=None, fused=None):
+    """nn.GRUCell with the weights w over [T, B, in]; clear [T, B]: the memory is zeroed before that row. -> ([T, B, H], last)
 
     On a GPU (fused) every column is cut at its clear rows and the pieces run side by side as columns of their own,
     so the one-call kernel is always used. On the CPU fast_gru is quicker. Both give the same numbers.
     """
-    w = cell.weight_ih, cell.weight_hh, cell.bias_ih, cell.bias_hh
     if not (x.is_cuda if fused is None else fused):
         return gru_sequence(x, h0, *w, clear)
     with torch.autocast(x.device.type, enabled=False):
         x, h0, w, (t, b, _) = x.float(), h0.float(), [q.float() for q in w], x.shape
-        run = lambda x, h: torch._VF.gru(x, h[None].contiguous(), w, True, 1, 0.0, False, False, False)[0]      # noqa: E731
+        train = torch.is_grad_enabled()                                   # the GPU kernel has a backward only then
+        run = lambda x, h: torch._VF.gru(x, h[None].contiguous(), w, True, 1, 0.0, train, False, False)[0]      # noqa: E731
         if clear is None or not bool(clear.any()):
             out = run(x, h0)
             return out, out[-1]
@@ -89,6 +93,67 @@ def unroll(x, h0, cell, clear=None, fused=None):
         wide = x.new_zeros(t, n, x.shape[-1]).index_put((at, col), x)
         out = run(wide, h0.new_zeros(n, h0.shape[-1]).index_put((first,), h0))[at, col]
         return out, out[-1]
+
+
+class _SideBySide(torch.autograd.Function):
+    """The recurrent part of G GRUs with weights of their own, K columns each, in one loop over T.
+
+    gi [T, G, K, 3H] input projections, h0 [G, K, H], w [G, 3H, H], b [3H], keep [T, G, K, 1]. Gates in torch's order
+    r, z, n. The backward is written out: the loop carries only dh, the weights get theirs in one product after it."""
+
+    @staticmethod
+    def forward(ctx, gi, h0, w, b, keep):
+        size, wt, h, kept = h0.shape[-1], w.transpose(1, 2), h0, []
+        b = b.expand(h0.shape[1], -1)
+        for i, k in zip(gi.unbind(0), keep.unbind(0)):
+            hp = h*k
+            g = torch.baddbmm(b, hp, wt)
+            gn = g[..., 2*size:]
+            rz = torch.sigmoid(i[..., :2*size]+g[..., :2*size])
+            n = torch.tanh(torch.addcmul(i[..., 2*size:], rz[..., :size], gn))
+            h = torch.lerp(n, hp, rz[..., size:])
+            kept.append((hp, rz, n, gn, h))
+        hp, rz, n, gn, out = (torch.stack(q) for q in zip(*kept))
+        ctx.save_for_backward(hp, rz, n, gn, w, keep)
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out):
+        hp, rz, n, gn, w, keep = ctx.saved_tensors
+        size = hp.shape[-1]
+        r, z = rz[..., :size], rz[..., size:]
+        to_n, to_z, to_r = (1-z)*(1-n*n), (hp-n)*z*(1-z), gn*r*(1-r)       # what dh is multiplied with
+        carry, d_gi = torch.zeros_like(hp[0]), []
+        rows = [q.unbind(0) for q in (d_out, to_n, to_z, to_r, r, z, keep)]
+        for d, tn, tz, tr, r1, z1, k in reversed(list(zip(*rows))):
+            dh = carry+d
+            dn = dh*tn
+            di = torch.cat((dn*tr, dh*tz, dn), -1)
+            dg = torch.cat((di[..., :2*size], dn*r1), -1)
+            carry = torch.baddbmm(dh*z1, dg, w)*k
+            d_gi.append(di)
+        d_gi = torch.stack(d_gi[::-1])
+        d_g = torch.cat((d_gi[..., :2*size], d_gi[..., 2*size:]*r), -1)
+        flat = lambda q: q.transpose(0, 1).flatten(1, 2)                 # noqa: E731  [G, T*K, ..]
+        return d_gi, carry, flat(d_g).transpose(1, 2) @ flat(hp), d_g.sum((0, 1, 2)), None
+
+
+def unroll_many(x, h0, weights, clear, together=None):
+    """unroll() for several characters, each with weights of its own; every argument is a list, one entry a character.
+
+    On a GPU a loop over T costs the same for one character as for twenty, so there many of them run side by side."""
+    if not (x[0].is_cuda and len(x) > 4 if together is None else together):
+        return zip(*(unroll(*q[:2], q[2], q[3]) for q in zip(x, h0, weights, clear)))
+    with torch.autocast(x[0].device.type, enabled=False):
+        gi = torch.cat([F.linear(q.float(), w[0], w[2]) for q, w in zip(x, weights)], 1)
+        many = [q.shape[1] for q in x]
+        g, k = len(x), max(many)
+        at = torch.cat([torch.arange(n)+i*k for i, n in enumerate(many)]).to(gi.device)
+        wide = lambda q: q.new_zeros(*q.shape[:-2], g*k, q.shape[-1]).index_copy(-2, at, q).unflatten(-2, (g, k))      # noqa: E731
+        out = _SideBySide.apply(wide(gi), wide(torch.cat(h0).float()), torch.stack([w[1] for w in weights]), weights[0][3],
+                                wide((~torch.cat(clear, 1))[..., None].float()))
+        out = out.flatten(1, 2).index_select(1, at).split(many, 1)
+        return out, [q[-1] for q in out]
 
 
 class State(NamedTuple):
@@ -184,10 +249,8 @@ class Policy(nn.Module):
             z = block(z, film[:, i, 0], film[:, i, 1])
         return z
 
-    def unroll(self, z, h, clear, h_slow):
-        """z [T, B, d]"""
-        h_fast, last = unroll(z, h, self.gru, clear)
-        return self.fuse(torch.cat((h_fast, z, h_slow), -1)), last
+    def out(self, h_fast, z, h_slow):
+        return self.fuse(torch.cat((h_fast, z, h_slow), -1))
 
     def head_stick(self, f, root):
         """root: 0 after `none`, 1 after `drop`."""
@@ -203,6 +266,9 @@ class Policy(nn.Module):
         """All heads with the later ones conditioned on given answers (training)."""
         return (self.prefix(f), self.finish(f), self.head_stick(f, root), self.head_chord(f, stick),
                 self.head_hold(f, stick, chord))
+
+
+USES = {"deep": "blocks", "out": "fuse", "answers": ("prefix", "finish", "stick", "chord", "hold")}       # weights by method
 
 
 class Residual(nn.Module):
@@ -312,7 +378,14 @@ class ActorV15(nn.Module):
         if not self.residual:
             return self.policy(what, *args)
         own, base = self.residual[str(char)], dict(self.policy.named_parameters())
-        return functional_call(self.policy, {n: base[n]+own.delta(n) for n in own.names}, (what, *args))
+        return functional_call(self.policy, {n: base[n]+own.delta(n) for n in own.names if n.startswith(USES[what])}, (what, *args))
+
+    def _gru(self, char):
+        w = _weights(self.policy.gru)
+        if not self.residual:
+            return w
+        own = self.residual[str(char)]
+        return w[0]+own.delta("gru.weight_ih"), w[1]+own.delta("gru.weight_hh"), *w[2:]
 
     def answers(self, f, char, root, stick, chord):
         """Head logits for decision rows f [N, d]; char [N] as the game numbers them.
@@ -381,7 +454,7 @@ class ActorV15(nn.Module):
         film = self.film({k: x[k][(at % t)*b+at // t] for k in FV.SLOW_INPUTS})
         film = film[(rows.cumsum(0)-1).view(b, t).T.reshape(-1)]
         e = self.encode(x)
-        h_opp, last_opp = unroll(e["opp"].view(t, b, -1), s.opp, self.opp_gru, clear)
+        h_opp, last_opp = unroll(e["opp"].view(t, b, -1), s.opp, _weights(self.opp_gru), clear)
         h_opp = h_opp.flatten(0, 1)
         belief = self.belief(h_opp)
         z = self.join(e, h_opp, belief)
@@ -389,13 +462,11 @@ class ActorV15(nn.Module):
                                    new_match)
         z, film = z.view(t, b, -1), film.view(t, b, *film.shape[1:])
         char = x["chars"].view(t, b, 2)[0, :, 0]-1                       # the feature is the game's number + 1
-        feat, last_fast = [], []
-        groups = [torch.nonzero(char == c)[:, 0] for c in _present(char)]
-        for c, i in zip(_present(char), groups):
-            deep = self._as(c, "deep", z[:, i].flatten(0, 1), film[:, i].flatten(0, 1)).view(t, len(i), -1)
-            f, h = self._as(c, "unroll", deep, s.fast[i], clear[:, i], h_slow[:, i])
-            feat.append(f)
-            last_fast.append(h)
+        who = _present(char)
+        groups = [torch.nonzero(char == c)[:, 0] for c in who]
+        deep = [self._as(c, "deep", z[:, i].flatten(0, 1), film[:, i].flatten(0, 1)).view(t, len(i), -1) for c, i in zip(who, groups)]
+        h_fast, last_fast = unroll_many(deep, [s.fast[i] for i in groups], [self._gru(c) for c in who], [clear[:, i] for i in groups])
+        feat = [self._as(c, "out", h, q, h_slow[:, i]) for c, h, q, i in zip(who, h_fast, deep, groups)]
         back = torch.cat(groups).argsort()
         return torch.cat(feat, 1)[:, back], belief, State(last_opp, torch.cat(last_fast)[back], last_slow, None)
 
@@ -437,7 +508,7 @@ def _gated(x, on, h, cell, new_match, fused=None):
     if m:
         slot = torch.where(on, order-1, m)                                # row m collects the rows that stand still
         pack = lambda v: v.new_zeros(m+1, *v.shape[1:]).scatter(0, slot if v.dim() == 2 else slot[..., None].expand_as(v), v)[:m]   # noqa: E731
-        out = torch.cat((out, unroll(pack(x), h, cell, None if clear is None else pack(clear), fused)[0]))
+        out = torch.cat((out, unroll(pack(x), h, _weights(cell), None if clear is None else pack(clear), fused)[0]))
     seq = out.gather(0, order[..., None].expand(t, b, h.shape[-1]))
     if gone is not None:
         seq = seq*(~gone)[..., None]

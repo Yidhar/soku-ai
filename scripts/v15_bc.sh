@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# V15 imitation training, from nothing to five kept epochs. Every stage goes on where it was stopped.
+#
+#   export WORK=/big/disk/v15 GPUS=0,1,2,3,4 TABLES=/path/v15_game_tables.tar.gz
+#   bash scripts/v15_bc.sh data      make the training files (CPU only)
+#   bash scripts/v15_bc.sh try       300 steps on whatever is there: speed, memory, does it run
+#   bash scripts/v15_bc.sh train     5 epochs -> $WORK/runs/bc1/epoch1.pt .. epoch5.pt
+#   bash scripts/v15_bc.sh           data, then train
+#
+# More settings, all optional:
+#   JOBS=64            processes for `data` (default: all CPUs)        HAVE=/nfs/blocks   blocks that are already here
+#   PART=0/4           this machine makes every 4th block              RUN=bc1            name of the run
+#   EPOCHS=5 BATCH=1280 (all cards together) LR=9e-4 WARM=600          MAKERS=4           data processes per card
+#   PARTIAL=1          train before all blocks are made
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+stage=${1:-all}
+: "${WORK:?set WORK to a directory with about 500 GB free}"
+PY=${PY:-python3} RUN=${RUN:-bc1} EPOCHS=${EPOCHS:-5} BATCH=${BATCH:-1280} LR=${LR:-9e-4} WARM=${WARM:-600} VAL=${VAL:-200}
+export PYTHONPATH="$PWD/python" PYTHONUTF8=1
+mkdir -p "$WORK"
+
+say() { printf '\n== %s\n' "$*"; }
+
+check() {
+    local t missing=0
+    for t in tables_v13.npz tables_v14.npz tables_v14_1.npz tables_v15.npz game_knowledge_v2.npz obj_action_index_v1.json \
+             object_activation_v2.json object_triggers_v1.json; do
+        [ -f "python/soku_ai/$t" ] || missing=1
+    done
+    if [ $missing = 1 ]; then
+        : "${TABLES:?the game tables are not in python/soku_ai: set TABLES to v15_game_tables.tar.gz}"
+        tar xzf "$TABLES" -C python/soku_ai
+    fi
+    "$PY" -c "import numpy, torch" || { echo "missing: $PY -m pip install torch numpy"; exit 1; }
+    "$PY" -c "from soku_ai import bc_data_v15, model_v15 as M; M.ActorV15(); print('network', M.VERSION, 'is ready')"
+}
+
+blocks=(${HAVE:+--have "$HAVE"} ${FIRST:+--first "$FIRST"})
+
+data() {
+    say "data -> $WORK/data"
+    if ! { [ -n "${HAVE:-}" ] && ! compgen -G "$HAVE/*/*.npy.zst" > /dev/null; }; then
+        "$PY" -c "import zstandard" || { echo "missing: $PY -m pip install zstandard huggingface_hub"; exit 1; }
+    fi
+    "$PY" scripts/v15_make_data.py "$WORK" ${blocks[@]+"${blocks[@]}"} ${JOBS:+--jobs "$JOBS"} --part "${PART:-0/1}"
+}
+
+learn() {   # name, then more arguments
+    : "${GPUS:?set GPUS to the cards that are free, for example GPUS=0,1,2,3,4}"
+    export CUDA_VISIBLE_DEVICES=$GPUS
+    local out="$WORK/runs/$1" cards
+    cards=$(tr ',' '\n' <<< "$GPUS" | grep -c .)
+    shift
+    mkdir -p "$out"
+    say "$cards card(s) -> $out"
+    "$PY" -m torch.distributed.run --standalone --nproc-per-node "$cards" --max-restarts 3 -m soku_ai.bc_v15 "$WORK/data" "$out" \
+        --device cuda --bf16 --batch "$BATCH" --chunk 128 --lr "$LR" --warm "$WARM" --threads 4 --makers "${MAKERS:-4}" --loaders 2 "$@" 2>&1 | tee -a "$out/console.txt"
+}
+
+train() {
+    [ -n "${PARTIAL:-}" ] || "$PY" scripts/v15_make_data.py "$WORK" ${blocks[@]+"${blocks[@]}"} --check
+    learn "$RUN" --epochs "$EPOCHS" --val-seats "$VAL" --eval-every "${EVAL_EVERY:-5000}" --save-every 500 --resume
+}
+
+check
+case $stage in
+    data)  data ;;
+    try)   learn "try-$(date +%m%d-%H%M%S)" --steps "${STEPS:-300}" --val-seats 20 --eval-every 100000 --save-every 100000 ;;
+    train) train ;;
+    all)   data; train ;;
+    *)     echo "data, try, train or nothing"; exit 1 ;;
+esac
