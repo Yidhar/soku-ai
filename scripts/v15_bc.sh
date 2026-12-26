@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # V15 imitation training, from nothing to five kept epochs. Every stage goes on where it was stopped.
 #
-#   export WORK=/big/disk/v15 GPUS=0,1,2,3,4 TABLES=/path/v15_game_tables.tar.gz
+#   export WORK=/big/disk/v15 GPUS=0,1 TABLES=/path/v15_game_tables.tar.gz
 #   bash scripts/v15_bc.sh data      make the training files (CPU only)
 #   bash scripts/v15_bc.sh try       300 steps on whatever is there: speed, memory, does it run
 #   bash scripts/v15_bc.sh train     5 epochs -> $WORK/runs/bc1/epoch1.pt .. epoch5.pt
 #   bash scripts/v15_bc.sh           data, then train
 #
 # More settings, all optional:
-#   JOBS=64            processes for `data` (default: all CPUs)        HAVE=/nfs/blocks   blocks that are already here
+#   JOBS=64            processes for `data` (default: all CPUs)        HAVE=/data/blocks  blocks that are already here
 #   PART=0/4           this machine makes every 4th block              RUN=bc1            name of the run
 #   EPOCHS=5 BATCH=1280 (all cards together) LR=9e-4 WARM=600          MAKERS=4           data processes per card
 #   PARTIAL=1          train before all blocks are made

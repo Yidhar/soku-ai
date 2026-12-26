@@ -42,20 +42,6 @@
 
 到 [mushin-1-base](https://huggingface.co/Yidhar/mushin-1-base) 下载，页面里有独立的模型代码和冒烟测试，不需要这个仓库，也不需要游戏。
 
-### 训练 V15 的模仿学习（Linux + GPU）
-
-```bash
-git clone -b v15 https://github.com/Yidhar/soku-ai.git && cd soku-ai
-pip install torch numpy zstandard huggingface_hub
-
-export WORK=/big/disk/v15 GPUS=0,1,2,3,4 TABLES=/path/v15_game_tables.tar.gz
-bash scripts/v15_bc.sh data     # 下载录像、生成训练数据，只用 CPU
-bash scripts/v15_bc.sh try      # 先跑 300 步，看速度和显存
-bash scripts/v15_bc.sh train    # 5 个 epoch，每个存一份
-```
-
-每一步中断后重跑同一条命令就会接着做。硬盘、内存、用时和还没验证的地方见 [docs/v15_bc.md](https://github.com/Yidhar/soku-ai/blob/v15/docs/v15_bc.md)。`TABLES` 是从游戏里导出的数据表，没有它跑不了，见「仓库里没有的东西」。
-
 ### 让 Mushin 1 上场打（Windows）
 
 需要游戏本体（1.10a，带 SokuModLoader 的整合包）、Visual Studio 的 x86 C++ 工具链、Python 3.13 和 `torch`、`numpy`，还要有全套数据表。其中两个表外人暂时拿不到，见「仓库里没有的东西」。
@@ -104,7 +90,7 @@ V15 的代码（在 `v15` 分支）从哪里读起：`perception_v15.py`（什�
 
 ## 文档
 
-- [V15 模仿学习：在集群上怎么跑](https://github.com/Yidhar/soku-ai/blob/v15/docs/v15_bc.md)
+- [V15 模仿学习：数据和训练](https://github.com/Yidhar/soku-ai/blob/v15/docs/v15_bc.md)
 - [架构和线协议](docs/ARCHITECTURE.md)：桥的字段、时序。写于早期，协议部分仍可参考
 - V13：[架构规格](docs/v13_architecture_spec.md)、[联机延迟](docs/v13_delay_netplay_proposal.md)、[联赛设计](docs/v13_league_population.md)
 - 更早的阶段报告：[3A](docs/PHASE3A.md)、[3B](docs/PHASE3B.md)、[3C](docs/PHASE3C_REPORT.md)、[4](docs/PHASE4_REPORT.md)、[5](docs/PHASE5_ROSTER.md)、[7](docs/PHASE7_PURE_SELFPLAY.md)、[验收记录](docs/VALIDATION.md)。里面的命令和模型多半已经过时，只作记录

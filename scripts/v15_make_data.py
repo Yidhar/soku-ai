@@ -1,7 +1,7 @@
 """Expert blocks -> V15 training files in WORK/data, one directory a block. Stop and start it again at any time.
 
   python scripts/v15_make_data.py WORK --jobs 64                 download, unpack, make, delete the raw block, next
-  python scripts/v15_make_data.py WORK --have /nfs/blocks        the blocks are already here; they are only read
+  python scripts/v15_make_data.py WORK --have /data/blocks       the blocks are already here; they are only read
   python scripts/v15_make_data.py WORK --part 0/4                every 4th block, for 4 machines at once
   python scripts/v15_make_data.py WORK --check                   what is finished; fails if anything is missing
 
