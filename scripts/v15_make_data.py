@@ -1,6 +1,6 @@
 """Expert blocks -> V15 training files in WORK/data, one directory a block. Stop and start it again at any time.
 
-  python scripts/v15_make_data.py WORK --jobs 64                 download, unpack, make, delete the raw block, next
+  python scripts/v15_make_data.py WORK --jobs 64 --format zst    download, unpack, make (.skz), delete raw block
   python scripts/v15_make_data.py WORK --have /data/blocks       the blocks are already here; they are only read
   python scripts/v15_make_data.py WORK --part 0/4                every 4th block, for 4 machines at once
   python scripts/v15_make_data.py WORK --check                   what is finished; fails if anything is missing
@@ -57,9 +57,14 @@ def fetch(name, raw, have):
     return raw/"open"/name, True
 
 
-def make(name, block, out, jobs):
-    env = {**os.environ, "PYTHONPATH": str(ROOT/"python")}
-    subprocess.run([sys.executable, "-m", "soku_ai.bc_data_v15", str(out), "--jobs", str(jobs), "--blocks", str(block)],
+def make(name, block, out, jobs, fmt="npz"):
+    pp = [str(ROOT/"python")]
+    prev_pp = os.environ.get("PYTHONPATH", "")
+    if prev_pp:
+        pp.append(prev_pp)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(pp), "SOKU_DATA_FORMAT": fmt}
+    subprocess.run([sys.executable, "-m", "soku_ai.bc_data_v15", str(out), "--jobs", str(jobs),
+                    "--format", fmt, "--blocks", str(block)],
                    env=env, check=True)
     last = {q["file"]: q for q in map(json.loads, (out/"seats.jsonl").read_text(encoding="utf-8").splitlines())}
     good = [q for q in last.values() if "error" not in q]
@@ -85,10 +90,14 @@ def main():
     ap.add_argument("--have", type=Path, help="directory of blocks, open or as .npy.zst")
     ap.add_argument("--part", default="0/1")
     ap.add_argument("--first", type=int, default=0, help="only the first N blocks")
+    ap.add_argument("--format", choices=("npz", "zst", "raw_npz"), default=os.environ.get("SOKU_DATA_FORMAT", "npz"),
+                    help="seat file format: npz (legacy zlib), zst (.skz, zstd-1 raw-packed, recommended), raw_npz")
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
-    data, raw = a.work/"data", a.work/"raw"
+    data = a.work/"data"
     part, parts = map(int, a.part.split("/"))
+    # Isolate each --part worker's download/unpack dir so parallel Slurm tasks never share HF lock files on NFS.
+    raw = a.work/"raw"/f"p{part}" if parts > 1 else a.work/"raw"
     every = names(a.have)
     if not every:
         raise SystemExit("no blocks found")
@@ -101,7 +110,7 @@ def main():
         for i, n in enumerate(todo):
             block, ours = coming.pop().result()
             coming += [ahead.submit(fetch, q, raw, a.have) for q in todo[i+1:i+2]]
-            print(n, make(n, block, data/n, a.jobs), flush=True)
+            print(n, make(n, block, data/n, a.jobs, fmt=a.format), flush=True)
             if ours:
                 shutil.rmtree(block)
             report(every, data)
