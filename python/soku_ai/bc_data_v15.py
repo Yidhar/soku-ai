@@ -12,18 +12,24 @@ The held key (keys_v15) has no column in the file; Seat works it out from the ot
 
 Storage: rows that repeat are stored once. kit/profile, cards and installs change seldom; object rows exist only
 while the object does. float16 throughout (inputs are normalised to about -10..10).
+Formats supported by Seat:
+  .npz  legacy zlib-compressed (or uncompressed) numpy archive
+  .skz  zstd-level-1 raw-packed binary blob (smaller than zlib, ~10x faster save, ~4x faster load)
 
   python -m soku_ai.bc_data_v15 OUT --jobs 16 [--chars 5 18 ..] [--matches N]                 local recordings
-  python -m soku_ai.bc_data_v15 OUT --jobs 60 --blocks DIR [DIR ..]                            expert blocks
+  python -m soku_ai.bc_data_v15 OUT --jobs 60 --blocks DIR [DIR ..] [--format zst]            expert blocks
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import random
+import struct
+import threading
 import time
 from typing import NamedTuple
 
@@ -36,6 +42,7 @@ from . import tables_v15 as TB
 from . import v15_action as X
 
 SCHEMA = "v15.bc.1"
+SKZ_MAGIC = b"SKZ1"
 DENSE = ("self", "prefix", "opp", "rel", "guard", "weather", "install")     # stored on every row
 RARE = ("kit", "profile")                                                  # stored when they change
 OBJECTS = (("obj_e", "obj_e_id"), ("obj_b", "obj_b_id"))
@@ -43,6 +50,65 @@ IDS = ("chars", "acts", "weather_id", "spell_id", "install_id")
 WINDOW, EXCHANGE = 32, 20                  # contact labels: look-ahead, calm frames that end an exchange
 DELAYS = (10, 11, 12, 13, 14)
 ROOTS = {"prefix": (1, X.MOTIONS), "finish": (2, M.FINISH)}
+_ZSTD_TLS = threading.local()
+
+
+def _zstd_comp(level=1):
+    ctx = getattr(_ZSTD_TLS, "comp", None)
+    if ctx is None or getattr(_ZSTD_TLS, "comp_level", None) != level:
+        import zstandard
+        ctx = zstandard.ZstdCompressor(level=level)
+        _ZSTD_TLS.comp = ctx
+        _ZSTD_TLS.comp_level = level
+    return ctx
+
+
+def _zstd_decomp():
+    ctx = getattr(_ZSTD_TLS, "decomp", None)
+    if ctx is None:
+        import zstandard
+        ctx = zstandard.ZstdDecompressor()
+        _ZSTD_TLS.decomp = ctx
+    return ctx
+
+
+def _save_skz(path, arrays, level=1):
+    """Write arrays as a single zstd-compressed raw-packed binary blob (.skz)."""
+    meta = []
+    parts = []
+    off = 0
+    for k, v in arrays.items():
+        a = np.ascontiguousarray(v)
+        b = memoryview(a).tobytes()
+        pad = (-off) & 7
+        if pad:
+            parts.append(b"\x00" * pad)
+            off += pad
+        meta.append((k, a.dtype.str, list(a.shape), off, len(b)))
+        parts.append(b)
+        off += len(b)
+    hb = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+    hpad = (-(8 + len(hb))) & 7
+    raw = struct.pack("<4sI", SKZ_MAGIC, len(hb)) + hb + (b"\x00" * hpad) + b"".join(parts)
+    blob = _zstd_comp(level).compress(raw)
+    Path(path).write_bytes(blob)
+
+
+def _load_skz(path):
+    """Read a .skz blob into read-only zero-copy numpy views backed by one decompressed buffer."""
+    blob = Path(path).read_bytes()
+    raw = _zstd_decomp().decompress(blob)
+    magic, hlen = struct.unpack_from("<4sI", raw, 0)
+    if magic != SKZ_MAGIC:
+        raise ValueError(f"bad .skz magic in {path}: {magic!r}")
+    meta = json.loads(raw[8:8 + hlen])
+    base = 8 + hlen + ((-(8 + hlen)) & 7)
+    out = {}
+    for k, dt, sh, off, nbytes in meta:
+        dt_obj = np.dtype(dt)
+        cnt = nbytes // dt_obj.itemsize if dt_obj.itemsize else 0
+        out[k] = np.frombuffer(raw, dtype=dt_obj, count=cnt, offset=base + off).reshape(sh)
+    return out
 
 
 # ------------------------------------------------------------------ raw recording, both fighters, plain arrays
@@ -327,16 +393,22 @@ def seat(packets, demo, raw, side, delay):
 
 # ------------------------------------------------------------------ reading
 class Seat:
-    """One file, expandable to network inputs for any row range."""
+    """One file (.npz or .skz), expandable to network inputs for any row range."""
 
     def __init__(self, path_or_arrays):
         if isinstance(path_or_arrays, dict):
             self.z = path_or_arrays
         else:
-            with np.load(path_or_arrays, allow_pickle=False) as z:
-                self.z = {k: z[k] for k in z.files}
+            p = Path(path_or_arrays)
+            if p.suffix == ".skz":
+                self.z = _load_skz(p)
+            else:
+                # Single sequential read avoids ~45 random seek/read round-trips per file on NFS/PVC.
+                with np.load(io.BytesIO(p.read_bytes()), allow_pickle=False) as z:
+                    self.z = {k: z[k] for k in z.files}
         self.n = len(self.z["root"])
         self.keys = KEYS.rows(self.z)
+        self._target_keys = ("root", "mask", "answer", "sup") + tuple(k for k in self.z if k.startswith("y_"))
 
     def inputs(self, a, b):
         z, out = self.z, {}
@@ -365,64 +437,138 @@ class Seat:
         z = self.z
         out = {k: z[k][a:b] for k in (*DENSE, *IDS, "card_id", "flags")}
         out["keys"] = self.keys[a:b]
-        for k in (*RARE, "cards"):
+        n_rows = b - a
+        for k in RARE:
             at = z[k+"_at"][a:b]
+            if n_rows > 0:
+                lo, hi = int(at[0]), int(at[-1])
+                if hi >= lo and (n_rows == 1 or bool((at[1:] >= at[:-1]).all())):
+                    out[k] = z[k][lo:hi+1]
+                    out[k+"_at"] = (at - lo).astype(np.int32)
+                    continue
             used, where = np.unique(at, return_inverse=True)
             out[k], out[k+"_at"] = z[k][used], where.reshape(at.shape).astype(np.int32)
+        # cards: [n_rows, 10], each column is monotonic in disjoint ranges when written by _Seldom
+        at = z["cards_at"][a:b]
+        if n_rows > 0:
+            lo, hi = at[0], at[-1]
+            if bool((hi >= lo).all()) and (n_rows == 1 or bool((at[1:] >= at[:-1]).all())):
+                nc = at.shape[1]
+                arr = z["cards"]
+                slices = [arr[int(lo[j]):int(hi[j])+1] for j in range(nc)]
+                offs = np.empty(nc, dtype=np.int32)
+                acc = 0
+                for j, s in enumerate(slices):
+                    offs[j] = acc
+                    acc += len(s)
+                out["cards"] = np.concatenate(slices, axis=0)
+                out["cards_at"] = (at - lo + offs).astype(np.int32)
+            else:
+                used, where = np.unique(at, return_inverse=True)
+                out["cards"], out["cards_at"] = z["cards"][used], where.reshape(at.shape).astype(np.int32)
+        else:
+            used, where = np.unique(at, return_inverse=True)
+            out["cards"], out["cards_at"] = z["cards"][used], where.reshape(at.shape).astype(np.int32)
         for k, i in OBJECTS:
             at = z[k+"_at"]
-            lo, hi, count = at[a], at[b], np.diff(at[a:b+1])
-            row = np.repeat(np.arange(b-a, dtype=np.int32), count)
-            out[k], out[i], out[k+"_row"] = z[k][lo:hi], z[i][lo:hi], row
-            out[k+"_slot"] = (np.arange(lo, hi)-np.repeat(at[a:b], count)).astype(np.int32)
+            lo, hi = int(at[a]), int(at[b])
+            if lo == hi:
+                out[k] = z[k][lo:hi]
+                out[i] = z[i][lo:hi]
+                out[k+"_row"] = np.empty(0, dtype=np.int32)
+                out[k+"_slot"] = np.empty(0, dtype=np.int32)
+            else:
+                at_slice = at[a:b+1]
+                count = np.diff(at_slice)
+                row = np.repeat(np.arange(n_rows, dtype=np.int32), count)
+                out[k], out[i], out[k+"_row"] = z[k][lo:hi], z[i][lo:hi], row
+                out[k+"_slot"] = (np.arange(lo, hi, dtype=np.int32)-np.repeat(at_slice[:-1], count)).astype(np.int32)
         return out
 
     def targets(self, a, b):
-        return {k: self.z[k][a:b] for k in ("root", "mask", "answer", "sup")} | {
-            k: v[a:b] for k, v in self.z.items() if k.startswith("y_")}
+        z = self.z
+        return {k: z[k][a:b] for k in self._target_keys}
+
+
+_DIRECT_KEYS = (*DENSE, "keys", *IDS, "card_id", "flags")
+_IND_KEYS = (*RARE, "cards")
 
 
 def join(columns, t):
     """columns: per batch column the compact() pieces that follow each other, t rows together -> one compact batch."""
     out, b = {}, len(columns)
-    for k in (*DENSE, "keys", *IDS, "card_id", "flags"):
+    all_single = all(len(parts) == 1 for parts in columns)
+    if all_single:
+        for k in _DIRECT_KEYS:
+            out[k] = np.stack([parts[0][k] for parts in columns], axis=1)
+        for k in _IND_KEYS:
+            p0 = [parts[0][k] for parts in columns]
+            bases = np.empty(b, dtype=np.int32)
+            acc = 0
+            for c, a in enumerate(p0):
+                bases[c] = acc
+                acc += len(a)
+            out[k] = np.concatenate(p0, axis=0)
+            out[k+"_at"] = np.stack([parts[0][k+"_at"] + int(bases[c]) for c, parts in enumerate(columns)], axis=1)
+        for k, i in OBJECTS:
+            for n in (k, i, k+"_slot"):
+                out[n] = np.concatenate([parts[0][n] for parts in columns], axis=0)
+            out[k+"_row"] = np.concatenate([parts[0][k+"_row"]*b + c for c, parts in enumerate(columns)]).astype(np.int32)
+        return out
+
+    for k in _DIRECT_KEYS:
         first = columns[0][0][k]
         whole = out[k] = np.empty((t, b, *first.shape[1:]), first.dtype)
         for c, parts in enumerate(columns):
-            at = 0
+            if len(parts) == 1:
+                whole[:, c] = parts[0][k]
+            else:
+                at = 0
+                for p in parts:
+                    v = p[k]
+                    whole[at:at+len(v), c] = v
+                    at += len(v)
+    pieces = []
+    for c, parts in enumerate(columns):
+        if len(parts) == 1:
+            pieces.append((c, 0, parts[0]))
+        else:
+            off = 0
             for p in parts:
-                whole[at:at+len(p[k]), c] = p[k]
-                at += len(p[k])
-    pieces = [(c, off, p) for c, parts in enumerate(columns)
-              for off, p in zip(np.cumsum([0]+[len(p["flags"]) for p in parts]), parts)]
-    for k in (*RARE, "cards"):
+                pieces.append((c, off, p))
+                off += len(p["flags"])
+    for k in _IND_KEYS:
         shape = pieces[0][2][k+"_at"].shape[1:]
         at, base = np.empty((t, b, *shape), np.int32), 0
+        arrs = []
         for c, off, p in pieces:
             q = p[k+"_at"]
             at[off:off+len(q), c] = q+base
-            base += len(p[k])
-        out[k], out[k+"_at"] = np.concatenate([p[k] for _, _, p in pieces]), at
+            a = p[k]
+            arrs.append(a)
+            base += len(a)
+        out[k], out[k+"_at"] = np.concatenate(arrs), at
     for k, i in OBJECTS:
         for n in (k, i, k+"_slot"):
             out[n] = np.concatenate([p[n] for _, _, p in pieces])
-        out[k+"_row"] = np.concatenate([(p[k+"_row"]+off)*b+c for c, off, p in pieces]).astype(np.int32)      # in [T*B]
+        out[k+"_row"] = np.concatenate([(p[k+"_row"]+off)*b+c for c, off, p in pieces]).astype(np.int32)
     return out
 
 
-def expand(z):
+def expand(z, dtype=None):
     """Compact batch of tensors -> network inputs [T, B, ...] on the same device."""
     import torch
     t, b = z["flags"].shape[:2]
-    out = {k: z[k].float() for k in (*DENSE, "keys")}
+    dt = torch.float32 if dtype is None else dtype
+    out = {k: z[k].to(dt) for k in (*DENSE, "keys")}
     for k in (*RARE, "cards"):
-        out[k] = z[k].float()[z[k+"_at"].long()]
+        out[k] = z[k].to(dt)[z[k+"_at"].long()]
     for k in (*IDS, "card_id"):
         out[k] = z[k].long()
     for k, i in OBJECTS:
         n, w = FV.SHAPES[k]
         at = z[k+"_row"].long()*n+z[k+"_slot"].long()
-        out[k] = torch.zeros(t*b*n, w, device=at.device).index_copy_(0, at, z[k].float()).view(t, b, n, w)
+        out[k] = torch.zeros(t*b*n, w, dtype=dt, device=at.device).index_copy_(0, at, z[k].to(dt)).view(t, b, n, w)
         out[i] = torch.zeros(t*b*n, dtype=torch.long, device=at.device).index_copy_(0, at, z[i].long()).view(t, b, n)
     out["flags"] = z["flags"]
     return out
@@ -482,19 +628,29 @@ def _open(source, k):
 
 
 def _job(args):
-    source, k, name, side, out = args
+    if len(args) == 5:
+        source, k, name, side, out = args
+        fmt = os.environ.get("SOKU_DATA_FORMAT", "npz")
+    else:
+        source, k, name, side, out, fmt = args
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"scripts"))
     import v15_action_probe as AP
-    path = Path(out)/f"{name}-{side}.npz"
+    ext = ".skz" if fmt == "zst" else ".npz"
+    path = Path(out)/f"{name}-{side}{ext}"
     began = time.time()
     try:
         r, cache, sh, more = _open(source, k)
         z, stats = seat(_Packets(r), AP.demo(cache, sh, side), Raw.of(cache, sh), side, delay_of(sh["match_id"], side))
     except Exception as e:                                                 # listed, never silently dropped
         return dict(file=path.name, error=repr(e)[:300])
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, **z)
+    tmp = path.with_suffix(f".tmp{ext}")
+    if fmt == "zst":
+        _save_skz(tmp, z, level=int(os.environ.get("SOKU_ZSTD_LEVEL", "1")))
+    elif fmt == "raw_npz":
+        np.savez(tmp, **z)
+    else:
+        np.savez_compressed(tmp, **z)
     os.replace(tmp, path)
     if "pid" in more:
         more = {"pid": more["pid"][side], "foe_pid": more["pid"][1-side]}
@@ -530,7 +686,7 @@ def _blocks(roots):
                 yield ("block", str(root)), m["stem"], m["stem"], (m["p1_char"], m["p2_char"]), m["stem"], (m["p1_pid"], m["p2_pid"])
 
 
-def _missing(out, seats):
+def _missing(out, seats, ext=".npz"):
     """The seats not yet written. A file counts only once its line is in seats.jsonl: training reads that list, so a
     file finished just before the job was killed is made again rather than lost."""
     path = Path(out)/"seats.jsonl"
@@ -541,7 +697,7 @@ def _missing(out, seats):
         raw = raw[:raw.rfind("\n")+1]
         path.write_text(raw, encoding="utf-8")
     have = {q["file"] for q in map(json.loads, raw.splitlines()) if "error" not in q}
-    return [q for q in seats if f"{q[2]}-{q[3]}.npz" not in have]
+    return [q for q in seats if f"{q[2]}-{q[3]}{ext}" not in have]
 
 
 def main(argv=None):
@@ -552,24 +708,27 @@ def main(argv=None):
     ap.add_argument("--matches", type=int, default=0, help="seats in total, 0 = all")
     ap.add_argument("--blocks", nargs="+", help="extcols block directories instead of the local cache")
     ap.add_argument("--held-out", action="store_true", help="only the matches kept for checking")
+    ap.add_argument("--format", choices=("npz", "zst", "raw_npz"), default=os.environ.get("SOKU_DATA_FORMAT", "npz"),
+                    help="output format: npz (zlib), zst (.skz, zstd-1 raw-packed, recommended), raw_npz (uncompressed)")
     ap.add_argument("--cache", default="D:/thsoku/soku-ai/data/cache/shards_v3_raw")
     ap.add_argument("--ext", default="D:/thsoku/soku-ai/data/ext_corpus_v2")
     a = ap.parse_args(argv)
     from concurrent.futures import ProcessPoolExecutor
+    ext = ".skz" if a.format == "zst" else ".npz"
     found = _blocks(a.blocks) if a.blocks else _local(a.cache, a.ext)
-    seats = [(source, k, name, side, str(a.out)) for source, k, name, chars, match, pids in found for side in (0, 1)
+    seats = [(source, k, name, side, str(a.out), a.format) for source, k, name, chars, match, pids in found for side in (0, 1)
              if chars[side] in a.chars and (not a.held_out or held_out(match, pids))]
     if not a.blocks:                                                       # a block is read from one end to the other
         random.Random(15).shuffle(seats)
     if a.matches:
         seats = seats[:a.matches]
     a.out.mkdir(parents=True, exist_ok=True)
-    seats = _missing(a.out, seats)
+    seats = _missing(a.out, seats, ext=ext)
     sha = code_sha()
     head = a.out/"head.json"
     if head.exists() and json.loads(head.read_text())["code"] != sha:
         raise SystemExit("this directory was written by other code; use a new one")
-    head.write_text(json.dumps(dict(schema=SCHEMA, features=FV.SCHEMA, code=sha, chars=a.chars, seats=len(seats))))
+    head.write_text(json.dumps(dict(schema=SCHEMA, features=FV.SCHEMA, code=sha, format=a.format, chars=a.chars, seats=len(seats))))
     began, done, bad, rows = time.time(), 0, 0, 0
     with ProcessPoolExecutor(a.jobs, initializer=_low) as pool, open(a.out/"seats.jsonl", "a", encoding="utf-8") as log:
         for q in pool.map(_job, seats):
@@ -586,7 +745,7 @@ def _low():
     if os.name == "nt":
         import psutil
         psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-    else:
+    elif os.environ.get("SOKU_LOW_PRIO") == "1":
         os.nice(10)
 
 

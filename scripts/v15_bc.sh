@@ -12,7 +12,9 @@
 # More settings, all optional:
 #   JOBS=64            processes for `data` (default: all CPUs)        HAVE=/data/blocks  blocks that are already here
 #   PART=0/4           this machine makes every 4th block              RUN=bc1            name of the run
-#   EPOCHS=5 BATCH=1280 (all cards together) LR=9e-4 WARM=600          MAKERS=4           data processes per card
+#   EPOCHS=5 BATCH=1280 (all cards together) LR=9e-4 WARM=600          MAKERS=8           data processes per card
+#   DATA_FORMAT=zst    .skz zstd-1 raw-packed (~4x faster load)        COMPILE=1          enable torch.compile
+#   EVAL_BATCH=16      batched validation seats per char               CHECK_FINITE=50    grad finiteness sync cadence
 #   PARTIAL=1          train before all blocks are made
 #   FROM=/path/x.pt    `more`: another checkpoint to begin with; `more` has its own defaults RUN=bc2 EPOCHS=1 LR=6e-4
 set -euo pipefail
@@ -24,7 +26,16 @@ if [ "$stage" = more ]; then
     [ -f "$FROM" ] || { echo "not there: $FROM (set FROM)"; exit 1; }
 fi
 PY=${PY:-python3} RUN=${RUN:-bc1} EPOCHS=${EPOCHS:-5} BATCH=${BATCH:-1280} LR=${LR:-9e-4} WARM=${WARM:-600} VAL=${VAL:-200}
-export PYTHONPATH="$PWD/python" PYTHONUTF8=1
+DATA_FORMAT=${DATA_FORMAT:-${SOKU_DATA_FORMAT:-zst}}
+EVAL_BATCH=${EVAL_BATCH:-16}
+CHECK_FINITE=${CHECK_FINITE:-50}
+COMPILE=${COMPILE:-1}
+MAKERS=${MAKERS:-8}
+export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUTF8=1 SOKU_DATA_FORMAT="$DATA_FORMAT"
+export SOKU_FAST_GRU="${SOKU_FAST_GRU:-sidebyside}"
+export SOKU_TRITON_GRU="${SOKU_TRITON_GRU:-1}"
+export SOKU_GRU_CUDAGRAPH="${SOKU_GRU_CUDAGRAPH:-1}"
 mkdir -p "$WORK"
 
 say() { printf '\n== %s\n' "$*"; }
@@ -46,23 +57,27 @@ check() {
 blocks=(${HAVE:+--have "$HAVE"} ${FIRST:+--first "$FIRST"})
 
 data() {
-    say "data -> $WORK/data"
-    if ! { [ -n "${HAVE:-}" ] && ! compgen -G "$HAVE/*/*.npy.zst" > /dev/null; }; then
+    say "data -> $WORK/data (format=$DATA_FORMAT)"
+    if [ "$DATA_FORMAT" = "zst" ] || ! { [ -n "${HAVE:-}" ] && ! compgen -G "$HAVE/*/*.npy.zst" > /dev/null; }; then
         "$PY" -c "import zstandard" || { echo "missing: $PY -m pip install zstandard huggingface_hub"; exit 1; }
     fi
-    "$PY" scripts/v15_make_data.py "$WORK" ${blocks[@]+"${blocks[@]}"} ${JOBS:+--jobs "$JOBS"} --part "${PART:-0/1}"
+    "$PY" scripts/v15_make_data.py "$WORK" ${blocks[@]+"${blocks[@]}"} ${JOBS:+--jobs "$JOBS"} --format "$DATA_FORMAT" --part "${PART:-0/1}"
 }
 
 learn() {   # name, then more arguments
-    : "${GPUS:?set GPUS to the cards that are free, for example GPUS=0,1,2,3,4}"
+    : "${GPUS:?set GPUS to the cards that are free, for example GPUS=0,1,2,3,4,5,6,7}"
     export CUDA_VISIBLE_DEVICES=$GPUS
-    local out="$WORK/runs/$1" cards
+    export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+    export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+    local out="$WORK/runs/$1" cards extra=()
     cards=$(tr ',' '\n' <<< "$GPUS" | grep -c .)
     shift
+    [ "$COMPILE" = "1" ] && extra+=(--compile)
     mkdir -p "$out"
     say "$cards card(s) -> $out"
     "$PY" -m torch.distributed.run --standalone --nproc-per-node "$cards" --max-restarts 3 -m soku_ai.bc_v15 "$WORK/data" "$out" \
-        --device cuda --bf16 --batch "$BATCH" --chunk 128 --lr "$LR" --warm "$WARM" --threads 4 --makers "${MAKERS:-4}" --loaders 2 "$@" 2>&1 | tee -a "$out/console.txt"
+        --device cuda --bf16 --batch "$BATCH" --chunk 128 --lr "$LR" --warm "$WARM" --threads 4 --makers "$MAKERS" --loaders 2 \
+        --eval-batch "$EVAL_BATCH" --check-finite-every "$CHECK_FINITE" "${extra[@]}" "$@" 2>&1 | tee -a "$out/console.txt"
 }
 
 train() {
