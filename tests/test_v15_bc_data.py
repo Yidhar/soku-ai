@@ -36,6 +36,8 @@ def test_inputs_read_back_as_the_features(made):
         if t == n:
             break
         for k in M.INPUT_FLOATS:
+            if k == "keys":                                              # not stored but worked out: test_v15_keys.py
+                continue
             assert np.array_equal(got[k][t], f[k].astype(np.float16).astype(np.float32)), (t, k)
         for k in (*M.INPUT_IDS, "flags"):
             assert np.array_equal(got[k][t], f[k]), (t, k)

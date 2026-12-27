@@ -21,6 +21,7 @@ def net():
     net = M.ActorV15().eval()
     with torch.no_grad():                                                 # not the neutral birth values
         net.film_in[2].weight.normal_(std=0.01)
+        net.keys_in.weight.normal_(std=0.05)
         for p in net.residual.parameters():
             p.normal_(std=0.02)
     return net
@@ -33,7 +34,9 @@ def data():
     for k, side in V.pick(1, 13, (5,))+V.pick(1, 13, (18,))+V.pick(1, 14, (5,)):
         r = V.open_match(k)
         f, a = FV.FeaturesV15(side), V.begin(r, side, 2500)
-        rows = [M.tensors(f.step(v, p)) for v, p in V.views((r.packet(i) for i in range(a, a+N)), side, 1)]
+        keys = [(*X.PAD[1+i*7 % 9], i % 3) for i in range(N) for _ in range(1+i % 5)]
+        rows = [M.tensors({**f.step(v, p), "keys": M.KEYS.row(keys[:t], p.now.face, p.edges)})
+                for t, (v, p) in enumerate(V.views((r.packet(i) for i in range(a, a+N)), side, 1))]
         rows[150]["flags"][0, 3] = True
         out.append(rows)
     return out
@@ -126,7 +129,7 @@ def test_answers_respect_every_mask():
         def __init__(self): self.r = np.random.default_rng(0)
         def random(self): return self.r.random()
     net, rng = P.LiveNet(M.ActorV15(), 5), Rng()
-    out = net.step({**{k: torch.zeros((1, *FV.SHAPES[k])) for k in M.INPUT_FLOATS},
+    out = net.step({**{k: torch.zeros((1, *M.SHAPES[k])) for k in M.INPUT_FLOATS},
                     **{k: torch.zeros((1, len(FV.INT_BLOCKS[k])), dtype=torch.long) for k in M.INPUT_IDS},
                     "flags": torch.zeros(1, 4, dtype=torch.bool)}, None)[0]
     now = X.Cues(*(0 for _ in X.Cues._fields))

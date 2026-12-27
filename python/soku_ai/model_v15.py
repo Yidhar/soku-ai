@@ -20,6 +20,9 @@ nothing. In training a batch column must hold one own character throughout; oppo
 
 Columns that exist in the live game but not in recordings (features_v15.NATIVE_ONLY) start with zero weights.
 BC never sees them move, so a BC network behaves the same whether they are filled or not.
+
+What I am holding (keys_v15) came with v15.net.2. It enters through a layer of its own that starts at zero, so a
+v15.net.1 checkpoint (upgraded() in bc_v15) gives the same numbers as before until that layer is trained.
 """
 from __future__ import annotations
 
@@ -32,10 +35,11 @@ from torch.func import functional_call
 from torch.nn import functional as F
 
 from . import features_v15 as FV
+from . import keys_v15 as KEYS
 from . import v15_action as X
 from .fast_gru import gru_sequence
 
-VERSION = "v15.net.1"
+VERSION = "v15.net.2"
 
 # ------------------------------------------------------------------ belief labels (made in the BC data step)
 HORIZONS = (0, 8, 16)                       # frames after t; the input shows the opponent at tau = t-10..14
@@ -56,7 +60,8 @@ N_PREFIX, N_FINISH = len(X.MOTIONS), 4
 N_STICK, N_CHORD, N_HOLD = len(X.STICKS), len(X.CHORDS), len(X.HOLDS)
 FINISH = (X.WAIT, "B", "C", X.DROP)
 
-INPUT_FLOATS = tuple(FV.SHAPES)
+SHAPES = {**FV.SHAPES, "keys": (KEYS.SIZE,)}
+INPUT_FLOATS = tuple(SHAPES)
 INPUT_IDS = tuple(FV.N_IDS)
 INPUT_FLAGS = ("slow_step", "kit_changed", "round_start")
 _FLAG = {n: FV.FLAGS.index(n) for n in INPUT_FLAGS}
@@ -321,6 +326,8 @@ class ActorV15(nn.Module):
         self.b_out = _stem(len(HORIZONS)*(len(TACTICS)+N_X+N_Y)+len(SOON)+len(TECH), d_belief)
         # policy stream
         self.self_in = _stem(s["self"]+s["prefix"]+64+32+32, 256)
+        self.keys_in = nn.Linear(KEYS.SIZE, 256, bias=False)
+        nn.init.zeros_(self.keys_in.weight)
         d_q = 256+128+d_opp
         self.enemy_at, self.own_at = Attend(d_q, 96), Attend(d_q, 48)
         self.trunk = nn.Linear(d_q+d_belief+4*64+2*96+2*48+96+48, d)
@@ -352,7 +359,7 @@ class ActorV15(nn.Module):
         sky = self.sky_in(torch.cat((x["weather"], self.sky(x["weather_id"]).flatten(1)), -1))
         enemy, e_mask, e_max = self.enemy(x["obj_e"], self.obj(x["obj_e_id"]))
         own, o_mask, o_max = self.own(x["obj_b"], self.obj(x["obj_b_id"]))
-        me = self.self_in(torch.cat((x["self"], x["prefix"], a[:, 0], c[:, 0], spell[:, 0]), -1))
+        me = self.self_in(torch.cat((x["self"], x["prefix"], a[:, 0], c[:, 0], spell[:, 0]), -1))+self.keys_in(x["keys"])
         opp = self.opp_in(torch.cat((x["opp"], a[:, 1], c[:, 1], spell[:, 1], cards[:, 5], e_max, rel, sky, a[:, 0]), -1))
         installs = self.install_in(torch.cat((x["install"], self.obj(x["install_id"]).flatten(1)), -1))
         pool = torch.cat((cards[:, 0], cards[:, 5], cards[:, :5].amax(1), cards[:, 5:].amax(1), e_max, o_max, installs, sky), -1)

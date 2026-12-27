@@ -8,6 +8,8 @@ Two kinds of numbers, never mixed:
   targets  answers, and labels about the future or the hidden present for the belief and contact heads. They are
            computed from the raw recording and are used in losses only.
 
+The held key (keys_v15) has no column in the file; Seat works it out from the others when it opens one.
+
 Storage: rows that repeat are stored once. kit/profile, cards and installs change seldom; object rows exist only
 while the object does. float16 throughout (inputs are normalised to about -10..10).
 
@@ -28,6 +30,7 @@ from typing import NamedTuple
 import numpy as np
 
 from . import features_v15 as FV
+from . import keys_v15 as KEYS
 from . import model_v15 as M
 from . import tables_v15 as TB
 from . import v15_action as X
@@ -333,11 +336,13 @@ class Seat:
             with np.load(path_or_arrays, allow_pickle=False) as z:
                 self.z = {k: z[k] for k in z.files}
         self.n = len(self.z["root"])
+        self.keys = KEYS.rows(self.z)
 
     def inputs(self, a, b):
         z, out = self.z, {}
         for k in DENSE:
             out[k] = z[k][a:b].astype(np.float32)
+        out["keys"] = self.keys[a:b].copy()
         for k in RARE:
             out[k] = z[k][z[k+"_at"][a:b]].astype(np.float32)
         out["cards"] = z["cards"][z["cards_at"][a:b]].astype(np.float32)
@@ -359,6 +364,7 @@ class Seat:
         """The same rows unexpanded: what expand() needs to rebuild them, on any device."""
         z = self.z
         out = {k: z[k][a:b] for k in (*DENSE, *IDS, "card_id", "flags")}
+        out["keys"] = self.keys[a:b]
         for k in (*RARE, "cards"):
             at = z[k+"_at"][a:b]
             used, where = np.unique(at, return_inverse=True)
@@ -379,7 +385,7 @@ class Seat:
 def join(columns, t):
     """columns: per batch column the compact() pieces that follow each other, t rows together -> one compact batch."""
     out, b = {}, len(columns)
-    for k in (*DENSE, *IDS, "card_id", "flags"):
+    for k in (*DENSE, "keys", *IDS, "card_id", "flags"):
         first = columns[0][0][k]
         whole = out[k] = np.empty((t, b, *first.shape[1:]), first.dtype)
         for c, parts in enumerate(columns):
@@ -408,7 +414,7 @@ def expand(z):
     """Compact batch of tensors -> network inputs [T, B, ...] on the same device."""
     import torch
     t, b = z["flags"].shape[:2]
-    out = {k: z[k].float() for k in DENSE}
+    out = {k: z[k].float() for k in (*DENSE, "keys")}
     for k in (*RARE, "cards"):
         out[k] = z[k].float()[z[k+"_at"].long()]
     for k in (*IDS, "card_id"):

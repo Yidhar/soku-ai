@@ -5,6 +5,8 @@
 #   bash scripts/v15_bc.sh data      make the training files (CPU only)
 #   bash scripts/v15_bc.sh try       300 steps on whatever is there: speed, memory, does it run
 #   bash scripts/v15_bc.sh train     5 epochs -> $WORK/runs/bc1/epoch1.pt .. epoch5.pt
+#   bash scripts/v15_bc.sh more      1 more epoch from $WORK/runs/bc1/epoch5.pt, which knew nothing of the held key
+#                                    -> $WORK/runs/bc2/epoch1.pt. The training files stay as they are.
 #   bash scripts/v15_bc.sh           data, then train
 #
 # More settings, all optional:
@@ -12,10 +14,15 @@
 #   PART=0/4           this machine makes every 4th block              RUN=bc1            name of the run
 #   EPOCHS=5 BATCH=1280 (all cards together) LR=9e-4 WARM=600          MAKERS=4           data processes per card
 #   PARTIAL=1          train before all blocks are made
+#   FROM=/path/x.pt    `more`: another checkpoint to begin with; `more` has its own defaults RUN=bc2 EPOCHS=1 LR=6e-4
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 stage=${1:-all}
 : "${WORK:?set WORK to a directory with about 500 GB free}"
+if [ "$stage" = more ]; then
+    FROM=${FROM:-$WORK/runs/bc1/epoch5.pt} RUN=${RUN:-bc2} EPOCHS=${EPOCHS:-1} LR=${LR:-6e-4} WARM=${WARM:-300}
+    [ -f "$FROM" ] || { echo "not there: $FROM (set FROM)"; exit 1; }
+fi
 PY=${PY:-python3} RUN=${RUN:-bc1} EPOCHS=${EPOCHS:-5} BATCH=${BATCH:-1280} LR=${LR:-9e-4} WARM=${WARM:-600} VAL=${VAL:-200}
 export PYTHONPATH="$PWD/python" PYTHONUTF8=1
 mkdir -p "$WORK"
@@ -60,7 +67,7 @@ learn() {   # name, then more arguments
 
 train() {
     [ -n "${PARTIAL:-}" ] || "$PY" scripts/v15_make_data.py "$WORK" ${blocks[@]+"${blocks[@]}"} --check
-    learn "$RUN" --epochs "$EPOCHS" --val-seats "$VAL" --eval-every "${EVAL_EVERY:-5000}" --save-every 500 --resume
+    learn "$RUN" --epochs "$EPOCHS" --val-seats "$VAL" --eval-every "${EVAL_EVERY:-5000}" --save-every 500 --resume "$@"
 }
 
 check
@@ -68,6 +75,7 @@ case $stage in
     data)  data ;;
     try)   learn "try-$(date +%m%d-%H%M%S)" --steps "${STEPS:-300}" --val-seats 20 --eval-every 100000 --save-every 100000 ;;
     train) train ;;
+    more)  train --init "$FROM" --eval-every "${EVAL_EVERY:-1000}" ;;
     all)   data; train ;;
-    *)     echo "data, try, train or nothing"; exit 1 ;;
+    *)     echo "data, try, train, more or nothing"; exit 1 ;;
 esac

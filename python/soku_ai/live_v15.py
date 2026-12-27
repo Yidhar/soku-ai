@@ -28,6 +28,7 @@ import random
 from typing import NamedTuple
 
 from .features_v15 import FeaturesV15
+from .keys_v15 import PAST, row
 from .perception_v15 import HISTORY, ActorView, PerceptionV15
 from .v15_action import ZERO, Executor, Plan, replay_labels
 
@@ -38,6 +39,12 @@ class Tick(NamedTuple):
     plan: Plan
     hidden: object
     view: ActorView       # what the features were made of; for logs, never for the network
+
+
+def _features(f, v, plan, history):
+    out = f.step(v, plan)
+    out["keys"] = row(history, plan.now.face, plan.edges)
+    return out
 
 
 def can_start(frame, side):
@@ -66,7 +73,7 @@ class LiveV15:
         sent = (mine, ZERO) if not self.side else (ZERO, mine)
         v = self.executor.inputs(self.perception.step(frame, ext, sent=sent))
         plan = self.executor.plan(v)
-        return Tick(v["t"], self.features.step(v, plan), plan, self.hidden, v)
+        return Tick(v["t"], _features(self.features, v, plan, self.executor.state.history), plan, self.hidden, v)
 
     def observe(self, frame, ext) -> Tick:
         if self._open is not None:
@@ -130,6 +137,7 @@ class LiveV15:
 
 def offline(packets, side, labels, *, delay=12, control_stages=()):
     """Training rows of a labelled recording: (features, view, plan, step), the same code as live."""
-    f = FeaturesV15(side)
+    f, history = FeaturesV15(side), deque(maxlen=PAST)
     for v, plan, step in replay_labels(packets, side, labels, delay=delay, control_stages=control_stages):
-        yield f.step(v, plan), v, plan, step
+        yield _features(f, v, plan, history), v, plan, step
+        history.append(step.key)

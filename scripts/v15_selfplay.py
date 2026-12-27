@@ -25,25 +25,30 @@ KINDS = {"jump": (6, 9), "dash forward": (200, 200), "dash back": (201, 201), "a
 PAIRS = ((5, 18), (5, 5), (18, 18), (18, 5))
 
 
-def rates(actions, live):
-    """Starts per 1000 fighting frames; and shares of time."""
-    a = np.asarray(actions)[np.asarray(live, bool)]
+def rates(actions, live, keys):
+    """Starts per 1000 fighting frames; shares of time; how often and how briefly keys are held. keys [n, 3] x y buttons"""
+    live, keys = np.asarray(live, bool), np.asarray(keys)
+    a = np.asarray(actions)[live]
     n = max(1, len(a))
     on = np.r_[True, a[1:] != a[:-1]]
     out = {k: 1000*int((on & (a >= lo) & (a <= hi)).sum())/n for k, (lo, hi) in KINDS.items()}
     out.update({"% standing or walking": 100*float(((a <= 5) | (a == 10)).mean()), "% guarding": 100*float(((a >= 150) & (a <= 166)).mean()),
                 "% being hit": 100*float(((a >= 50) & (a <= 114)).mean())})
+    for name, k in (("stick", keys[live][:, :2]), ("key", keys[live])):
+        turn = np.flatnonzero(np.r_[True, (k[1:] != k[:-1]).any(1)]) if len(k) else np.zeros(0, int)
+        out[f"new {name}"] = 1000*len(turn)/n
+        out[f"% {name} held 1-3 frames"] = 100*float((np.diff(turn) <= 3).mean()) if len(turn) > 1 else 0.0
     return out, n
 
 
 def human(char):
-    U, F = np.load(CACHE/"p_u16.npy", mmap_mode="r"), np.load(CACHE/"frame_meta.npy", mmap_mode="r")
+    U, F, K = (np.load(CACHE/f"{k}.npy", mmap_mode="r") for k in ("p_u16", "frame_meta", "p_i8"))
     got, n = [], []
     for s in json.loads((CACHE/"manifest.json").read_text(encoding="utf-8"))["shards"]:
         for side in (0, 1):
             if s[f"p{side+1}_char"] == char:
                 a, b = s["frame_start"], s["frame_end"]
-                r, k = rates(U[a:b, side, 0].astype(int), F[a:b, 5] == 2)
+                r, k = rates(U[a:b, side, 0].astype(int), F[a:b, 5] == 2, K[a:b, side, 2:5].astype(int))
                 got.append(r)
                 n.append(k)
         if len(got) >= 200:
@@ -66,7 +71,7 @@ def fight(job):
     nets = {c: play_v15.LiveNet(net, c) for c in set(chars)}
     env = HeadlessBattleEnv("selfplay", worker=lane, port=25793+lane, p1_char=chars[0], p2_char=chars[1], delay=0, delay_min=0, ext=True)
     pilots = [play_v15.PilotV15(nets[c], s, temperature=temperature, sample_seed=seed*2+s) for s, c in enumerate(chars)]
-    acts, live, hp, spent, late = ([], []), [], [], [], [0, 0]
+    acts, held, live, hp, spent, late = ([], []), ([], []), [], [], [], [0, 0]
     try:
         env.reset()
         import psutil
@@ -76,8 +81,9 @@ def fight(job):
             t = time.perf_counter()
             keys = [p(f, e) for p in pilots]
             spent.append((time.perf_counter()-t)/2)
-            for p, a in zip(f.players, acts):
+            for p, a, k in zip(f.players, acts, held):
                 a.append(p.action)
+                k.append((p.kx, p.ky, p.buttons & 63))
             live.append(f.match_state == 2)
             hp.append((f.players[0].hp, f.players[1].hp, f.p1_wins, f.p2_wins))
             f, e = tick(env, *keys)
@@ -99,7 +105,7 @@ def fight(job):
         worst = max(worst, i-j)
     return dict(chars=chars, seed=seed, frames=len(live), wins=(f.p1_wins, f.p2_wins), finished=max(f.p1_wins, f.p2_wins) >= 2,
                 quiet=worst, lost=lost.sum(0).tolist(), key_not_applied=late, damage_per_1000=1000*float(drop.sum())/max(1, sum(live)),
-                rates=[rates(a, live) for a in acts], ms=[round(1e3*float(np.percentile(spent[60:], z)), 2) for z in (50, 99)])
+                rates=[rates(a, live, k) for a, k in zip(acts, held)], ms=[round(1e3*float(np.percentile(spent[60:], z)), 2) for z in (50, 99)])
 
 
 def main():

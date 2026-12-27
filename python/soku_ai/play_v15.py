@@ -121,7 +121,7 @@ class LiveNet:
         net = net.merged(char)
         self.char = char
         self.net = net
-        x = {k: torch.zeros((1, *M.FV.SHAPES[k])) for k in M.INPUT_FLOATS}
+        x = {k: torch.zeros((1, *M.SHAPES[k])) for k in M.INPUT_FLOATS}
         x.update({k: torch.zeros((1, len(M.FV.INT_BLOCKS[k])), dtype=torch.long) for k in M.INPUT_IDS})
         for k in ("obj_e", "obj_b"):
             x[k][:, :3, 0] = 1.0

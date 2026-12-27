@@ -11,6 +11,7 @@ Several cards: python -m torch.distributed.run --standalone --nproc-per-node 5 -
 
 --batch counts the columns of all cards together, so what is learned does not depend on the number of cards.
 OUT/epoch1.pt, epoch2.pt, .. are kept for good; OUT/latest.pt is where --resume goes on, at the very row it stopped.
+--init FILE starts a new run from the weights of a finished one (also of v15.net.1) with a fresh optimiser.
 """
 from __future__ import annotations
 
@@ -34,6 +35,7 @@ from torch import distributed as dist
 from torch.nn import functional as F
 
 from . import bc_data_v15 as D
+from . import keys_v15 as KEYS
 from . import model_v15 as M
 
 W_BELIEF, W_CONTACT = 0.5, 0.1
@@ -354,6 +356,7 @@ def evaluate(net, aux, files, t=1024, team=None):
     nll, hits, count, each = {}, {}, {}, {}
     want, gives = np.zeros((20, M.N_PREFIX)), np.zeros((20, M.N_PREFIX))
     fin_want, fin_gives = np.zeros(M.N_FINISH), np.zeros(M.N_FINISH)
+    turn, held = np.zeros((2, 3)), np.zeros((2, M.N_HOLD))               # a new direction? [time up, event]; how long
     keep = {k: [] for k in ("soon", "soon_y", "soon_ok", "tac", "tac_y", "ok", "dx", "ex", "hb", "hb_y", "near", "me", "foe", "gap", "new")}
     centre = {"x": np.r_[M.X_EDGES[0]-10, np.array(M.X_EDGES)+10.], "y": np.r_[M.Y_EDGES[0]-10, np.array(M.Y_EDGES)+10.]}
     for q in files if team is None else files[team.rank::team.n]:
@@ -366,10 +369,10 @@ def evaluate(net, aux, files, t=1024, team=None):
             state = M.State(*state[:3], None)
             y, f = {k: v[:, 0] for k, v in z.items() if k not in x}, f[:, 0]
             char = z["chars"][:, 0, 0]-1
-            _, terms = policy_terms(net, f, char, y)
+            row, terms = policy_terms(net, f, char, y)
             who = q["char"]
             own = each.setdefault(who, [0, 0.0])
-            for k, (_, loss, logits, target) in terms.items():
+            for k, (at, loss, logits, target) in terms.items():
                 loss, logits, target = loss.cpu(), logits.cpu(), target.cpu()
                 nll[k] = nll.get(k, 0)+float(loss.sum())
                 hits[k] = hits.get(k, 0)+int((logits.argmax(-1) == target).sum())
@@ -382,6 +385,16 @@ def evaluate(net, aux, files, t=1024, team=None):
                 if k == "finish":
                     fin_want += np.bincount(target, minlength=M.N_FINISH)
                     fin_gives += logits.softmax(-1).sum(0).numpy()
+                if k == "stick":
+                    keys = z["keys"][:, 0][row[at]].cpu()
+                    now, event = keys[:, KEYS.STICK], keys[:, KEYS.EVENT] > 0.5
+                    stay = (logits.softmax(-1)*now).sum(-1)
+                    same = now.gather(1, target[:, None])[:, 0]
+                    for i, on in enumerate((~event, event)):
+                        on = on & (now.sum(-1) > 0)
+                        turn[i] += int(on.sum()), float((1-same)[on].sum()), float((1-stay)[on].sum())
+                if k == "hold":
+                    held += np.bincount(target, minlength=M.N_HOLD), logits.softmax(-1).sum(0).numpy()
             bel, y = M.Belief(*(v.float().cpu() for v in bel)), {k: v.cpu() for k, v in y.items()}
             median = {}
             for name, logits in (("x", bel.x), ("y", bel.y)):
@@ -403,10 +416,10 @@ def evaluate(net, aux, files, t=1024, team=None):
                 keep["gap"].append(y["y_gap"].numpy())
                 keep["new"].append((me >= 300) & (me < 310) & np.r_[False, me[:-1] < 50])
     if team is not None and team.n > 1:
-        got = team.gather((nll, hits, count, each, want, gives, fin_want, fin_gives, keep))
+        got = team.gather((nll, hits, count, each, want, gives, fin_want, fin_gives, keep, turn, held))
         nll, hits, count = ({k: sum(g[i].get(k, 0) for g in got) for k in TERMS} for i in range(3))
         each = {c: [sum(g[3].get(c, (0, 0.0))[i] for g in got) for i in (0, 1)] for c in set().union(*(g[3] for g in got))}
-        want, gives, fin_want, fin_gives = (sum(g[i] for g in got) for i in range(4, 8))
+        want, gives, fin_want, fin_gives, turn, held = (sum(g[i] for g in got) for i in (4, 5, 6, 7, 9, 10))
         keep = {k: [v for g in got for v in g[8][k]] for k in keep}
     k = {n: np.concatenate(v) for n, v in keep.items() if v}
     n = max(1, count["prefix"]+count["finish"])
@@ -416,6 +429,10 @@ def evaluate(net, aux, files, t=1024, team=None):
     out["prefix_rate"] = {c: {M.X.MOTIONS[i]: [int(want[c, i]), round(float(gives[c, i]), 1)] for i in range(M.N_PREFIX)}
                           for c in sorted(each)}
     out["finish_rate"] = {M.FINISH[i]: [int(fin_want[i]), round(float(fin_gives[i]), 1)] for i in range(M.N_FINISH)}
+    # [people, network] share of the questions answered with another direction than the one held
+    share = lambda v: [round(float(q/max(1, v[0])), 4) for q in v[1:]]                          # noqa: E731
+    out["new_direction"] = {"all": share(turn.sum(0)), "time up": share(turn[0]), "after an event": share(turn[1])}
+    out["hold_rate"] = {str(h): [int(held[0, i]), round(float(held[1, i]), 1)] for i, h in enumerate(M.X.HOLDS)}
     ok = k["soon_ok"]
     out["auc_soon"] = {s: round(auc(k["soon_y"][ok[:, i], i], k["soon"][ok[:, i], i]), 3) for i, s in enumerate(M.SOON)}
     if "me" in k:
@@ -516,10 +533,18 @@ def save(path, net, aux, opt, step, info):
     os.replace(tmp, path)
 
 
-def load(path):
-    ck = torch.load(path, map_location="cpu", weights_only=True)
+def upgraded(ck):
+    """A v15.net.1 checkpoint as v15.net.2: the held-key layer is new and starts at zero, everything else is the same."""
+    if ck["version"] == "v15.net.1":
+        ck["net"]["keys_in.weight"] = torch.zeros(ck["net"]["self_in.0.weight"].shape[0], KEYS.SIZE)
+        ck["version"] = M.VERSION
     if (ck["version"], ck["features"]) != (M.VERSION, M.FV.SCHEMA):
         raise ValueError("checkpoint of another network or feature version")
+    return ck
+
+
+def load(path):
+    ck = upgraded(torch.load(path, map_location="cpu", weights_only=True))
     net = M.ActorV15(**ck["config"])
     net.load_state_dict(ck["net"])
     return net, ck
@@ -545,6 +570,7 @@ def main(argv=None):
     ap.add_argument("--bf16", action="store_true")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--resume", action="store_true", help="go on from OUT/latest.pt if there is one")
+    ap.add_argument("--init", type=Path, help="weights to begin with; only read when the run begins")
     ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args(argv)
     D._low()
@@ -563,19 +589,29 @@ def main(argv=None):
     epoch = max(1, round(rows/(a.batch*a.chunk)))                          # steps
     steps = a.epochs*epoch if a.epochs else a.steps
     plan = dict(batch=a.batch, chunk=a.chunk, steps=steps, seed=a.seed, seats=len(train), rows=rows)
-    net, aux = M.ActorV15().to(dev), M.ContactAux().to(dev)
-    opt, done, state = optimiser(net, aux, a.lr), 0, None
-    mine = columns(a.batch, team.rank, team.n, a.makers)
-    if a.resume and (a.out/"latest.pt").exists():
-        ck = torch.load(a.out/"latest.pt", map_location=dev, weights_only=True)
+    if a.init:
+        plan["init"] = a.init.name
+    begun, ck = (a.out/"latest.pt").exists(), None
+    if begun and not a.resume:
+        raise SystemExit(f"{a.out} already holds a run: add --resume, or use a new directory")
+    if begun:
+        ck = torch.load(a.out/"latest.pt", map_location="cpu", weights_only=True)
+        if ck["version"] != M.VERSION:
+            raise SystemExit(f"{a.out} was begun with the network {ck['version']}, this code has {M.VERSION}: use a new directory "
+                             "and --init with the last epochN.pt")
         if ck["info"]["plan"] != plan:
             raise SystemExit(f"{a.out} was begun with {ck['info']['plan']}, now it is {plan}: go on with the same, or use a new directory")
+    elif a.init:
+        ck = upgraded(torch.load(a.init, map_location="cpu", weights_only=True))
+    net, aux = M.ActorV15(**(ck["config"] if ck else {})).to(dev), M.ContactAux().to(dev)
+    if ck:
         net.load_state_dict(ck["net"])
         aux.load_state_dict(ck["aux"])
+    opt, done, state = optimiser(net, aux, a.lr), 0, None
+    mine = columns(a.batch, team.rank, team.n, a.makers)
+    if begun:
         opt.load_state_dict(ck["opt"])
-        done, state = ck["step"], M.State(*(q[mine.to(dev)] for q in ck["info"]["memories"]), None)
-    elif first and (a.out/"latest.pt").exists():
-        raise SystemExit(f"{a.out} already holds a run: add --resume, or use a new directory")
+        done, state = ck["step"], M.State(*(q[mine].to(dev) for q in ck["info"]["memories"]), None)
     where = dict(pin=dev.type == "cuda", rank=team.rank, ranks=team.n, done=done)
     if a.makers:
         stream = Streams(train, a.batch, a.chunk, a.seed, a.makers, a.loaders, **where)

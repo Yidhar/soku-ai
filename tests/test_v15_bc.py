@@ -252,6 +252,27 @@ def test_every_epoch_is_kept_and_a_stopped_run_goes_on_exactly(data, tmp_path, m
         assert p["step"] == q["step"] and all(torch.equal(u, v) for u, v in zip(one.state_dict().values(), two.state_dict().values()))
 
 
+def test_a_run_can_begin_with_the_weights_of_an_older_network(data, tmp_path):
+    args = ["--steps", "2", "--batch", "2", "--chunk", "200", "--warm", "2", "--threads", "2", "--val-seats", "1"]
+    torch.manual_seed(9)
+    net, aux = M.ActorV15(), M.ContactAux()
+    BC.save(tmp_path/"new.pt", net, aux, None, 0, {})
+    ck = torch.load(tmp_path/"new.pt", weights_only=True)                  # as v15.net.1 wrote it: no layer for the held key
+    del ck["net"]["keys_in.weight"]
+    ck["version"] = "v15.net.1"
+    torch.save(ck, tmp_path/"old.pt")
+    again, _ = BC.load(tmp_path/"old.pt")
+    assert all(torch.equal(u, v) for u, v in zip(net.state_dict().values(), again.state_dict().values()))
+    BC.main([str(data), str(tmp_path/"a"), *args, "--init", str(tmp_path/"old.pt")])
+    BC.main([str(data), str(tmp_path/"b"), *args, "--init", str(tmp_path/"new.pt")])
+    (a, _), (b, _), = (BC.load(tmp_path/k/"latest.pt") for k in "ab")
+    assert all(torch.equal(u, v) for u, v in zip(a.state_dict().values(), b.state_dict().values()))
+    assert a.keys_in.weight.any() and not torch.equal(a.trunk.weight, net.trunk.weight)
+    with pytest.raises(SystemExit):                                        # an unfinished run of the old network
+        torch.save({**torch.load(tmp_path/"a"/"latest.pt", weights_only=True), "version": "v15.net.1"}, tmp_path/"a"/"latest.pt")
+        BC.main([str(data), str(tmp_path/"a"), *args, "--init", str(tmp_path/"old.pt"), "--resume"])
+
+
 def test_two_processes_learn_from_the_mean_of_their_gradients(data, tmp_path):
     """As torchrun starts them, against the same two steps worked out here one half after the other."""
     port = socket.socket()
